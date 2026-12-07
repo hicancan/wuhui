@@ -1,0 +1,17 @@
+/target/
+/web/node_modules/
+/web/dist/
+/web/src/wasm-pkg/
+/train/.venv/
+/train/data/
+/train/checkpoints/
+/train/__pycache__/
+*.pyc
+*.pt
+*.pth
+*.bin
+!/weights/*.bin
+*.DS_Store
+.DS_Store
+Thumbs.db
+*.tsbuildinfo

@@ -1,0 +1,10 @@
+[package]
+name = "othello"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gamecore = { workspace = true }
+serde = { workspace = true }
+rand = { workspace = true }
