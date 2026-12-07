@@ -261,6 +261,7 @@ impl Evaluator<Othello> for ResNetEval {
     fn fast_exact_leaf(
         &self,
         state: &OthelloState,
+        _depth: u8,
         alpha: Score,
         beta: Score,
         nodes: &mut u64,

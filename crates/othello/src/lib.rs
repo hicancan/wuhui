@@ -1,4 +1,5 @@
 pub mod board;
+pub mod endgame;
 pub mod format;
 pub mod heuristic;
 pub mod pattern;
@@ -6,17 +7,22 @@ pub mod resnet;
 pub mod xot;
 
 pub use board::{
-    Move, Othello, OthelloState, Side, final_score_centi, flips_bb, hash_planes, inverse_sym,
-    legal_moves_bb, perft, solve_tiny_empties, transform_bb, transform_sq,
+    Move, Othello, OthelloState, Side, count_last_flip, final_score_centi, flips_bb, hash_planes,
+    inverse_sym, legal_moves_bb, odd_quadrant_mask, perft, solve_tiny_empties, stability_bounds,
+    stable_discs_mask, transform_bb, transform_sq, transpose,
+};
+pub use endgame::{
+    corner_stability, potential_mobility, solve_endgame_exact, stability_bounds_windowed,
+    weighted_mobility,
 };
 pub use format::{
-    FORMAT_VERSION, FormatError, KIND_PATTERN_V1, KIND_RESNET_V1, MAGIC, decode_pattern,
-    decode_resnet, encode_pattern, peek_kind,
+    FORMAT_VERSION, FormatError, KIND_PATTERN_NNUE_V3, KIND_PATTERN_V2, KIND_RESNET_V1, MAGIC,
+    decode_pattern, decode_resnet, encode_pattern, peek_kind,
 };
 pub use heuristic::HeuristicEval;
 pub use pattern::{
-    MpcEntry, NUM_INSTANCES, NUM_PATTERNS, NUM_STAGES, PATTERN_SPECS, PATTERN_TABLE_STRIDE,
-    PatternEval, STAGE_STRIDE, TOTAL_PATTERN_WEIGHTS, extract_pattern_indices,
+    DEFAULT_STAGES, MAX_STAGES, MpcEntry, NUM_INSTANCES, NUM_PATTERNS, NnueResidual, PATTERN_SPECS,
+    PATTERN_TABLE_STRIDE, PatternEval, STAGE_STRIDE, extract_pattern_indices,
 };
 pub use resnet::{ResNetEval, SeResBlock};
 pub use xot::generate_xot_openings;

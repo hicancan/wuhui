@@ -6,7 +6,7 @@ use std::hash::Hash;
 /// Positive favors `current_player(state)`; negative favors the opponent.
 pub type Score = i32;
 
-pub const SCORE_INF: Score = 100_000;
+pub const SCORE_INF: Score = 30_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -16,8 +16,7 @@ pub enum Certainty {
 }
 
 /// Stack-first action buffer: zero heap allocations for <= 65 legal actions
-/// (covers Othello, 2048, Tetris, Connect-4, Tic-Tac-Toe) while spilling
-/// seamlessly to the heap for wider branching games such as Xiangqi.
+/// while spilling seamlessly to the heap for wider branching games.
 pub struct ActionBuf<A: Copy + Default> {
     inline: [A; 65],
     len: usize,
@@ -117,11 +116,17 @@ pub trait Game: Sized + Send + Sync {
     /// Exact game outcome from the perspective of `current_player(state)`.
     fn terminal(state: &Self::State) -> Option<Score>;
 
-    /// Fast 64-bit state hash (Zobrist or equivalent) for transposition tables.
+    /// Fast 64-bit state hash for lock-free transposition tables.
     fn hash(state: &Self::State) -> u64;
 
     /// Monotonic game progress (ply count), used by stage-aware evaluators and MPC.
     fn ply(state: &Self::State) -> u16;
+
+    /// Compact 16-bit action encoding for lock-free atomic TT packing.
+    fn encode_action(action: Self::Action) -> u16;
+
+    /// Inverse of `encode_action`.
+    fn decode_action(code: u16) -> Self::Action;
 
     /// Optional chance-node hook (dead-code eliminated when `HAS_CHANCE == false`).
     #[inline]

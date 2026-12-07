@@ -251,7 +251,7 @@ export const App: React.FC = () => {
         );
 
         if (shouldEngineMove && reply.move) {
-          // Small pacing pause in AI-vs-AI mode so spectators can follow every move cleanly
+          // Small pacing pause in engine-vs-engine mode so spectators can follow every move cleanly
           const bothEngines = blackSeat.kind !== 'human' && whiteSeat.kind !== 'human';
           const delay = bothEngines ? 220 : 60;
           window.setTimeout(() => {
@@ -370,7 +370,7 @@ export const App: React.FC = () => {
           </span>
           {models.pattern && (
             <span className="pill ok">
-              Pattern {(models.patternBytes / 1024 / 1024).toFixed(1)} MB
+              Othello-NNUE {(models.patternBytes / 1024 / 1024).toFixed(1)} MB
             </span>
           )}
           {models.resnet && (
@@ -402,7 +402,7 @@ export const App: React.FC = () => {
                 人人
               </button>
               <button type="button" className="btn" style={{ flex: 1, justifyContent: 'center' }} onClick={() => applyPreset('ava')}>
-                AI 擂台
+                引擎擂台
               </button>
             </div>
             <SeatSelector side="black" seat={blackSeat} models={models} onChange={setBlackSeat} />

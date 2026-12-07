@@ -2,11 +2,11 @@ mod ws_server;
 
 use clap::{Parser, Subcommand};
 use gamecore::{
-    ActionBuf, AlphaBetaEngine, Certainty, Game, MatchStats, MctsEngine, SearchBudget, Stopwatch,
-    play_game,
+    ActionBuf, AlphaBetaEngine, Certainty, Evaluator, Game, MatchStats, MctsEngine, SearchBudget,
+    Stopwatch, play_game,
 };
 use othello::{
-    HeuristicEval, Move, Othello, OthelloState, PatternEval, Side, decode_pattern, decode_resnet,
+    HeuristicEval, Move, Othello, OthelloState, Side, decode_pattern, decode_resnet,
     generate_xot_openings, perft,
 };
 use rand::rngs::StdRng;
@@ -46,6 +46,19 @@ enum Cmd {
         time_ms: u64,
         #[arg(long, default_value_t = 10)]
         positions: usize,
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
+    },
+    /// Benchmark exact endgame solving speed at a fixed remaining empty count (e.g. 16, 18, 20).
+    EndgameBench {
+        #[arg(long)]
+        weights: PathBuf,
+        #[arg(long, default_value_t = 16)]
+        empties: u32,
+        #[arg(long, default_value_t = 10)]
+        positions: usize,
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
     },
     /// Parallel self-play data generator (outputs packed binary records for GPU training).
     Selfplay {
@@ -116,6 +129,8 @@ enum Cmd {
         weights: Option<PathBuf>,
         #[arg(long, default_value_t = 64)]
         tt_mb: usize,
+        #[arg(long, default_value_t = 1)]
+        threads: usize,
     },
 }
 
@@ -214,10 +229,17 @@ fn cmd_perft(max_depth: u8) {
     }
 }
 
-fn cmd_bench(engine: &str, search: &str, weights: Option<&PathBuf>, time_ms: u64, positions: usize) {
+fn cmd_bench(
+    engine: &str,
+    search: &str,
+    weights: Option<&PathBuf>,
+    time_ms: u64,
+    positions: usize,
+    threads: usize,
+) {
     let eval = load_eval(engine, weights).expect("load eval");
     let openings = generate_xot_openings(positions, 2026);
-    let mut ab = AlphaBetaEngine::<Othello>::new(32);
+    let mut ab = AlphaBetaEngine::<Othello>::new(if threads > 1 { 128 } else { 32 });
     let mcts = MctsEngine::<Othello>::new();
     let mut total_nodes = 0u64;
     let mut total_ms = 0.0f64;
@@ -226,14 +248,22 @@ fn cmd_bench(engine: &str, search: &str, weights: Option<&PathBuf>, time_ms: u64
 
     for (i, pos) in openings.iter().enumerate() {
         ab.clear_tt();
-        let res = run_search(
-            &mut ab,
-            &mcts,
-            &eval,
-            search,
-            pos,
-            SearchBudget::time_ms(time_ms),
-        );
+        let res = match (&eval, search) {
+            (LoadedEval::Pattern(p), "pvs") if threads > 1 => {
+                ab.search_parallel(pos, SearchBudget::time_ms(time_ms), p.as_ref(), threads)
+            }
+            (LoadedEval::Heuristic(h), "pvs") if threads > 1 => {
+                ab.search_parallel(pos, SearchBudget::time_ms(time_ms), h, threads)
+            }
+            _ => run_search(
+                &mut ab,
+                &mcts,
+                &eval,
+                search,
+                pos,
+                SearchBudget::time_ms(time_ms),
+            ),
+        };
         total_nodes += res.nodes;
         total_ms += res.elapsed_ms;
         total_depth += res.depth as u64;
@@ -241,7 +271,7 @@ fn cmd_bench(engine: &str, search: &str, weights: Option<&PathBuf>, time_ms: u64
             exact_cnt += 1;
         }
         println!(
-            "pos {:02} (ply {:02}): move={} score={:+6.2} depth={:2} nodes={:9} ms={:6.1} cert={:?}",
+            "pos {:02} (ply {:02}): move={} score={:+6.2} depth={:2} nodes={:10} ms={:6.1} cert={:?}",
             i + 1,
             pos.ply(),
             res.best_action,
@@ -258,13 +288,66 @@ fn cmd_bench(engine: &str, search: &str, weights: Option<&PathBuf>, time_ms: u64
         0.0
     };
     println!(
-        "\nSummary ({engine}/{search}): avg_depth={:.2} total_nodes={} nps={:.0} ({:.2} MNPS) exact={}/{}",
+        "\nSummary ({engine}/{search} x{threads}T): avg_depth={:.2} total_nodes={} nps={:.0} ({:.2} MNPS) exact={}/{}",
         total_depth as f64 / openings.len() as f64,
         total_nodes,
         nps,
         nps / 1e6,
         exact_cnt,
         openings.len()
+    );
+}
+
+fn cmd_endgame_bench(weights: &PathBuf, empties: u32, positions: usize, threads: usize) {
+    let bytes = fs::read(weights).expect("read weights");
+    let eval = decode_pattern(&bytes).expect("decode pattern");
+    let mut rng = StdRng::seed_from_u64(0xE6D_2026);
+    let mut buf = ActionBuf::new();
+    let mut ab_gen = AlphaBetaEngine::<Othello>::new(8);
+    let mut test_pos = Vec::with_capacity(positions);
+    while test_pos.len() < positions {
+        let mut s = OthelloState::INITIAL;
+        while s.empty_count() > empties && Othello::terminal(&s).is_none() {
+            Othello::legal_actions(&s, &mut buf);
+            let acts = buf.as_slice();
+            if acts.is_empty() {
+                break;
+            }
+            let mv = if s.ply() < 10 || rng.gen_bool(0.15) {
+                acts[rng.gen_range(0..acts.len())]
+            } else {
+                ab_gen.search(&s, SearchBudget::depth(4), &eval).best_action
+            };
+            s = Othello::apply(&s, mv);
+        }
+        if s.empty_count() == empties && Othello::terminal(&s).is_none() {
+            test_pos.push(s);
+        }
+    }
+
+    let mut ab = AlphaBetaEngine::<Othello>::new(if threads > 1 { 128 } else { 32 }).with_mpc(false);
+    let mut tot_nodes = 0u64;
+    let mut tot_ms = 0.0f64;
+    for (i, pos) in test_pos.iter().enumerate() {
+        ab.clear_tt();
+        let res = ab.search_parallel(pos, SearchBudget::depth(empties as u8 + 4), &eval, threads);
+        assert_eq!(res.certainty, Certainty::Exact, "expected exact solve");
+        tot_nodes += res.nodes;
+        tot_ms += res.elapsed_ms;
+        println!(
+            "endgame {:02} ({empties} empties): move={} exact={:+3} nodes={:10} ms={:7.1}",
+            i + 1,
+            res.best_action,
+            res.score / 100,
+            res.nodes,
+            res.elapsed_ms
+        );
+    }
+    println!(
+        "\nEndgame Summary ({empties} empties, {threads}T): avg_ms={:.1} avg_nodes={:.0} nps={:.2} MNPS",
+        tot_ms / test_pos.len() as f64,
+        tot_nodes as f64 / test_pos.len() as f64,
+        (tot_nodes as f64) / (tot_ms * 1000.0)
     );
 }
 
@@ -294,7 +377,7 @@ fn cmd_selfplay(
         .into_par_iter()
         .flat_map(|g_idx| {
             let mut rng = StdRng::seed_from_u64(seed.wrapping_add((g_idx as u64).wrapping_mul(0x9e37_79b9)));
-            let mut ab = AlphaBetaEngine::<Othello>::new(2);
+            let mut ab = AlphaBetaEngine::<Othello>::new(8);
             let mut buf = ActionBuf::new();
             let mut state = OthelloState::INITIAL;
             let mut traj: Vec<(u64, u64, Side, u8, u8, u8, i16)> = Vec::with_capacity(60);
@@ -320,9 +403,9 @@ fn cmd_selfplay(
                     continue;
                 }
 
-                // Choose dynamic depth: naturally deeper near endgame when branching narrows
+                // Naturally solves last 18 empties exact (~6ms/game + 1ms TT warm-start!)
                 let empties = state.empty_count();
-                let target_depth = if empties <= 12 { 14 } else { depth };
+                let target_depth = if empties <= 18 { 24 } else { depth };
                 let res = match eval.as_ref() {
                     LoadedEval::Heuristic(h) => ab.search(&state, SearchBudget::depth(target_depth), h),
                     LoadedEval::Pattern(p) => ab.search(&state, SearchBudget::depth(target_depth), p.as_ref()),
@@ -438,25 +521,37 @@ fn cmd_mpc_data(weights: &PathBuf, out: &PathBuf, samples: usize, seed: u64) {
         }
     }
 
-    // Standard ProbCut pairs: (deep_depth, shallow_depth)
-    const PAIRS: [(u8, u8); 5] = [(4, 1), (5, 1), (6, 2), (7, 2), (8, 3)];
+    // Independent (dd, sd) same-parity grid up to dd=14 so `dd` and `sd` are completely
+    // de-correlated for fitting the true physical surface `sigma(empties, dd, sd)`!
+    const PAIRS: [(u8, u8); 16] = [
+        (4, 0), (5, 1), (6, 2), (7, 3),
+        (8, 2), (8, 4), (9, 3), (9, 5),
+        (10, 2), (10, 4), (11, 3), (11, 5),
+        (12, 4), (12, 6), (13, 5), (14, 6),
+    ];
 
     let rows: Vec<String> = positions
         .into_par_iter()
-        .flat_map(|s| {
-            let mut ab = AlphaBetaEngine::<Othello>::new(2).with_mpc(false);
-            let stage = PatternEval::stage_for_ply(s.ply());
+        .enumerate()
+        .flat_map(|(pos_idx, s)| {
+            let mut ab = AlphaBetaEngine::<Othello>::new(8).with_mpc(false);
+            let stage = eval.stage_for_ply(s.ply());
             let mut local = Vec::new();
-            let mut cache = [0i32; 9];
-            let mut computed = [false; 9];
+            let mut cache = [0i32; 15];
+            let mut computed = [false; 15];
+            // CRITICAL: compute depths in STRICT ASCENDING order `0..=max_d` so Root TT
+            // warm-start NEVER returns a deeper cached result for a shallower depth!
+            let max_d: u8 = if pos_idx < 160 { 14 } else { 12 };
+            let cap = max_d.min(s.empty_count().saturating_sub(3) as u8);
+            cache[0] = eval.evaluate(&s);
+            computed[0] = true;
+            for d in 1..=cap {
+                cache[d as usize] = ab.search(&s, SearchBudget::depth(d), eval.as_ref()).score;
+                computed[d as usize] = true;
+            }
             for &(dd, sd) in &PAIRS {
-                if !computed[sd as usize] {
-                    cache[sd as usize] = ab.search(&s, SearchBudget::depth(sd), eval.as_ref()).score;
-                    computed[sd as usize] = true;
-                }
-                if !computed[dd as usize] {
-                    cache[dd as usize] = ab.search(&s, SearchBudget::depth(dd), eval.as_ref()).score;
-                    computed[dd as usize] = true;
+                if dd > cap || !computed[dd as usize] || !computed[sd as usize] {
+                    continue;
                 }
                 local.push(format!("{stage},{dd},{sd},{},{}", cache[sd as usize], cache[dd as usize]));
             }
@@ -671,7 +766,14 @@ async fn main() {
             weights,
             time_ms,
             positions,
-        } => cmd_bench(&engine, &search, weights.as_ref(), time_ms, positions),
+            threads,
+        } => cmd_bench(&engine, &search, weights.as_ref(), time_ms, positions, threads),
+        Cmd::EndgameBench {
+            weights,
+            empties,
+            positions,
+            threads,
+        } => cmd_endgame_bench(&weights, empties, positions, threads),
         Cmd::Selfplay {
             out,
             games,
@@ -708,9 +810,10 @@ async fn main() {
             search,
             weights,
             tt_mb,
+            threads,
         } => {
             let eval = load_eval(&engine, weights.as_ref()).expect("load eval");
-            run_ws_server(&bind, eval, search, tt_mb)
+            run_ws_server(&bind, eval, search, tt_mb, threads)
                 .await
                 .expect("ws server error");
         }

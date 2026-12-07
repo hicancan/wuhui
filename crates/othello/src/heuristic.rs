@@ -1,4 +1,5 @@
-use crate::board::{Move, Othello, OthelloState, legal_moves_bb, solve_tiny_empties};
+use crate::board::{Move, Othello, OthelloState, legal_moves_bb};
+use crate::endgame::{solve_endgame_exact, stability_bounds_windowed};
 use gamecore::{Evaluator, Score};
 
 const CORNERS: u64 = 0x8100_0000_0000_0081;
@@ -115,16 +116,24 @@ impl Evaluator<Othello> for HeuristicEval {
     }
 
     #[inline]
+    fn exact_bounds(&self, state: &OthelloState, alpha: Score, beta: Score) -> Option<(Score, Score)> {
+        let (me, opp) = state.me_opp();
+        stability_bounds_windowed(me, opp, alpha, beta)
+    }
+
+    #[inline]
     fn fast_exact_leaf(
         &self,
         state: &OthelloState,
+        depth: u8,
         alpha: Score,
         beta: Score,
         nodes: &mut u64,
     ) -> Option<Score> {
-        if state.empty_count() <= 4 {
+        let e = state.empty_count();
+        if e <= 6 || (e <= 10 && (depth as u32) >= e) {
             let (me, opp) = state.me_opp();
-            Some(solve_tiny_empties(me, opp, alpha, beta, false, nodes))
+            Some(solve_endgame_exact(me, opp, alpha, beta, nodes))
         } else {
             None
         }

@@ -1,4 +1,7 @@
-use crate::pattern::{MpcEntry, PatternEval, TOTAL_PATTERN_WEIGHTS};
+use crate::pattern::{
+    MAX_STAGES, MOB_BINS, MpcEntry, NnueResidual, PATTERN_TABLE_STRIDE, PatternEval, STAGE_STRIDE,
+    canonical_packing,
+};
 use crate::resnet::{ResNetEval, SeResBlock};
 
 /// Normative binary weights contract (`weights.bin`).
@@ -6,11 +9,12 @@ use crate::resnet::{ResNetEval, SeResBlock};
 /// Header (8 bytes, little-endian):
 /// - `magic`: `[u8; 4] = *b"AOTH"`
 /// - `version`: `u16 = 1`
-/// - `kind`: `u16` (`1 = PatternV1`, `2 = ResNetV1`)
+/// - `kind`: `u16` (`2 = ResNetV1`, `3 = PatternV2` linear, `4 = PatternNnueV3` linear + SCReLU NNUE)
 pub const MAGIC: &[u8; 4] = b"AOTH";
 pub const FORMAT_VERSION: u16 = 1;
-pub const KIND_PATTERN_V1: u16 = 1;
 pub const KIND_RESNET_V1: u16 = 2;
+pub const KIND_PATTERN_V2: u16 = 3;
+pub const KIND_PATTERN_NNUE_V3: u16 = 4;
 
 #[derive(Debug)]
 pub enum FormatError {
@@ -72,6 +76,11 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    fn read_i8_vec(&mut self, n: usize) -> Result<Vec<i8>, FormatError> {
+        let raw = self.take(n)?;
+        Ok(raw.iter().map(|&b| b as i8).collect())
+    }
+
     fn read_i16_vec(&mut self, n: usize) -> Result<Vec<i16>, FormatError> {
         let raw = self.take(n * 2)?;
         let mut out = Vec::with_capacity(n);
@@ -97,14 +106,30 @@ pub fn peek_kind(bytes: &[u8]) -> Result<u16, FormatError> {
 }
 
 pub fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
-    let mut out = Vec::with_capacity(16 + eval.weights.len() * 2 + eval.mpc_table.len() * 16);
+    let pack = canonical_packing();
+    let num_stages = eval.num_stages;
+    let packed_total = num_stages * pack.packed_stage_stride;
+    let packed_feat_stride = pack.packed_stage_stride - 1;
+    let kind = if eval.nnue.is_some() {
+        KIND_PATTERN_NNUE_V3
+    } else {
+        KIND_PATTERN_V2
+    };
+    let mut out = Vec::with_capacity(24 + packed_total * 2 + eval.mpc_table.len() * 16);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&KIND_PATTERN_V1.to_le_bytes());
-    out.extend_from_slice(&(eval.weights.len() as u32).to_le_bytes());
+    out.extend_from_slice(&kind.to_le_bytes());
+    out.extend_from_slice(&(num_stages as u32).to_le_bytes());
+    out.extend_from_slice(&(pack.packed_stage_stride as u32).to_le_bytes());
     out.extend_from_slice(&(eval.mpc_table.len() as u32).to_le_bytes());
-    for &w in &eval.weights {
-        out.extend_from_slice(&w.to_le_bytes());
+    if let Some(ref nnue) = eval.nnue {
+        out.extend_from_slice(&(nnue.hidden as u32).to_le_bytes());
+    }
+    for st in 0..num_stages {
+        let base = st * STAGE_STRIDE;
+        for &src in &pack.packed_sources {
+            out.extend_from_slice(&eval.weights[base + src as usize].to_le_bytes());
+        }
     }
     for &(stage, depth, e) in &eval.mpc_table {
         out.push(stage);
@@ -115,24 +140,60 @@ pub fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
         out.extend_from_slice(&e.b.to_le_bytes());
         out.extend_from_slice(&e.sigma.to_le_bytes());
     }
+    if let Some(ref nnue) = eval.nnue {
+        let h = nnue.hidden;
+        for &src in &pack.packed_sources[..packed_feat_stride] {
+            let off = (src as usize) * h;
+            for &v in &nnue.emb_old[off..off + h] {
+                out.push(v as u8);
+            }
+        }
+        for &v in &nnue.st_bias {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &nnue.out_w {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &v in &nnue.out_b {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
     out
 }
 
 pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
     let kind = peek_kind(bytes)?;
-    if kind != KIND_PATTERN_V1 {
+    if kind != KIND_PATTERN_V2 && kind != KIND_PATTERN_NNUE_V3 {
         return Err(FormatError::UnexpectedKind {
-            expected: KIND_PATTERN_V1,
+            expected: KIND_PATTERN_NNUE_V3,
             actual: kind,
         });
     }
+    let pack = canonical_packing();
     let mut r = Reader::new(&bytes[8..]);
-    let w_len = r.read_u32()? as usize;
+    let num_stages = r.read_u32()? as usize;
+    let packed_stride = r.read_u32()? as usize;
     let mpc_len = r.read_u32()? as usize;
-    if w_len != TOTAL_PATTERN_WEIGHTS {
+    let nnue_hidden = if kind == KIND_PATTERN_NNUE_V3 {
+        r.read_u32()? as usize
+    } else {
+        0
+    };
+    if num_stages == 0 || num_stages > MAX_STAGES || packed_stride != pack.packed_stage_stride {
         return Err(FormatError::Truncated);
     }
-    let weights = r.read_i16_vec(w_len)?;
+    if nnue_hidden != 0 && nnue_hidden != 32 && nnue_hidden != 64 {
+        return Err(FormatError::Truncated);
+    }
+    let packed = r.read_i16_vec(num_stages * packed_stride)?;
+    let mut weights = vec![0i16; num_stages * STAGE_STRIDE];
+    for st in 0..num_stages {
+        let p_base = st * packed_stride;
+        let w_base = st * STAGE_STRIDE;
+        for (i, &p_off) in pack.expand_from_packed.iter().enumerate() {
+            weights[w_base + i] = packed[p_base + p_off as usize];
+        }
+    }
     let mut mpc_table = Vec::with_capacity(mpc_len);
     for _ in 0..mpc_len {
         let stage = r.read_u8()?;
@@ -153,7 +214,32 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
             },
         ));
     }
-    Ok(PatternEval::new(weights, mpc_table))
+    let nnue = if nnue_hidden > 0 {
+        let packed_feat_stride = packed_stride - 1;
+        let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
+        let packed_emb = r.read_i8_vec(packed_feat_stride * nnue_hidden)?;
+        let mut emb_old = vec![0i8; feat_space * nnue_hidden];
+        for i in 0..feat_space {
+            let p_off = pack.expand_from_packed[i] as usize;
+            let src = p_off * nnue_hidden;
+            let dst = i * nnue_hidden;
+            emb_old[dst..dst + nnue_hidden].copy_from_slice(&packed_emb[src..src + nnue_hidden]);
+        }
+        let st_bias = r.read_i16_vec(num_stages * nnue_hidden)?;
+        let out_w = r.read_i16_vec(num_stages * nnue_hidden)?;
+        let out_b = r.read_i16_vec(num_stages)?;
+        Some(NnueResidual::new(
+            nnue_hidden,
+            num_stages,
+            emb_old,
+            st_bias,
+            out_w,
+            out_b,
+        ))
+    } else {
+        None
+    };
+    Ok(PatternEval::new_with_nnue(weights, mpc_table, nnue))
 }
 
 pub fn decode_resnet(bytes: &[u8]) -> Result<ResNetEval, FormatError> {

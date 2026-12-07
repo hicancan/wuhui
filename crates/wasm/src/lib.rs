@@ -1,7 +1,7 @@
 use gamecore::{AlphaBetaEngine, MctsEngine, SearchBudget};
 use othello::{
-    HeuristicEval, KIND_PATTERN_V1, KIND_RESNET_V1, Move, OthelloState, PatternEval, ResNetEval,
-    Side, decode_pattern, decode_resnet, peek_kind,
+    HeuristicEval, KIND_PATTERN_NNUE_V3, KIND_PATTERN_V2, KIND_RESNET_V1, Move, OthelloState,
+    PatternEval, ResNetEval, Side, decode_pattern, decode_resnet, peek_kind,
 };
 use protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 use serde::Serialize;
@@ -80,7 +80,7 @@ impl WasmEngine {
     pub fn load_weights(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
         let kind = peek_kind(bytes).map_err(|e| JsValue::from_str(&format!("bad weights: {e}")))?;
         match kind {
-            KIND_PATTERN_V1 => {
+            KIND_PATTERN_V2 | KIND_PATTERN_NNUE_V3 => {
                 let eval = decode_pattern(bytes)
                     .map_err(|e| JsValue::from_str(&format!("decode pattern: {e}")))?;
                 self.pattern = Some(eval);

@@ -9,15 +9,27 @@ pub struct MpcParams {
     pub a: f32,
     pub b: f32,
     pub sigma: f32,
-    /// Confidence multiplier (e.g. 1.5 ~ 2.0 standard deviations).
+    /// Confidence multiplier (e.g. 1.6 ~ 2.1 standard deviations).
     pub t_sigma: f32,
 }
 
 /// Evaluation interface mapping non-terminal states to the same unified score
-/// space as `Game::terminal`, plus optional policy priors and move ordering hints.
+/// space as `Game::terminal`, plus optional policy priors, ordering, and exact bounds.
 pub trait Evaluator<G: Game>: Send + Sync {
     /// Expected final score from the perspective of `G::current_player(state)`.
     fn evaluate(&self, state: &G::State) -> Score;
+
+    /// Fused `depth == 0` leaf check returning `(score, is_exact_terminal)`.
+    /// Evaluators that also compute mobility inside `evaluate` can override this to avoid
+    /// running duplicate terminal move-generation on every search leaf.
+    #[inline]
+    fn evaluate_leaf(&self, state: &G::State) -> (Score, bool) {
+        if let Some(term) = G::terminal(state) {
+            (term, true)
+        } else {
+            (self.evaluate(state), false)
+        }
+    }
 
     /// Optional action prior probabilities (must sum to ~1.0 over `actions`).
     fn policy(&self, _state: &G::State, actions: &[G::Action], out_priors: &mut [f32]) {
@@ -47,6 +59,19 @@ pub trait Evaluator<G: Game>: Send + Sync {
         0
     }
 
+    /// Rich interior move ordering using both parent state and already-computed `next` state.
+    /// Defaults to static `move_order_hint`.
+    #[inline]
+    fn order_move_score(
+        &self,
+        state: &G::State,
+        action: G::Action,
+        _next: &G::State,
+        _depth: u8,
+    ) -> i32 {
+        self.move_order_hint(state, action)
+    }
+
     /// Optional calibrated Multi-ProbCut parameters.
     #[inline]
     fn mpc_params(&self, _ply: u16, _depth: u8) -> Option<MpcParams> {
@@ -60,16 +85,49 @@ pub trait Evaluator<G: Game>: Send + Sync {
         2047
     }
 
-    /// Optional fast exact leaf solver hook (e.g. bitboard last-4-empties micro-kernel).
-    /// Returns `None` if this state is not handled by a specialized base case.
+    /// Optional mathematically sound exact score bounds `(lb, ub)` achievable from `state`
+    /// given the active search window `[alpha, beta]` (so evaluators can skip stability checks
+    /// that cannot possibly cause a cutoff).
+    /// Must satisfy `lb <= true_value(state) <= ub`.
+    #[inline]
+    fn exact_bounds(&self, _state: &G::State, _alpha: Score, _beta: Score) -> Option<(Score, Score)> {
+        None
+    }
+
+    /// Optional exact ply horizon remaining until terminal from `state` (e.g. Othello empty count).
+    /// Enables midgame->endgame direct jump and selectivity-stratified iterative widening without
+    /// any game-specific logic in `gamecore`.
+    #[inline]
+    fn exact_horizon(&self, _state: &G::State) -> Option<u8> {
+        None
+    }
+
+    /// Optional specialized fast exact solver hook (e.g. bitboard small-empties endgame solver).
+    /// `depth` is the remaining search depth so evaluators can dispatch dedicated exact solvers
+    /// when `depth >= empties` (e.g. `<= 12` empties) or unconditionally at tiny leaves (`<= 6`).
     #[inline]
     fn fast_exact_leaf(
         &self,
         _state: &G::State,
+        _depth: u8,
         _alpha: Score,
         _beta: Score,
         _nodes: &mut u64,
     ) -> Option<Score> {
+        None
+    }
+
+    /// Optional specialized fast shallow heuristic search hook for `depth == 1` or `depth == 2`
+    /// (e.g. incremental SIMD pattern evaluation without full state copying).
+    #[inline]
+    fn fast_shallow_leaf(
+        &self,
+        _state: &G::State,
+        _depth: u8,
+        _alpha: Score,
+        _beta: Score,
+        _nodes: &mut u64,
+    ) -> Option<(Score, bool)> {
         None
     }
 }

@@ -1,41 +1,322 @@
 use crate::budget::{MoveEval, SearchBudget, SearchResult, Stopwatch};
 use crate::eval::Evaluator;
 use crate::game::{ActionBuf, Certainty, Game, SCORE_INF, Score};
-use crate::tt::{Bound, TranspositionTable};
+use crate::tt::{Bound, SEL_EXACT, SEL_FULL_WIDTH, TranspositionTable};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Condvar, Mutex};
 
 const MAX_PLY: usize = 128;
+#[cfg(not(target_arch = "wasm32"))]
+const YBWC_MIN_DEPTH: u8 = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const YBWC_MIN_MOVES: usize = 2;
+#[cfg(not(target_arch = "wasm32"))]
+const YBWC_MAX_HELPERS_PV: usize = 8;
+#[cfg(not(target_arch = "wasm32"))]
+const YBWC_MAX_HELPERS_NWS: usize = 4;
 
-/// Budget-driven Iterative Deepening PVS Alpha-Beta engine.
-///
-/// Unified mechanism:
-/// - Midgame heuristic search and exact endgame solving share the same loop and score space.
-/// - Whenever a full iteration proves `Certainty::Exact` (every determining branch reached
-///   `Game::terminal`), deepening stops automatically with zero hardcoded endgame move thresholds.
-/// - Supports optional statistically calibrated Multi-ProbCut (MPC) and optional chance nodes
-///   (`G::HAS_CHANCE`, compiled out at zero cost for deterministic games).
+/// Map active MPC confidence `t_sigma` to compact 3-bit selectivity level (`0..=5`).
+/// Strict lattice invariant: a TT entry with selectivity `s_e` may satisfy a query at `s_q`
+/// IF AND ONLY IF `s_e >= s_q` (or `entry.certainty == Exact`).
+#[inline(always)]
+fn selectivity_level(use_mpc: bool, t_override: Option<f32>) -> u8 {
+    if !use_mpc {
+        return SEL_FULL_WIDTH;
+    }
+    let t = t_override.unwrap_or(1.15);
+    if t <= 1.25 {
+        0
+    } else if t <= 1.65 {
+        1
+    } else if t <= 2.25 {
+        2
+    } else if t <= 2.95 {
+        3
+    } else {
+        4
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct SplitPoint<G: Game> {
+    moves: Vec<(G::Action, G::State)>,
+    next_idx: AtomicUsize,
+    pending: AtomicUsize,
+    active_helpers: AtomicUsize,
+    max_helpers: usize,
+    cur_player: usize,
+    depth: u8,
+    ply: usize,
+    use_mpc: bool,
+    mpc_t_override: Option<f32>,
+    mpc_level: u8,
+    exact_solve_pass: bool,
+    alpha: AtomicI32,
+    beta: Score,
+    is_pv: bool,
+    cutoff: Arc<AtomicBool>,
+    all_exact: AtomicBool,
+    best_mutex: Mutex<(Score, Option<G::Action>, bool, Vec<(G::Action, Score, bool)>)>,
+    record_all: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<G: Game> SplitPoint<G> {
+    fn new(
+        moves: Vec<(G::Action, G::State)>,
+        cur_player: usize,
+        depth: u8,
+        ply: usize,
+        use_mpc: bool,
+        mpc_t_override: Option<f32>,
+        mpc_level: u8,
+        exact_solve_pass: bool,
+        init_alpha: Score,
+        beta: Score,
+        is_pv: bool,
+        record_all: bool,
+    ) -> Self {
+        let len = moves.len();
+        Self {
+            moves,
+            next_idx: AtomicUsize::new(0),
+            pending: AtomicUsize::new(len),
+            active_helpers: AtomicUsize::new(0),
+            max_helpers: if is_pv { YBWC_MAX_HELPERS_PV } else { YBWC_MAX_HELPERS_NWS },
+            cur_player,
+            depth,
+            ply,
+            use_mpc,
+            mpc_t_override,
+            mpc_level,
+            exact_solve_pass,
+            alpha: AtomicI32::new(init_alpha),
+            beta,
+            is_pv,
+            cutoff: Arc::new(AtomicBool::new(false)),
+            all_exact: AtomicBool::new(true),
+            best_mutex: Mutex::new((-SCORE_INF, None, false, Vec::new())),
+            record_all,
+        }
+    }
+
+    #[inline]
+    fn claim_helper(&self) -> Option<usize> {
+        if self.cutoff.load(Ordering::Relaxed) {
+            return None;
+        }
+        let prev = self.active_helpers.fetch_add(1, Ordering::AcqRel);
+        if prev >= self.max_helpers {
+            self.active_helpers.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        let idx = self.next_idx.fetch_add(1, Ordering::AcqRel);
+        if idx < self.moves.len() {
+            Some(idx)
+        } else {
+            self.active_helpers.fetch_sub(1, Ordering::Relaxed);
+            None
+        }
+    }
+
+    #[inline]
+    fn release_helper(&self) {
+        self.active_helpers.fetch_sub(1, Ordering::Release);
+    }
+
+    #[inline]
+    fn claim(&self) -> Option<usize> {
+        if self.cutoff.load(Ordering::Relaxed) {
+            return None;
+        }
+        let idx = self.next_idx.fetch_add(1, Ordering::AcqRel);
+        if idx < self.moves.len() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    fn finish_move(&self, action: G::Action, score: Score, exact: bool, aborted: bool) {
+        if !aborted && !self.cutoff.load(Ordering::Relaxed) {
+            if !exact {
+                self.all_exact.store(false, Ordering::Relaxed);
+            }
+            if score > self.alpha.load(Ordering::Relaxed) {
+                self.alpha.fetch_max(score, Ordering::AcqRel);
+            }
+            {
+                let mut g = self.best_mutex.lock().unwrap();
+                if self.record_all {
+                    g.3.push((action, score, exact));
+                }
+                if score > g.0 {
+                    g.0 = score;
+                    g.1 = Some(action);
+                    g.2 = exact;
+                }
+            }
+            if score >= self.beta {
+                self.cutoff.store(true, Ordering::Release);
+            }
+        }
+        self.pending.fetch_sub(1, Ordering::Release);
+    }
+
+    fn drain_unclaimed_on_cutoff(&self) {
+        while let Some(_) = {
+            let idx = self.next_idx.fetch_add(1, Ordering::AcqRel);
+            if idx < self.moves.len() { Some(idx) } else { None }
+        } {
+            self.pending.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct YbwcPool<G: Game> {
+    splits: Mutex<Vec<Arc<SplitPoint<G>>>>,
+    cv: Condvar,
+    active_count: AtomicUsize,
+    max_active: usize,
+    global_stop: Arc<AtomicBool>,
+    stopwatch: Stopwatch,
+    max_time_ms: Option<f64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<G: Game> YbwcPool<G> {
+    fn new(n_threads: usize, global_stop: Arc<AtomicBool>, max_time_ms: Option<f64>) -> Self {
+        Self {
+            splits: Mutex::new(Vec::with_capacity(n_threads * 4)),
+            cv: Condvar::new(),
+            active_count: AtomicUsize::new(0),
+            max_active: (n_threads * 3).max(8),
+            global_stop,
+            stopwatch: Stopwatch::start_new(),
+            max_time_ms,
+        }
+    }
+
+    #[inline]
+    fn can_split(&self) -> bool {
+        self.active_count.load(Ordering::Relaxed) < self.max_active
+            && !self.global_stop.load(Ordering::Relaxed)
+    }
+
+    fn push_split(&self, sp: Arc<SplitPoint<G>>) {
+        let mut q = self.splits.lock().unwrap();
+        q.push(sp);
+        self.active_count.store(q.len(), Ordering::Relaxed);
+        self.cv.notify_all();
+    }
+
+    fn remove_split(&self, sp: &Arc<SplitPoint<G>>) {
+        let mut q = self.splits.lock().unwrap();
+        if let Some(pos) = q.iter().position(|x| Arc::ptr_eq(x, sp)) {
+            q.swap_remove(pos);
+        }
+        self.active_count.store(q.len(), Ordering::Relaxed);
+    }
+
+    /// Steal one unclaimed move from an active split with `sp.depth < max_depth`.
+    /// Strict depth monotonicity (`sp.depth < max_depth`) guarantees deadlock freedom!
+    fn steal(&self, max_depth: u8) -> Option<(Arc<SplitPoint<G>>, usize)> {
+        if self.active_count.load(Ordering::Relaxed) == 0 {
+            return None;
+        }
+        let q = self.splits.lock().unwrap();
+        // Prefer highest-depth eligible split (largest subtree = minimum parallel overhead)
+        let mut best_i: Option<usize> = None;
+        let mut best_d: u8 = 0;
+        for (i, sp) in q.iter().enumerate() {
+            if sp.depth < max_depth
+                && !sp.cutoff.load(Ordering::Relaxed)
+                && sp.active_helpers.load(Ordering::Relaxed) < sp.max_helpers
+                && sp.next_idx.load(Ordering::Relaxed) < sp.moves.len()
+                && (best_i.is_none() || sp.depth > best_d)
+            {
+                best_i = Some(i);
+                best_d = sp.depth;
+            }
+        }
+        if let Some(i) = best_i {
+            let sp = Arc::clone(&q[i]);
+            drop(q);
+            if let Some(idx) = sp.claim_helper() {
+                return Some((sp, idx));
+            }
+        }
+        None
+    }
+}
+
+/// Budget-driven Iterative Deepening PVS Alpha-Beta engine with:
+/// - Selectivity-stratified 4-way 64B cache-line-aligned Lock-Free Atomic Transposition Table
+/// - Direct Midgame->Endgame Horizon Jump + Multi-Stage Selectivity Widening Ladder
+/// - Cooperative Deadlock-Free YBWC Parallel Tree Splitting (strict depth-DAG work stealing)
+/// - Root One-Sided Aspiration Windows + Partial Deep Refutation Preservation
+/// - Enhanced Transposition Cutoff (ETC) + TT/killer/history/shallow-search interior ordering
+/// - Window-gated symmetric exact stability bounds + fast specialized leaf/endgame hooks
+/// - Non-PV Bayesian pre-gated Multi-ProbCut (strictly selectivity-stratified, zero TT poisoning)
 pub struct AlphaBetaEngine<G: Game> {
-    tt: TranspositionTable<G::Action>,
+    tt: Arc<TranspositionTable<G>>,
     killers: [[Option<G::Action>; 2]; MAX_PLY],
+    history: [i32; 128],
     nodes: u64,
     aborted: bool,
     stopwatch: Stopwatch,
     max_time_ms: Option<f64>,
     max_nodes: Option<u64>,
     use_mpc: bool,
+    mpc_t_override: Option<f32>,
+    mpc_level: u8,
+    exact_solve_pass: bool,
+    in_ordering: bool,
+    in_iid: bool,
+    external_stop: Option<Arc<AtomicBool>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    local_stops: Vec<Arc<AtomicBool>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    ybwc: Option<Arc<YbwcPool<G>>>,
 }
 
 impl<G: Game> AlphaBetaEngine<G> {
     pub fn new(tt_mb: usize) -> Self {
+        Self::with_shared_tt(Arc::new(TranspositionTable::with_mb(tt_mb)))
+    }
+
+    pub fn with_shared_tt(tt: Arc<TranspositionTable<G>>) -> Self {
         Self {
-            tt: TranspositionTable::with_mb(tt_mb),
+            tt,
             killers: [[None; 2]; MAX_PLY],
+            history: [0; 128],
             nodes: 0,
             aborted: false,
             stopwatch: Stopwatch::start_new(),
             max_time_ms: None,
             max_nodes: None,
             use_mpc: true,
+            mpc_t_override: None,
+            mpc_level: 0,
+            exact_solve_pass: false,
+            in_ordering: false,
+            in_iid: false,
+            external_stop: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            local_stops: Vec::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            ybwc: None,
         }
+    }
+
+    pub fn shared_tt(&self) -> Arc<TranspositionTable<G>> {
+        Arc::clone(&self.tt)
     }
 
     pub fn with_mpc(mut self, enabled: bool) -> Self {
@@ -43,8 +324,24 @@ impl<G: Game> AlphaBetaEngine<G> {
         self
     }
 
-    pub fn clear_tt(&mut self) {
+    pub fn clear_tt(&self) {
         self.tt.clear();
+    }
+
+    #[inline]
+    fn cur_sel(&self) -> u8 {
+        if self.exact_solve_pass && !self.use_mpc {
+            SEL_EXACT
+        } else {
+            selectivity_level(self.use_mpc, self.mpc_t_override)
+        }
+    }
+
+    #[inline]
+    fn decay_history(&mut self) {
+        for h in &mut self.history {
+            *h >>= 2;
+        }
     }
 
     #[inline]
@@ -58,14 +355,300 @@ impl<G: Game> AlphaBetaEngine<G> {
             self.aborted = true;
             return true;
         }
-        if (self.nodes & check_mask) == 0
-            && let Some(limit_ms) = self.max_time_ms
+        if (self.nodes & check_mask) == 0 {
+            if let Some(ref stop) = self.external_stop
+                && stop.load(Ordering::Relaxed)
+            {
+                self.aborted = true;
+                return true;
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                for ls in &self.local_stops {
+                    if ls.load(Ordering::Relaxed) {
+                        self.aborted = true;
+                        return true;
+                    }
+                }
+            }
+            if let Some(limit_ms) = self.max_time_ms
+                && self.stopwatch.elapsed_ms() >= limit_ms
+            {
+                self.aborted = true;
+                if let Some(ref stop) = self.external_stop {
+                    stop.store(true, Ordering::Relaxed);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn global_stopped(&self) -> bool {
+        if let Some(ref s) = self.external_stop
+            && s.load(Ordering::Relaxed)
+        {
+            return true;
+        }
+        if let Some(limit_ms) = self.max_time_ms
             && self.stopwatch.elapsed_ms() >= limit_ms
         {
-            self.aborted = true;
+            if let Some(ref s) = self.external_stop {
+                s.store(true, Ordering::Relaxed);
+            }
             return true;
         }
         false
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn any_stopped(&self) -> bool {
+        if self.global_stopped() {
+            return true;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for ls in &self.local_stops {
+            if ls.load(Ordering::Relaxed) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Cooperative YBWC multi-threaded search sharing this engine's lock-free selectivity-stratified TT.
+    /// All worker threads cooperate on the exact same narrow `[alpha, beta]` window and selectivity
+    /// level, splitting only after Move #0 completes without beta cutoff.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn search_parallel<E: Evaluator<G>>(
+        &mut self,
+        root: &G::State,
+        budget: SearchBudget,
+        eval: &E,
+        threads: usize,
+    ) -> SearchResult<G::Action> {
+        let n_threads = threads.max(1);
+        if n_threads == 1 {
+            return self.search(root, budget, eval);
+        }
+
+        self.tt.new_generation();
+        let stop = Arc::new(AtomicBool::new(false));
+        let extra_nodes = Arc::new(AtomicU64::new(0));
+        let tt = Arc::clone(&self.tt);
+        let pool = Arc::new(YbwcPool::new(
+            n_threads,
+            Arc::clone(&stop),
+            budget.max_time_ms.map(|m| m as f64),
+        ));
+
+        let mut res = std::thread::scope(|s| {
+            for _tid in 1..n_threads {
+                let tt_c = Arc::clone(&tt);
+                let stop_c = Arc::clone(&stop);
+                let nodes_c = Arc::clone(&extra_nodes);
+                let pool_c = Arc::clone(&pool);
+                s.spawn(move || {
+                    let mut worker = AlphaBetaEngine::with_shared_tt(tt_c);
+                    worker.external_stop = Some(Arc::clone(&stop_c));
+                    worker.max_time_ms = pool_c.max_time_ms;
+                    worker.stopwatch = pool_c.stopwatch;
+                    worker.ybwc = Some(Arc::clone(&pool_c));
+                    worker.run_ybwc_worker(&pool_c, eval);
+                    nodes_c.fetch_add(worker.nodes, Ordering::Relaxed);
+                });
+            }
+
+            self.external_stop = Some(Arc::clone(&stop));
+            self.ybwc = Some(Arc::clone(&pool));
+            let r = self.search_inner(root, budget, eval, false);
+            stop.store(true, Ordering::Release);
+            pool.cv.notify_all();
+            self.ybwc = None;
+            self.external_stop = None;
+            self.local_stops.clear();
+            r
+        });
+
+        res.nodes += extra_nodes.load(Ordering::Relaxed);
+        res
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn run_ybwc_worker<E: Evaluator<G>>(&mut self, pool: &Arc<YbwcPool<G>>, eval: &E) {
+        let mut idle_spins = 0u32;
+        while !pool.global_stop.load(Ordering::Relaxed) {
+            if let Some((sp, idx)) = pool.steal(u8::MAX) {
+                idle_spins = 0;
+                self.execute_split_move(&sp, idx, eval);
+                sp.release_helper();
+            } else {
+                idle_spins += 1;
+                if idle_spins < 64 {
+                    std::hint::spin_loop();
+                } else {
+                    let q = pool.splits.lock().unwrap();
+                    if !pool.global_stop.load(Ordering::Relaxed) && q.is_empty() {
+                        let _ = pool
+                            .cv
+                            .wait_timeout(q, std::time::Duration::from_micros(200))
+                            .unwrap();
+                    }
+                    idle_spins = 0;
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn execute_split_move<E: Evaluator<G>>(
+        &mut self,
+        sp: &Arc<SplitPoint<G>>,
+        idx: usize,
+        eval: &E,
+    ) {
+        let (action, next) = sp.moves[idx];
+        let sign = if G::current_player(&next) == sp.cur_player {
+            1
+        } else {
+            -1
+        };
+
+        let saved_use_mpc = self.use_mpc;
+        let saved_t = self.mpc_t_override;
+        let saved_mpc_lvl = self.mpc_level;
+        let saved_exact_pass = self.exact_solve_pass;
+        let saved_aborted = self.aborted;
+
+        self.use_mpc = sp.use_mpc;
+        self.mpc_t_override = sp.mpc_t_override;
+        self.mpc_level = sp.mpc_level;
+        self.exact_solve_pass = sp.exact_solve_pass;
+        self.aborted = false;
+
+        // Check cutoff before starting
+        if sp.cutoff.load(Ordering::Relaxed) || self.global_stopped() {
+            sp.finish_move(action, -SCORE_INF, false, true);
+            self.use_mpc = saved_use_mpc;
+            self.mpc_t_override = saved_t;
+            self.mpc_level = saved_mpc_lvl;
+            self.exact_solve_pass = saved_exact_pass;
+            self.aborted = saved_aborted;
+            return;
+        }
+
+        // Register split's cutoff flag so any sibling beta cutoff cancels this subtree immediately!
+        self.local_stops.push(Arc::clone(&sp.cutoff));
+
+        let live_alpha = sp.alpha.load(Ordering::Acquire);
+        let child_d = sp.depth - 1;
+        let (score, exact) = {
+            let (ps_raw, pex) = if sign == -1 {
+                self.negamax(&next, child_d, -live_alpha - 1, -live_alpha, sp.ply + 1, eval)
+            } else {
+                self.negamax(&next, child_d, live_alpha, live_alpha + 1, sp.ply + 1, eval)
+            };
+            let ps = sign * ps_raw;
+            if !self.aborted && !sp.cutoff.load(Ordering::Relaxed) && sp.is_pv && ps > live_alpha && ps < sp.beta {
+                let fresh_a = sp.alpha.load(Ordering::Acquire).max(live_alpha);
+                if fresh_a < sp.beta {
+                    let (fs_raw, fex) = if sign == -1 {
+                        self.negamax(&next, child_d, -sp.beta, -fresh_a, sp.ply + 1, eval)
+                    } else {
+                        self.negamax(&next, child_d, fresh_a, sp.beta, sp.ply + 1, eval)
+                    };
+                    (sign * fs_raw, fex)
+                } else {
+                    (ps, pex)
+                }
+            } else {
+                (ps, pex)
+            }
+        };
+
+        self.local_stops.pop();
+
+        let was_aborted = self.aborted || sp.cutoff.load(Ordering::Relaxed);
+        sp.finish_move(action, score, exact, was_aborted);
+
+        self.use_mpc = saved_use_mpc;
+        self.mpc_t_override = saved_t;
+        self.mpc_level = saved_mpc_lvl;
+        self.exact_solve_pass = saved_exact_pass;
+        self.aborted = saved_aborted || self.any_stopped();
+    }
+
+    /// Execute remaining moves of a node cooperatively via YBWC, with master immediately
+    /// joining the sibling loop and deadlock-free depth-ordered helping while waiting.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[allow(clippy::too_many_arguments)]
+    fn run_ybwc_split<E: Evaluator<G>>(
+        &mut self,
+        pool: &Arc<YbwcPool<G>>,
+        moves: Vec<(G::Action, G::State)>,
+        cur_player: usize,
+        depth: u8,
+        ply: usize,
+        alpha: Score,
+        beta: Score,
+        is_pv: bool,
+        record_all: bool,
+        eval: &E,
+    ) -> (Score, Option<G::Action>, bool, bool, Vec<(G::Action, Score, bool)>) {
+        let sp = Arc::new(SplitPoint::new(
+            moves,
+            cur_player,
+            depth,
+            ply,
+            self.use_mpc,
+            self.mpc_t_override,
+            self.mpc_level,
+            self.exact_solve_pass,
+            alpha,
+            beta,
+            is_pv,
+            record_all,
+        ));
+        pool.push_split(Arc::clone(&sp));
+
+        // Master immediately claims and searches siblings alongside workers!
+        while let Some(idx) = sp.claim() {
+            self.execute_split_move(&sp, idx, eval);
+            if sp.cutoff.load(Ordering::Acquire) || self.any_stopped() {
+                break;
+            }
+        }
+        if sp.cutoff.load(Ordering::Acquire) || self.any_stopped() {
+            sp.cutoff.store(true, Ordering::Release);
+            sp.drain_unclaimed_on_cutoff();
+        }
+
+        // Deadlock-free helpful-master wait: only steal strictly shallower splits (`depth < sp.depth`)
+        while sp.pending.load(Ordering::Acquire) > 0 {
+            if self.any_stopped() {
+                sp.cutoff.store(true, Ordering::Release);
+                sp.drain_unclaimed_on_cutoff();
+                std::hint::spin_loop();
+                continue;
+            }
+            if let Some((sub_sp, sub_idx)) = pool.steal(depth) {
+                self.execute_split_move(&sub_sp, sub_idx, eval);
+                sub_sp.release_helper();
+            } else {
+                std::hint::spin_loop();
+            }
+        }
+
+        pool.remove_split(&sp);
+        let all_ex = sp.all_exact.load(Ordering::Acquire);
+        let mut g = sp.best_mutex.lock().unwrap();
+        let best_sc = g.0;
+        let best_act = g.1;
+        let best_ex = g.2;
+        let recorded = std::mem::take(&mut g.3);
+        (best_sc, best_act, best_ex, all_ex, recorded)
     }
 
     pub fn search<E: Evaluator<G>>(
@@ -74,8 +657,23 @@ impl<G: Game> AlphaBetaEngine<G> {
         budget: SearchBudget,
         eval: &E,
     ) -> SearchResult<G::Action> {
-        self.tt.new_generation();
+        self.search_inner(root, budget, eval, true)
+    }
+
+    fn search_inner<E: Evaluator<G>>(
+        &mut self,
+        root: &G::State,
+        budget: SearchBudget,
+        eval: &E,
+        bump_gen: bool,
+    ) -> SearchResult<G::Action> {
+        if bump_gen {
+            self.tt.new_generation();
+        }
         self.killers = [[None; 2]; MAX_PLY];
+        self.decay_history();
+        self.mpc_level = 0;
+        self.in_ordering = false;
         self.nodes = 0;
         self.aborted = false;
         self.stopwatch = Stopwatch::start_new();
@@ -89,6 +687,38 @@ impl<G: Game> AlphaBetaEngine<G> {
             !root_actions.is_empty(),
             "search called on state with no legal actions"
         );
+        if !budget.analyze_all_moves && budget.max_time_ms.is_some() && root_actions.len() == 1 {
+            let only = root_actions[0];
+            let next = G::apply(root, only);
+            let sign = if G::current_player(&next) == G::current_player(root) {
+                1
+            } else {
+                -1
+            };
+            let (s, ex) = eval.evaluate_leaf(&next);
+            let sc = sign * s;
+            let cert = if ex {
+                Certainty::Exact
+            } else {
+                Certainty::Heuristic
+            };
+            return SearchResult {
+                best_action: only,
+                score: sc,
+                certainty: cert,
+                depth: 1,
+                nodes: 1,
+                elapsed_ms: self.stopwatch.elapsed_ms(),
+                pv: vec![only],
+                move_evals: vec![MoveEval {
+                    action: only,
+                    score: sc,
+                    certainty: cert,
+                    visits: 0,
+                    prior: 1.0,
+                }],
+            };
+        }
 
         let mut best_action = root_actions[0];
         let mut best_score: Score = 0;
@@ -99,108 +729,444 @@ impl<G: Game> AlphaBetaEngine<G> {
             .map(|&a| (a, 0, Certainty::Heuristic))
             .collect();
 
-        // Single forced action: if analysis isn't needed and no exact score requested, still do a quick
-        // shallow search (or full budget if analyze_all_moves) so the UI always gets an accurate eval.
         let max_depth = budget.max_depth.unwrap_or(64);
+        let horizon = eval.exact_horizon(root);
+        let saved_use_mpc = self.use_mpc;
         let total_budget_ms = self.max_time_ms;
 
-        // If analyzing all moves, reserve up to 70% budget for main search and 30% for full-width move scoring
-        // (unless main search solves exact early, in which case remaining time solves other moves too).
         if budget.analyze_all_moves && root_actions.len() > 1 {
             if let Some(ms) = total_budget_ms {
-                self.max_time_ms = Some((ms * 0.72).max(15.0));
+                self.max_time_ms = Some((ms * 0.70).max(15.0));
             }
         }
 
         let mut ordered = root_actions.clone();
-        // Initial static ordering
-        ordered.sort_by_key(|&a| -eval.move_order_hint(root, a));
+        ordered.sort_by_key(|&a| {
+            let nxt = G::apply(root, a);
+            -eval.order_move_score(root, a, &nxt, 5)
+        });
+        let mut warm_depth: u8 = 0;
+        let mut warm_sel: u8 = 0;
+        if let Some(entry) = self.tt.probe(G::hash(root)) {
+            if entry.has_move1
+                && let Some(pos) = ordered.iter().position(|&a| a == entry.move1)
+            {
+                ordered.swap(0, pos);
+            }
+            if entry.has_move0
+                && let Some(pos) = ordered.iter().position(|&a| a == entry.move0)
+            {
+                ordered.swap(0, pos);
+            }
+            if !budget.analyze_all_moves
+                && entry.has_move0
+                && entry.lower == entry.upper
+                && root_actions.contains(&entry.move0)
+            {
+                best_action = entry.move0;
+                best_score = entry.lower;
+                completed_depth = if let Some(h) = horizon {
+                    entry.depth.min(h)
+                } else {
+                    entry.depth
+                };
+                if entry.certainty == Certainty::Exact {
+                    best_certainty = Certainty::Exact;
+                    if let Some(slot) = move_scores.iter_mut().find(|s| s.0 == best_action) {
+                        slot.1 = best_score;
+                        slot.2 = Certainty::Exact;
+                    }
+                    let pv = self.extract_pv(root, completed_depth.max(1) as usize);
+                    let move_evals = move_scores
+                        .into_iter()
+                        .map(|(action, score, certainty)| MoveEval {
+                            action,
+                            score,
+                            certainty,
+                            visits: 0,
+                            prior: 0.0,
+                        })
+                        .collect();
+                    return SearchResult {
+                        best_action,
+                        score: best_score,
+                        certainty: best_certainty,
+                        depth: completed_depth,
+                        nodes: 1,
+                        elapsed_ms: self.stopwatch.elapsed_ms(),
+                        pv,
+                        move_evals,
+                    };
+                }
+                warm_depth = entry.depth;
+                warm_sel = entry.selectivity;
+            }
+        }
 
-        for depth in 1..=max_depth {
-            self.aborted = false;
-            let mut alpha = -SCORE_INF;
-            let beta = SCORE_INF;
-            let mut iter_best = ordered[0];
-            let mut iter_score = -SCORE_INF;
-            let mut iter_all_exact = true;
-            let mut iter_move_scores: Vec<(G::Action, Score, Certainty)> =
-                Vec::with_capacity(ordered.len());
+        // Build optimal search schedule `(depth, mpc_enabled, t_override)`:
+        //   - When exact terminal horizon `h` is reachable (`max_depth >= h`):
+        //     * Midgame stops cleanly at `mid_end = h - 8` (never wastes time evaluating
+        //       slow noisy heuristic leaves 2..6 plies before the exact game end!).
+        //     * Jumps straight to `depth = h` with selectivity-stratified ladder
+        //       (`1.10 -> 1.50 -> 2.00 -> 2.60 -> 3.30 -> Exact`), scaled to `h`!
+        //   - Otherwise (midgame or fixed-depth): parity-aligned +2 steps matching target parity.
+        let mut schedule: Vec<(u8, bool, Option<f32>)> = Vec::with_capacity(48);
+        if let Some(h) = horizon {
+            if max_depth >= h {
+                if h <= 10 {
+                    schedule.push((h, false, None));
+                } else {
+                    let mid_end = h.saturating_sub(8);
+                    if mid_end >= 2 {
+                        let mut d = if mid_end <= 6 {
+                            2 - (mid_end & 1)
+                        } else {
+                            4 + (mid_end & 1)
+                        };
+                        while d <= mid_end {
+                            let use_m = saved_use_mpc && d >= 8;
+                            schedule.push((d, use_m, if use_m { Some(1.10) } else { None }));
+                            d = d.saturating_add(2);
+                        }
+                    }
+                    // Jump directly to `depth = h` with selectivity ladder
+                    if !saved_use_mpc || h <= 16 {
+                        schedule.push((h, false, None));
+                    } else if h <= 20 {
+                        schedule.push((h, true, Some(1.10)));
+                        schedule.push((h, false, None));
+                    } else if h <= 23 {
+                        schedule.push((h, true, Some(1.10)));
+                        schedule.push((h, true, Some(1.50)));
+                        schedule.push((h, false, None));
+                    } else if h <= 26 {
+                        schedule.push((h, true, Some(1.10)));
+                        schedule.push((h, true, Some(1.50)));
+                        schedule.push((h, true, Some(2.00)));
+                        schedule.push((h, false, None));
+                    } else {
+                        schedule.push((h, true, Some(1.10)));
+                        schedule.push((h, true, Some(1.50)));
+                        schedule.push((h, true, Some(2.00)));
+                        schedule.push((h, true, Some(2.60)));
+                        schedule.push((h, true, Some(3.30)));
+                        schedule.push((h, false, None));
+                    }
+                }
+            } else {
+                // Fixed-depth midgame cap (`max_depth < h`)
+                let mut d = if max_depth <= 4 {
+                    1
+                } else {
+                    2 + (max_depth & 1)
+                };
+                while d <= max_depth {
+                    let use_m = saved_use_mpc && d >= 8;
+                    schedule.push((d, use_m, if use_m { Some(1.10) } else { None }));
+                    d = if max_depth <= 4 {
+                        d + 1
+                    } else {
+                        d.saturating_add(2)
+                    };
+                }
+            }
+        } else {
+            for d in 1..=max_depth {
+                schedule.push((d, saved_use_mpc, None));
+            }
+        }
 
-            for (idx, &action) in ordered.iter().enumerate() {
-                let next = G::apply(root, action);
-                let sign = if G::current_player(&next) == G::current_player(root) {
+        let cur_player = G::current_player(root);
+
+        for (depth, pass_mpc, pass_t) in schedule {
+            let is_solving = horizon.is_some_and(|h| depth >= h);
+            self.use_mpc = pass_mpc;
+            self.mpc_t_override = pass_t;
+            self.exact_solve_pass = is_solving && !pass_mpc;
+            let pass_sel = self.cur_sel();
+
+            // Root TT warm-start: skip redundant iterations already solved in previous turn's PV!
+            if !budget.analyze_all_moves
+                && warm_depth > 0
+                && (depth < warm_depth || (depth == warm_depth && pass_sel <= warm_sel))
+            {
+                continue;
+            }
+
+            // Check if TT already holds a proved exact root result
+            if !budget.analyze_all_moves
+                && let Some(entry) = self.tt.probe(G::hash(root))
+                && entry.certainty == Certainty::Exact
+                && entry.lower == entry.upper
+                && entry.has_move0
+                && root_actions.contains(&entry.move0)
+            {
+                best_action = entry.move0;
+                best_score = entry.lower;
+                best_certainty = Certainty::Exact;
+                completed_depth = completed_depth.max(entry.depth);
+                if let Some(slot) = move_scores.iter_mut().find(|s| s.0 == best_action) {
+                    slot.1 = best_score;
+                    slot.2 = Certainty::Exact;
+                }
+                break;
+            }
+
+            let mut asp_delta: Score = if completed_depth >= 8 {
+                if is_solving { 200 } else { 100 }
+            } else if completed_depth >= 4 {
+                200
+            } else {
+                SCORE_INF
+            };
+            let mut win_alpha = if asp_delta >= SCORE_INF {
+                -SCORE_INF
+            } else {
+                (best_score - asp_delta).max(-SCORE_INF)
+            };
+            let mut win_beta = if asp_delta >= SCORE_INF {
+                SCORE_INF
+            } else {
+                (best_score + asp_delta).min(SCORE_INF)
+            };
+
+            let mut iter_best;
+            let mut iter_score;
+            let mut iter_all_exact;
+            let mut first_move_done;
+            let mut iter_move_scores: Vec<(G::Action, Score, Certainty)> = Vec::new();
+            let iter_start_nodes = self.nodes;
+            let mut asp_retries: u32 = 0;
+
+            loop {
+                self.aborted = false;
+                let mut alpha = win_alpha;
+                let beta = win_beta;
+                iter_best = ordered[0];
+                iter_score = -SCORE_INF;
+                iter_all_exact = true;
+                first_move_done = false;
+                iter_move_scores.clear();
+
+                // Always search Move #0 first (PVS & YBWC primary principle)
+                let first_act = ordered[0];
+                let first_next = G::apply(root, first_act);
+                let first_sign = if G::current_player(&first_next) == cur_player {
                     1
                 } else {
                     -1
                 };
-
-                let (score, child_exact) = if idx == 0 {
-                    let (s, ex) = if sign == -1 {
-                        self.negamax(&next, depth - 1, -beta, -alpha, 1, eval)
-                    } else {
-                        self.negamax(&next, depth - 1, alpha, beta, 1, eval)
-                    };
-                    (sign * s, ex)
+                let first_d = if ordered.len() == 1
+                    && horizon.is_some()
+                    && eval.exact_horizon(&first_next) == horizon
+                {
+                    depth
                 } else {
-                    // PVS zero-window probe
-                    let (probe_s, probe_ex) = if sign == -1 {
-                        self.negamax(&next, depth - 1, -alpha - 1, -alpha, 1, eval)
-                    } else {
-                        self.negamax(&next, depth - 1, alpha, alpha + 1, 1, eval)
-                    };
-                    let ps = sign * probe_s;
-                    if !self.aborted && ps > alpha {
-                        let (full_s, full_ex) = if sign == -1 {
-                            self.negamax(&next, depth - 1, -beta, -alpha, 1, eval)
-                        } else {
-                            self.negamax(&next, depth - 1, alpha, beta, 1, eval)
-                        };
-                        (sign * full_s, full_ex)
-                    } else {
-                        (ps, probe_ex)
-                    }
+                    depth - 1
                 };
-
+                let (s0, ex0) = if first_sign == -1 {
+                    self.negamax(&first_next, first_d, -beta, -alpha, 1, eval)
+                } else {
+                    self.negamax(&first_next, first_d, alpha, beta, 1, eval)
+                };
                 if self.aborted {
                     break;
                 }
-
+                let sc0 = first_sign * s0;
+                first_move_done = true;
                 iter_move_scores.push((
-                    action,
-                    score,
-                    if child_exact {
+                    first_act,
+                    sc0,
+                    if ex0 {
                         Certainty::Exact
                     } else {
                         Certainty::Heuristic
                     },
                 ));
-
-                if !child_exact {
+                if !ex0 {
                     iter_all_exact = false;
                 }
-                if score > iter_score {
-                    iter_score = score;
-                    iter_best = action;
+                iter_score = sc0;
+                iter_best = first_act;
+                if sc0 > alpha {
+                    alpha = sc0;
                 }
-                if score > alpha {
-                    alpha = score;
+
+                // Remaining root moves: cooperative YBWC split when parallel & deep!
+                if alpha < beta && ordered.len() > 1 {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let used_ybwc = if depth >= YBWC_MIN_DEPTH
+                        && ordered.len() >= 3
+                        && let Some(pool) = self.ybwc.clone()
+                        && pool.can_split()
+                    {
+                        let rem_moves: Vec<(G::Action, G::State)> = ordered[1..]
+                            .iter()
+                            .map(|&a| (a, G::apply(root, a)))
+                            .collect();
+                        let (sp_best_sc, sp_best_act, _sp_best_ex, sp_all_ex, sp_recs) = self.run_ybwc_split(
+                            &pool,
+                            rem_moves,
+                            cur_player,
+                            depth,
+                            0,
+                            alpha,
+                            beta,
+                            true,
+                            true,
+                            eval,
+                        );
+                        for (a, sc, ex) in sp_recs {
+                            iter_move_scores.push((
+                                a,
+                                sc,
+                                if ex {
+                                    Certainty::Exact
+                                } else {
+                                    Certainty::Heuristic
+                                },
+                            ));
+                        }
+                        if !self.global_stopped() {
+                            if !sp_all_ex {
+                                iter_all_exact = false;
+                            }
+                            if let Some(a) = sp_best_act
+                                && sp_best_sc > iter_score
+                            {
+                                iter_score = sp_best_sc;
+                                iter_best = a;
+                            }
+                        } else {
+                            // Even on timeout, keep a newly discovered refutation if strictly > alpha!
+                            if let Some(a) = sp_best_act
+                                && sp_best_sc > iter_score
+                                && sp_best_sc > win_alpha
+                            {
+                                iter_score = sp_best_sc;
+                                iter_best = a;
+                            }
+                            self.aborted = true;
+                        }
+                        true
+                    } else {
+                        false
+                    };
+                    #[cfg(target_arch = "wasm32")]
+                    let used_ybwc = false;
+
+                    if !used_ybwc {
+                        for &action in &ordered[1..] {
+                            let next = G::apply(root, action);
+                            let sign = if G::current_player(&next) == cur_player {
+                                1
+                            } else {
+                                -1
+                            };
+                            let (probe_s, probe_ex) = if sign == -1 {
+                                self.negamax(&next, depth - 1, -alpha - 1, -alpha, 1, eval)
+                            } else {
+                                self.negamax(&next, depth - 1, alpha, alpha + 1, 1, eval)
+                            };
+                            let ps = sign * probe_s;
+                            let (score, child_exact) = if !self.aborted && ps > alpha {
+                                let (full_s, full_ex) = if sign == -1 {
+                                    self.negamax(&next, depth - 1, -beta, -alpha, 1, eval)
+                                } else {
+                                    self.negamax(&next, depth - 1, alpha, beta, 1, eval)
+                                };
+                                (sign * full_s, full_ex)
+                            } else {
+                                (ps, probe_ex)
+                            };
+                            if self.aborted {
+                                break;
+                            }
+                            iter_move_scores.push((
+                                action,
+                                score,
+                                if child_exact {
+                                    Certainty::Exact
+                                } else {
+                                    Certainty::Heuristic
+                                },
+                            ));
+                            if !child_exact {
+                                iter_all_exact = false;
+                            }
+                            if score > iter_score {
+                                iter_score = score;
+                                iter_best = action;
+                            }
+                            if score > alpha {
+                                alpha = score;
+                            }
+                            if alpha >= beta {
+                                break;
+                            }
+                        }
+                    }
                 }
+
+                if self.aborted {
+                    break;
+                }
+
+                // One-sided aspiration widening with guaranteed full-window fallback (zero ping-pong!)
+                if iter_score <= win_alpha && win_alpha > -SCORE_INF {
+                    asp_retries += 1;
+                    asp_delta = asp_delta.saturating_mul(2);
+                    if asp_retries >= 3 || asp_delta > 1600 {
+                        win_alpha = -SCORE_INF;
+                        win_beta = SCORE_INF;
+                    } else {
+                        win_beta = (win_alpha + 100).min(win_beta);
+                        win_alpha = (win_alpha - asp_delta).max(-SCORE_INF);
+                    }
+                    continue;
+                }
+                if iter_score >= win_beta && win_beta < SCORE_INF {
+                    asp_retries += 1;
+                    asp_delta = asp_delta.saturating_mul(2);
+                    if asp_retries >= 3 || asp_delta > 1600 {
+                        win_alpha = -SCORE_INF;
+                        win_beta = SCORE_INF;
+                    } else {
+                        win_alpha = (win_beta - 100).max(win_alpha);
+                        win_beta = (win_beta + asp_delta).min(SCORE_INF);
+                    }
+                    if let Some(pos) = ordered.iter().position(|&a| a == iter_best) {
+                        ordered.swap(0, pos);
+                    }
+                    continue;
+                }
+                break;
             }
 
             if self.aborted {
-                // Keep partial improvement only if depth == 1 had no prior completed depth.
                 if completed_depth == 0 && !iter_move_scores.is_empty() {
                     best_action = iter_best;
                     best_score = iter_score;
                     move_scores = iter_move_scores;
                     completed_depth = 1;
+                } else if first_move_done
+                    && iter_best != best_action
+                    && iter_score > win_alpha
+                {
+                    // Preserve a strictly proved deeper PV refutation instead of throwing it away!
+                    best_action = iter_best;
+                    best_score = iter_score;
                 }
                 break;
             }
 
             best_action = iter_best;
             best_score = iter_score;
-            completed_depth = depth;
+            completed_depth = if let Some(h) = horizon {
+                depth.min(h)
+            } else {
+                depth
+            };
             best_certainty = if iter_all_exact {
                 Certainty::Exact
             } else {
@@ -208,17 +1174,18 @@ impl<G: Game> AlphaBetaEngine<G> {
             };
             move_scores = iter_move_scores;
 
-            // Store root entry in TT for PV extraction
+            let iter_cost = self.nodes.saturating_sub(iter_start_nodes).max(1).ilog2() as u8;
             self.tt.store(
                 G::hash(root),
-                best_action,
+                Some(best_action),
                 best_score,
                 depth,
                 Bound::Exact,
                 best_certainty,
+                pass_sel,
+                iter_cost,
             );
 
-            // Re-order root moves so best move is searched first next iteration
             ordered.sort_by_key(|&a| {
                 if a == best_action {
                     i32::MIN
@@ -231,15 +1198,15 @@ impl<G: Game> AlphaBetaEngine<G> {
                 }
             });
 
-            // Natural termination: the entire root search proved exact to terminal leaves!
             if best_certainty == Certainty::Exact {
                 break;
             }
         }
+        self.use_mpc = saved_use_mpc;
+        self.mpc_t_override = None;
+        self.exact_solve_pass = false;
 
-        // Full-width root move evaluation for UI heatmap: give each non-PV move a fair share
-        // of the remaining time budget using iterative deepening so every legal square receives
-        // its true distinct score (never left at a PVS zero-window upper bound).
+        // Full-width per-move budget-sliced iterative deepening for UI Multi-PV heatmap
         if budget.analyze_all_moves && root_actions.len() > 1 {
             let non_pv_count = move_scores.len().saturating_sub(1).max(1) as f64;
             let cap_depth = if best_certainty == Certainty::Exact {
@@ -263,7 +1230,7 @@ impl<G: Game> AlphaBetaEngine<G> {
                 self.max_time_ms = per_move_deadline;
 
                 let next = G::apply(root, slot.0);
-                let sign = if G::current_player(&next) == G::current_player(root) {
+                let sign = if G::current_player(&next) == cur_player {
                     1
                 } else {
                     -1
@@ -299,7 +1266,6 @@ impl<G: Game> AlphaBetaEngine<G> {
             }
         }
 
-        // Sort move_evals descending by score
         move_scores.sort_by(|a, b| b.1.cmp(&a.1));
         let pv = self.extract_pv(root, completed_depth.max(1) as usize);
 
@@ -329,9 +1295,9 @@ impl<G: Game> AlphaBetaEngine<G> {
     fn negamax<E: Evaluator<G>>(
         &mut self,
         state: &G::State,
-        depth: u8,
+        mut depth: u8,
         mut alpha: Score,
-        beta: Score,
+        mut beta: Score,
         ply: usize,
         eval: &E,
     ) -> (Score, bool) {
@@ -340,149 +1306,756 @@ impl<G: Game> AlphaBetaEngine<G> {
             return (0, false);
         }
 
-        // 1. Exact terminal check (always exact!)
+        // 0. Fast fused leaf evaluation at depth 0
+        if depth == 0 {
+            return eval.evaluate_leaf(state);
+        }
+
+        // 1. Exact terminal check
         if let Some(term) = G::terminal(state) {
             return (term, true);
         }
 
-        // 2. Chance node support (dead-code eliminated when G::HAS_CHANCE == false)
+        // 2. Optional chance node (dead-code eliminated when G::HAS_CHANCE == false)
         if G::HAS_CHANCE && G::is_chance(state) {
             return self.expectimax_chance(state, depth, ply, eval);
         }
 
-        // 3. Optional specialized fast exact leaf kernel (e.g. bitboard <= 4 empties)
-        if let Some(exact_score) = eval.fast_exact_leaf(state, alpha, beta, &mut self.nodes) {
+        // 2b. Endgame PV Extension: solve PV branches directly to terminal when close to horizon!
+        let is_pv = beta - alpha > 1;
+        if is_pv
+            && !self.in_ordering
+            && !self.in_iid
+            && depth >= 10
+            && let Some(h) = eval.exact_horizon(state)
+            && h > depth
+            && h <= depth.saturating_add(4).min(18)
+        {
+            depth = h;
+        }
+
+        // 3. Specialized fast exact leaf / endgame micro-solver (e.g. <= 10 empties exact!)
+        if let Some(exact_score) = eval.fast_exact_leaf(state, depth, alpha, beta, &mut self.nodes)
+        {
             return (exact_score, true);
         }
 
-        // 4. Depth limit -> heuristic evaluation
-        if depth == 0 {
-            return (eval.evaluate(state), false);
+        // 4. Optional fast shallow heuristic leaf solver (depth 1..2 incremental SIMD eval)
+        if depth <= 2
+            && let Some(res) = eval.fast_shallow_leaf(state, depth, alpha, beta, &mut self.nodes)
+        {
+            return res;
+        }
+
+        // 5. Window-gated sound symmetric exact bounds (e.g. Othello stability bounds)
+        if depth >= 3
+            && let Some((lb, ub)) = eval.exact_bounds(state, alpha, beta)
+        {
+            if ub <= alpha {
+                return (ub, true);
+            }
+            if lb >= beta {
+                return (lb, true);
+            }
+            if lb > alpha {
+                alpha = lb;
+            }
+            if ub < beta {
+                beta = ub;
+            }
+            if alpha >= beta {
+                return (alpha, true);
+            }
         }
 
         let key = G::hash(state);
         let orig_alpha = alpha;
-        let mut tt_move: Option<G::Action> = None;
+        let cur_sel = self.cur_sel();
+        let mut tt_move0: Option<G::Action> = None;
+        let mut tt_move1: Option<G::Action> = None;
 
-        // 5. Transposition Table probe
-        if let Some(entry) = self.tt.probe(key) {
-            tt_move = Some(entry.best_move);
-            let usable = entry.certainty == Certainty::Exact || entry.depth >= depth;
-            if usable {
+        // 6. Selectivity-stratified 4-way Dual-Bound Lock-Free TT probe (skip at depth == 1)
+        //    PV purity invariant (matches Edax PVS_midgame): PV nodes ONLY cut off on 100%-proved
+        //    `Certainty::Exact` entries; heuristic/MPC entries supply `(tt_move0, tt_move1)` ONLY!
+        if depth >= 2 {
+            self.tt.prefetch(key);
+            if let Some(entry) = self.tt.probe(key) {
+                if entry.has_move0 {
+                    tt_move0 = Some(entry.move0);
+                }
+                if entry.has_move1 {
+                    tt_move1 = Some(entry.move1);
+                }
                 let is_exact = entry.certainty == Certainty::Exact;
-                match entry.bound {
-                    Bound::Exact => return (entry.score, is_exact),
-                    Bound::Lower => {
-                        if entry.score >= beta {
-                            return (entry.score, is_exact);
-                        }
-                        if entry.score > alpha {
-                            alpha = entry.score;
-                        }
+                let usable = is_exact
+                    || (!is_pv && entry.depth >= depth && entry.selectivity >= cur_sel);
+                if usable {
+                    if entry.lower >= beta {
+                        return (entry.lower, is_exact);
                     }
-                    Bound::Upper => {
-                        if entry.score <= alpha {
-                            return (entry.score, is_exact);
-                        }
+                    if entry.upper <= alpha {
+                        return (entry.upper, is_exact);
                     }
-                    Bound::None => {}
+                    if entry.lower == entry.upper {
+                        return (entry.lower, is_exact);
+                    }
+                    if entry.lower > alpha {
+                        alpha = entry.lower;
+                    }
+                    if entry.upper < beta {
+                        beta = entry.upper;
+                    }
+                    if alpha >= beta {
+                        return (alpha, is_exact);
+                    }
                 }
             }
         }
 
-        // 6. Optional statistically calibrated Multi-ProbCut (only on heuristic interior nodes)
+        // 6b. PV Internal Iterative Deepening (IID): if a deep PV node misses TT (`tt_move0.is_none()`),
+        //     run a fast reduced-depth search WITH MPC (`sel=0`) AND YBWC ENABLED (matches Edax `PVS_midgame`!).
+        //     CRITICAL: NEVER set `in_ordering = true` here — that would disable MPC & all 11 worker threads!
+        if is_pv
+            && depth >= 6
+            && tt_move0.is_none()
+            && !self.in_ordering
+            && !self.in_iid
+        {
+            let iid_d = if eval.exact_horizon(state).is_some_and(|h| depth >= h) {
+                depth.saturating_sub(8)
+            } else {
+                depth.saturating_sub(2)
+            };
+            if iid_d >= 3 {
+                let saved_mpc = self.use_mpc;
+                let saved_t = self.mpc_t_override;
+                let saved_ex = self.exact_solve_pass;
+                self.in_iid = true;
+                if saved_ex {
+                    self.use_mpc = true;
+                    self.exact_solve_pass = false;
+                }
+                if self.use_mpc {
+                    self.mpc_t_override = Some(1.10);
+                }
+                let _ = self.negamax(state, iid_d, -SCORE_INF, SCORE_INF, ply, eval);
+                self.use_mpc = saved_mpc;
+                self.mpc_t_override = saved_t;
+                self.exact_solve_pass = saved_ex;
+                self.in_iid = false;
+                if self.aborted {
+                    return (0, false);
+                }
+                if let Some(entry) = self.tt.probe(key) {
+                    if entry.has_move0 {
+                        tt_move0 = Some(entry.move0);
+                    }
+                    if entry.has_move1 {
+                        tt_move1 = Some(entry.move1);
+                    }
+                }
+            }
+        }
+
+        // 7. Non-PV Bayesian pre-gated Multi-ProbCut (matches Edax `search_probcut` invariants!):
+        //    - Strictly `mpc_level < 2` (never chain 3 noisy cuts!)
+        //    - NEVER store MPC cutoffs into the TT (zero false-bound poisoning of Dual-Bound TT or PV!)
+        //    - Exact Bayesian pre-gate `0.5 * t * (sigma(d, 0) + sigma(d, sd))`
         if self.use_mpc
+            && !is_pv
+            && !self.in_ordering
+            && self.mpc_level < 2
             && depth >= 4
             && beta < G::MAX_SCORE
             && alpha > -G::MAX_SCORE
             && let Some(mpc) = eval.mpc_params(G::ply(state), depth)
         {
-            // Upper bound cutoff test
-            let bound_hi = ((mpc.t_sigma * mpc.sigma + (beta as f32) - mpc.b) / mpc.a).ceil() as Score;
-            if bound_hi < G::MAX_SCORE {
-                let (s, _) = self.negamax(state, mpc.shallow_depth, bound_hi - 1, bound_hi, ply, eval);
-                if !self.aborted && s >= bound_hi {
-                    return (beta, false);
+            let t_sig = self.mpc_t_override.unwrap_or(mpc.t_sigma);
+            let static_v = eval.evaluate(state);
+            let eval_err: Score = if mpc.shallow_depth == 0 {
+                SCORE_INF
+            } else {
+                let sig0 = (320.0 + 18.0 * depth as f32).max(mpc.sigma);
+                (t_sig * 0.5 * (sig0 + mpc.sigma)).max(150.0) as Score
+            };
+            if static_v >= beta.saturating_sub(eval_err) {
+                let bound_hi =
+                    ((t_sig * mpc.sigma + (beta as f32) - mpc.b) / mpc.a).ceil() as Score;
+                if bound_hi < G::MAX_SCORE {
+                    let s = if mpc.shallow_depth == 0 {
+                        static_v
+                    } else {
+                        self.mpc_level += 1;
+                        let (r, _) =
+                            self.negamax(state, mpc.shallow_depth, bound_hi - 1, bound_hi, ply, eval);
+                        self.mpc_level -= 1;
+                        r
+                    };
+                    if !self.aborted && s >= bound_hi {
+                        return (beta, false);
+                    }
                 }
             }
-            // Lower bound cutoff test
-            let bound_lo = ((-mpc.t_sigma * mpc.sigma + (alpha as f32) - mpc.b) / mpc.a).floor() as Score;
-            if bound_lo > -G::MAX_SCORE {
-                let (s, _) = self.negamax(state, mpc.shallow_depth, bound_lo, bound_lo + 1, ply, eval);
-                if !self.aborted && s <= bound_lo {
-                    return (alpha, false);
+            if static_v <= alpha.saturating_add(eval_err) {
+                let bound_lo =
+                    ((-t_sig * mpc.sigma + (alpha as f32) - mpc.b) / mpc.a).floor() as Score;
+                if bound_lo > -G::MAX_SCORE {
+                    let s = if mpc.shallow_depth == 0 {
+                        static_v
+                    } else {
+                        self.mpc_level += 1;
+                        let (r, _) =
+                            self.negamax(state, mpc.shallow_depth, bound_lo, bound_lo + 1, ply, eval);
+                        self.mpc_level -= 1;
+                        r
+                    };
+                    if !self.aborted && s <= bound_lo {
+                        return (alpha, false);
+                    }
                 }
             }
         }
 
-        // 7. Generate and order legal actions
+        // 8. Generate legal actions
         let mut actions = ActionBuf::new();
         G::legal_actions(state, &mut actions);
         let slice = actions.as_mut_slice();
-        if slice.is_empty() {
+        let n_acts = slice.len();
+        if n_acts == 0 {
             return (eval.evaluate(state), false);
         }
 
-        let k0 = if ply < MAX_PLY { self.killers[ply][0] } else { None };
-        let k1 = if ply < MAX_PLY { self.killers[ply][1] } else { None };
-
-        // Fast insertion sort on small action slices (typical Othello branching factor 6..12)
-        let mut scores = [0i32; 65];
-        let use_stack = slice.len() <= 65;
-        if use_stack {
-            for (i, &a) in slice.iter().enumerate() {
-                scores[i] = if Some(a) == tt_move {
-                    1_000_000
-                } else if Some(a) == k0 {
-                    500_000
-                } else if Some(a) == k1 {
-                    400_000
+        // Pass move preservation: if there is a single legal action that does NOT advance `ply`
+        // (e.g. Othello Pass), do NOT decrement `depth`! Keeps `depth >= empties` exact invariant!
+        if n_acts == 1 {
+            let only = slice[0];
+            let next = G::apply(state, only);
+            if G::ply(&next) == G::ply(state) && ply + 1 < MAX_PLY {
+                let sign = if G::current_player(&next) == G::current_player(state) {
+                    1
                 } else {
-                    eval.move_order_hint(state, a)
+                    -1
                 };
-            }
-            for i in 1..slice.len() {
-                let key_a = slice[i];
-                let key_s = scores[i];
-                let mut j = i;
-                while j > 0 && scores[j - 1] < key_s {
-                    slice[j] = slice[j - 1];
-                    scores[j] = scores[j - 1];
-                    j -= 1;
+                let (s, ex) = if sign == -1 {
+                    self.negamax(&next, depth, -beta, -alpha, ply + 1, eval)
+                } else {
+                    self.negamax(&next, depth, alpha, beta, ply + 1, eval)
+                };
+                if self.aborted {
+                    return (0, false);
                 }
-                slice[j] = key_a;
-                scores[j] = key_s;
+                return (sign * s, ex);
             }
         }
+
+        let start_nodes = self.nodes;
+        let cur_player = G::current_player(state);
+        let k0 = if ply < MAX_PLY { self.killers[ply][0] } else { None };
+        let k1 = if ply < MAX_PLY { self.killers[ply][1] } else { None };
 
         let mut best_action = slice[0];
         let mut best_score = -SCORE_INF;
         let mut all_exact = true;
-        let cur_player = G::current_player(state);
+        let mut start_idx = 0usize;
 
-        for (idx, &action) in slice.iter().enumerate() {
-            let next = G::apply(state, action);
-            let sign = if G::current_player(&next) == cur_player {
+        // Fast path: if `tt_move0` is legal at `depth >= 4`, search it FIRST before full ordering/ETC
+        if depth >= 4
+            && n_acts > 1
+            && let Some(tm) = tt_move0
+            && let Some(pos) = slice.iter().position(|&a| a == tm)
+        {
+            slice.swap(0, pos);
+            let next0 = G::apply(state, tm);
+            let sign0 = if G::current_player(&next0) == cur_player {
                 1
             } else {
                 -1
             };
-
-            let (score, child_exact) = if idx == 0 {
-                let (s, ex) = if sign == -1 {
-                    self.negamax(&next, depth - 1, -beta, -alpha, ply + 1, eval)
-                } else {
-                    self.negamax(&next, depth - 1, alpha, beta, ply + 1, eval)
-                };
-                (sign * s, ex)
+            let (s0, ex0) = if sign0 == -1 {
+                self.negamax(&next0, depth - 1, -beta, -alpha, ply + 1, eval)
             } else {
+                self.negamax(&next0, depth - 1, alpha, beta, ply + 1, eval)
+            };
+            if self.aborted {
+                return (0, false);
+            }
+            let sc0 = sign0 * s0;
+            best_score = sc0;
+            best_action = tm;
+            if sc0 >= beta {
+                if ply < MAX_PLY && self.killers[ply][0] != Some(tm) {
+                    self.killers[ply][1] = self.killers[ply][0];
+                    self.killers[ply][0] = Some(tm);
+                }
+                let code = (G::encode_action(tm) as usize) & 127;
+                self.history[code] =
+                    (self.history[code] + (depth as i32) * (depth as i32)).min(2_000_000);
+                let cert = if ex0 {
+                    Certainty::Exact
+                } else {
+                    Certainty::Heuristic
+                };
+                let cost = self.nodes.saturating_sub(start_nodes).max(1).ilog2() as u8;
+                self.tt.store(
+                    key,
+                    Some(tm),
+                    best_score,
+                    depth,
+                    Bound::Lower,
+                    cert,
+                    cur_sel,
+                    cost,
+                );
+                return (best_score, ex0);
+            }
+            if !ex0 {
+                all_exact = false;
+            }
+            if sc0 > alpha {
+                alpha = sc0;
+            }
+            start_idx = 1;
+        }
+
+        // Shallow path (`depth < 4`): lazy partial selection sort, zero eager `G::apply`
+        if depth < 4 || n_acts <= 1 || n_acts > 65 {
+            let mut scores = [0i32; 65];
+            let can_score = n_acts > 1 && n_acts <= 65;
+            if can_score {
+                for i in start_idx..n_acts {
+                    let a = slice[i];
+                    let code = (G::encode_action(a) as usize) & 127;
+                    scores[i] = if Some(a) == tt_move0 {
+                        10_000_000
+                    } else if Some(a) == tt_move1 {
+                        8_000_000
+                    } else if Some(a) == k0 {
+                        5_000_000
+                    } else if Some(a) == k1 {
+                        4_000_000
+                    } else {
+                        eval.move_order_hint(state, a) + (self.history[code] >> 3)
+                    };
+                }
+            }
+
+            for idx in start_idx..n_acts {
+                if can_score {
+                    let mut best_i = idx;
+                    let mut best_s = scores[idx];
+                    for j in (idx + 1)..n_acts {
+                        if scores[j] > best_s {
+                            best_s = scores[j];
+                            best_i = j;
+                        }
+                    }
+                    if best_i != idx {
+                        slice.swap(idx, best_i);
+                        scores.swap(idx, best_i);
+                    }
+                }
+                let action = slice[idx];
+                let next = G::apply(state, action);
+                let sign = if G::current_player(&next) == cur_player {
+                    1
+                } else {
+                    -1
+                };
+                // A forced pass does not shrink the exact horizon (`empties`); preserve `depth`
+                // so `depth >= exact_horizon(state)` stays invariant across arbitrary pass chains!
+                let child_d = if n_acts == 1
+                    && ply + 4 < MAX_PLY
+                    && eval.exact_horizon(state).is_some()
+                    && eval.exact_horizon(&next) == eval.exact_horizon(state)
+                {
+                    depth
+                } else {
+                    depth - 1
+                };
+
+                let (score, child_exact) = if idx == 0 {
+                    let (s, ex) = if sign == -1 {
+                        self.negamax(&next, child_d, -beta, -alpha, ply + 1, eval)
+                    } else {
+                        self.negamax(&next, child_d, alpha, beta, ply + 1, eval)
+                    };
+                    (sign * s, ex)
+                } else {
+                    let (ps_raw, pex) = if sign == -1 {
+                        self.negamax(&next, child_d, -alpha - 1, -alpha, ply + 1, eval)
+                    } else {
+                        self.negamax(&next, child_d, alpha, alpha + 1, ply + 1, eval)
+                    };
+                    let ps = sign * ps_raw;
+                    if !self.aborted && ps > alpha && ps < beta {
+                        let (fs_raw, fex) = if sign == -1 {
+                            self.negamax(&next, child_d, -beta, -alpha, ply + 1, eval)
+                        } else {
+                            self.negamax(&next, child_d, alpha, beta, ply + 1, eval)
+                        };
+                        (sign * fs_raw, fex)
+                    } else {
+                        (ps, pex)
+                    }
+                };
+
+                if self.aborted {
+                    return (0, false);
+                }
+
+                if score > best_score {
+                    best_score = score;
+                    best_action = action;
+                }
+                if score >= beta {
+                    if ply < MAX_PLY && self.killers[ply][0] != Some(action) {
+                        self.killers[ply][1] = self.killers[ply][0];
+                        self.killers[ply][0] = Some(action);
+                    }
+                    let code = (G::encode_action(action) as usize) & 127;
+                    self.history[code] =
+                        (self.history[code] + (depth as i32) * (depth as i32)).min(2_000_000);
+                    if depth >= 2 {
+                        let cert = if child_exact {
+                            Certainty::Exact
+                        } else {
+                            Certainty::Heuristic
+                        };
+                        let cost = self.nodes.saturating_sub(start_nodes).max(1).ilog2() as u8;
+                        self.tt.store(
+                            key,
+                            Some(action),
+                            best_score,
+                            depth,
+                            Bound::Lower,
+                            cert,
+                            cur_sel,
+                            cost,
+                        );
+                    }
+                    return (best_score, child_exact);
+                }
+                if !child_exact {
+                    all_exact = false;
+                }
+                if score > alpha {
+                    alpha = score;
+                }
+            }
+
+            if depth >= 2 {
+                let bound = if best_score <= orig_alpha {
+                    Bound::Upper
+                } else {
+                    Bound::Exact
+                };
+                let cert = if all_exact {
+                    Certainty::Exact
+                } else {
+                    Certainty::Heuristic
+                };
+                let cost = self.nodes.saturating_sub(start_nodes).max(1).ilog2() as u8;
+                let store_mv = if bound == Bound::Upper {
+                    None
+                } else {
+                    Some(best_action)
+                };
+                self.tt
+                    .store(key, store_mv, best_score, depth, bound, cert, cur_sel, cost);
+            }
+            return (best_score, all_exact);
+        }
+
+        // Deep path (`depth >= 4`): Selectivity-safe ETC + optimal p_i / c_i proof-tree ordering
+        let req_child_d = depth - 1;
+        let is_endgame_solve = eval
+            .exact_horizon(state)
+            .is_some_and(|h| depth >= h);
+        let use_shallow_sort =
+            depth >= 13 && !is_endgame_solve && !self.in_ordering && (n_acts - start_idx) >= 2;
+        let sort_d: u8 = if depth >= 18 { 2 } else { 1 };
+
+        let mut scores = [0i32; 65];
+        let mut nexts = [*state; 65];
+        for i in start_idx..n_acts {
+            let a = slice[i];
+            let nxt = G::apply(state, a);
+            nexts[i] = nxt;
+
+            let mut tt_child_bonus: i32 = 0;
+            let mut tt_endgame_tier: i32 = 0;
+            if let Some(ce) = self.tt.probe(G::hash(&nxt)) {
+                let same_player = G::current_player(&nxt) == cur_player;
+                let usable = ce.certainty == Certainty::Exact
+                    || (ce.depth >= req_child_d && ce.selectivity >= cur_sel);
+                if usable {
+                    if !same_player {
+                        if ce.upper < SCORE_INF && -ce.upper >= beta {
+                            let is_ex = ce.certainty == Certainty::Exact;
+                            let cost = self.nodes.saturating_sub(start_nodes).max(1).ilog2() as u8;
+                            self.tt.store(
+                                key,
+                                Some(a),
+                                -ce.upper,
+                                depth,
+                                Bound::Lower,
+                                ce.certainty,
+                                cur_sel,
+                                cost,
+                            );
+                            return (-ce.upper, is_ex);
+                        }
+                    } else if ce.lower > -SCORE_INF && ce.lower >= beta {
+                        let is_ex = ce.certainty == Certainty::Exact;
+                        let cost = self.nodes.saturating_sub(start_nodes).max(1).ilog2() as u8;
+                        self.tt.store(
+                            key,
+                            Some(a),
+                            ce.lower,
+                            depth,
+                            Bound::Lower,
+                            ce.certainty,
+                            cur_sel,
+                            cost,
+                        );
+                        return (ce.lower, is_ex);
+                    }
+                }
+                // Proof-tree `p_i / c_i` tiering from TT child bounds:
+                // - In exact endgame, NEVER replace Fastest-First (`order_move_score`)! Instead,
+                //   separate predicted-cutoff vs neutral vs predicted-fail-low tiers while keeping
+                //   Fastest-First (`min opp_mob`) as the primary sort key inside each tier!
+                let pred_cut = (!same_player && ce.upper < SCORE_INF && -ce.upper >= beta)
+                    || (same_player && ce.lower > -SCORE_INF && ce.lower >= beta);
+                let pred_fail_low = (!same_player && ce.lower > -SCORE_INF && -ce.lower < beta)
+                    || (same_player && ce.upper < SCORE_INF && ce.upper < beta);
+                if is_endgame_solve {
+                    if ce.depth >= req_child_d.saturating_sub(4) || ce.certainty == Certainty::Exact
+                    {
+                        tt_endgame_tier = if pred_cut {
+                            3_000_000 + (ce.cost as i32) * 8192
+                        } else if pred_fail_low {
+                            -2_000_000
+                        } else {
+                            200_000 + (ce.cost as i32) * 4096
+                        };
+                    }
+                } else if ce.depth >= req_child_d.saturating_sub(2)
+                    || ce.certainty == Certainty::Exact
+                {
+                    let child_est = if ce.lower == ce.upper {
+                        ce.lower
+                    } else if pred_cut {
+                        if same_player { ce.lower } else { ce.upper }
+                    } else if ce.lower > -SCORE_INF {
+                        ce.lower
+                    } else {
+                        ce.upper
+                    };
+                    let child_val = if same_player { child_est } else { -child_est };
+                    tt_child_bonus = if pred_cut {
+                        4_000_000 + child_val * 32
+                    } else if pred_fail_low {
+                        -1_000_000 + child_val * 32
+                    } else {
+                        2_000_000 + child_val * 32
+                    };
+                }
+            }
+
+            let code = (G::encode_action(a) as usize) & 127;
+            scores[i] = if Some(a) == tt_move1 {
+                10_000_000
+            } else if is_endgame_solve {
+                tt_endgame_tier + eval.order_move_score(state, a, &nxt, depth)
+            } else if tt_child_bonus != 0 {
+                tt_child_bonus
+            } else if Some(a) == k0 {
+                1_500_000
+            } else if Some(a) == k1 {
+                1_200_000
+            } else if use_shallow_sort {
+                let sign = if G::current_player(&nxt) == cur_player {
+                    1
+                } else {
+                    -1
+                };
+                self.in_ordering = true;
+                let saved_mpc = self.use_mpc;
+                self.use_mpc = false;
+                let bound_hi = (-alpha + 800).min(SCORE_INF);
+                let (ss, _) = if sign == -1 {
+                    self.negamax(&nxt, sort_d, -SCORE_INF, bound_hi, ply + 1, eval)
+                } else {
+                    self.negamax(&nxt, sort_d, -bound_hi, SCORE_INF, ply + 1, eval)
+                };
+                self.use_mpc = saved_mpc;
+                self.in_ordering = false;
+                if self.aborted {
+                    return (0, false);
+                }
+                (sign * ss) * 32 + eval.order_move_score(state, a, &nxt, depth)
+            } else {
+                eval.order_move_score(state, a, &nxt, depth) + (self.history[code] >> 2)
+            };
+        }
+
+        // Insertion sort remaining `start_idx..n_acts` keeping `slice` and `nexts` synchronized
+        for i in (start_idx + 1)..n_acts {
+            let ka = slice[i];
+            let ks = scores[i];
+            let kn = nexts[i];
+            let mut j = i;
+            while j > start_idx && scores[j - 1] < ks {
+                slice[j] = slice[j - 1];
+                scores[j] = scores[j - 1];
+                nexts[j] = nexts[j - 1];
+                j -= 1;
+            }
+            slice[j] = ka;
+            scores[j] = ks;
+            nexts[j] = kn;
+        }
+
+        // If `start_idx == 0`, search Move #0 first (YBWC: never split before first move completes!)
+        let mut loop_start = start_idx;
+        if start_idx == 0 {
+            let action0 = slice[0];
+            let next0 = nexts[0];
+            let sign0 = if G::current_player(&next0) == cur_player {
+                1
+            } else {
+                -1
+            };
+            let (s0, ex0) = if sign0 == -1 {
+                self.negamax(&next0, depth - 1, -beta, -alpha, ply + 1, eval)
+            } else {
+                self.negamax(&next0, depth - 1, alpha, beta, ply + 1, eval)
+            };
+            if self.aborted {
+                return (0, false);
+            }
+            let sc0 = sign0 * s0;
+            best_score = sc0;
+            best_action = action0;
+            if sc0 >= beta {
+                if ply < MAX_PLY && self.killers[ply][0] != Some(action0) {
+                    self.killers[ply][1] = self.killers[ply][0];
+                    self.killers[ply][0] = Some(action0);
+                }
+                let code = (G::encode_action(action0) as usize) & 127;
+                self.history[code] =
+                    (self.history[code] + (depth as i32) * (depth as i32)).min(2_000_000);
+                let cert = if ex0 {
+                    Certainty::Exact
+                } else {
+                    Certainty::Heuristic
+                };
+                let cost = self.nodes.saturating_sub(start_nodes).max(1).ilog2() as u8;
+                self.tt.store(
+                    key,
+                    Some(action0),
+                    best_score,
+                    depth,
+                    Bound::Lower,
+                    cert,
+                    cur_sel,
+                    cost,
+                );
+                return (best_score, ex0);
+            }
+            if !ex0 {
+                all_exact = false;
+            }
+            if sc0 > alpha {
+                alpha = sc0;
+            }
+            loop_start = 1;
+        }
+
+        // Remaining siblings (`loop_start..n_acts`): cooperative YBWC split when deep & parallel!
+        #[cfg(not(target_arch = "wasm32"))]
+        let remaining = n_acts.saturating_sub(loop_start);
+        #[cfg(not(target_arch = "wasm32"))]
+        let used_ybwc = if depth >= YBWC_MIN_DEPTH
+            && remaining >= YBWC_MIN_MOVES
+            && !self.in_ordering
+            && let Some(pool) = self.ybwc.clone()
+            && pool.can_split()
+        {
+            let rem_moves: Vec<(G::Action, G::State)> = (loop_start..n_acts)
+                .map(|i| (slice[i], nexts[i]))
+                .collect();
+            let (sp_best_sc, sp_best_act, sp_best_ex, sp_all_ex, _) = self.run_ybwc_split(
+                &pool,
+                rem_moves,
+                cur_player,
+                depth,
+                ply,
+                alpha,
+                beta,
+                is_pv,
+                false,
+                eval,
+            );
+            if self.any_stopped() {
+                self.aborted = true;
+                return (0, false);
+            }
+            if !sp_all_ex {
+                all_exact = false;
+            }
+            let mut best_ex = all_exact;
+            if let Some(a) = sp_best_act
+                && sp_best_sc > best_score
+            {
+                best_score = sp_best_sc;
+                best_action = a;
+                best_ex = sp_best_ex;
+            }
+            if best_score >= beta {
+                let cert = if best_ex {
+                    Certainty::Exact
+                } else {
+                    Certainty::Heuristic
+                };
+                let cost = self.nodes.saturating_sub(start_nodes).max(1).ilog2() as u8;
+                self.tt.store(
+                    key,
+                    Some(best_action),
+                    best_score,
+                    depth,
+                    Bound::Lower,
+                    cert,
+                    cur_sel,
+                    cost,
+                );
+                return (best_score, best_ex);
+            }
+            true
+        } else {
+            false
+        };
+        #[cfg(target_arch = "wasm32")]
+        let used_ybwc = false;
+
+        if !used_ybwc {
+            for idx in loop_start..n_acts {
+                let action = slice[idx];
+                let next = nexts[idx];
+                let sign = if G::current_player(&next) == cur_player {
+                    1
+                } else {
+                    -1
+                };
+
                 let (ps_raw, pex) = if sign == -1 {
                     self.negamax(&next, depth - 1, -alpha - 1, -alpha, ply + 1, eval)
                 } else {
                     self.negamax(&next, depth - 1, alpha, alpha + 1, ply + 1, eval)
                 };
                 let ps = sign * ps_raw;
-                if !self.aborted && ps > alpha && ps < beta {
+                let (score, child_exact) = if !self.aborted && ps > alpha && ps < beta {
                     let (fs_raw, fex) = if sign == -1 {
                         self.negamax(&next, depth - 1, -beta, -alpha, ply + 1, eval)
                     } else {
@@ -491,37 +2064,50 @@ impl<G: Game> AlphaBetaEngine<G> {
                     (sign * fs_raw, fex)
                 } else {
                     (ps, pex)
-                }
-            };
-
-            if self.aborted {
-                return (0, false);
-            }
-
-            if score > best_score {
-                best_score = score;
-                best_action = action;
-            }
-
-            if score >= beta {
-                if ply < MAX_PLY && self.killers[ply][0] != Some(action) {
-                    self.killers[ply][1] = self.killers[ply][0];
-                    self.killers[ply][0] = Some(action);
-                }
-                let cert = if child_exact {
-                    Certainty::Exact
-                } else {
-                    Certainty::Heuristic
                 };
-                self.tt.store(key, action, best_score, depth, Bound::Lower, cert);
-                return (best_score, child_exact);
-            }
 
-            if !child_exact {
-                all_exact = false;
-            }
-            if score > alpha {
-                alpha = score;
+                if self.aborted {
+                    return (0, false);
+                }
+
+                if score > best_score {
+                    best_score = score;
+                    best_action = action;
+                }
+
+                if score >= beta {
+                    if ply < MAX_PLY && self.killers[ply][0] != Some(action) {
+                        self.killers[ply][1] = self.killers[ply][0];
+                        self.killers[ply][0] = Some(action);
+                    }
+                    let code = (G::encode_action(action) as usize) & 127;
+                    self.history[code] =
+                        (self.history[code] + (depth as i32) * (depth as i32)).min(2_000_000);
+                    let cert = if child_exact {
+                        Certainty::Exact
+                    } else {
+                        Certainty::Heuristic
+                    };
+                    let cost = self.nodes.saturating_sub(start_nodes).max(1).ilog2() as u8;
+                    self.tt.store(
+                        key,
+                        Some(action),
+                        best_score,
+                        depth,
+                        Bound::Lower,
+                        cert,
+                        cur_sel,
+                        cost,
+                    );
+                    return (best_score, child_exact);
+                }
+
+                if !child_exact {
+                    all_exact = false;
+                }
+                if score > alpha {
+                    alpha = score;
+                }
             }
         }
 
@@ -535,7 +2121,14 @@ impl<G: Game> AlphaBetaEngine<G> {
         } else {
             Certainty::Heuristic
         };
-        self.tt.store(key, best_action, best_score, depth, bound, cert);
+        let cost = self.nodes.saturating_sub(start_nodes).max(1).ilog2() as u8;
+        let store_mv = if bound == Bound::Upper {
+            None
+        } else {
+            Some(best_action)
+        };
+        self.tt
+            .store(key, store_mv, best_score, depth, bound, cert, cur_sel, cost);
         (best_score, all_exact)
     }
 
@@ -580,12 +2173,14 @@ impl<G: Game> AlphaBetaEngine<G> {
                 break;
             }
             seen.push(h);
-            if let Some(entry) = self.tt.probe(h) {
+            if let Some(entry) = self.tt.probe(h)
+                && entry.has_move0
+            {
                 let mut actions = ActionBuf::new();
                 G::legal_actions(&cur, &mut actions);
-                if actions.as_slice().contains(&entry.best_move) {
-                    pv.push(entry.best_move);
-                    cur = G::apply(&cur, entry.best_move);
+                if actions.as_slice().contains(&entry.move0) {
+                    pv.push(entry.move0);
+                    cur = G::apply(&cur, entry.move0);
                 } else {
                     break;
                 }

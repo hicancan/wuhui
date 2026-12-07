@@ -12,7 +12,7 @@ pub use budget::{MoveEval, SearchBudget, SearchResult, Stopwatch};
 pub use eval::{Evaluator, MpcParams};
 pub use game::{ActionBuf, Certainty, Game, SCORE_INF, Score};
 pub use mcts::MctsEngine;
-pub use tt::{Bound, TranspositionTable};
+pub use tt::{Bound, NO_MOVE_CODE, SEL_EXACT, SEL_FULL_WIDTH, TranspositionTable};
 
 #[cfg(test)]
 mod tests {
@@ -105,6 +105,14 @@ mod tests {
 
         fn ply(state: &Self::State) -> u16 {
             state.ply
+        }
+
+        fn encode_action(action: u8) -> u16 {
+            action as u16
+        }
+
+        fn decode_action(code: u16) -> u8 {
+            code as u8
         }
     }
 
@@ -229,6 +237,8 @@ mod tests {
             h
         }
         fn ply(s: &Self::State) -> u16 { s.ply }
+        fn encode_action(a: u8) -> u16 { a as u16 }
+        fn decode_action(c: u16) -> u8 { c as u8 }
     }
 
     struct ZeroC3;

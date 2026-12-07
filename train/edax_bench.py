@@ -23,18 +23,30 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 class EdaxGtp:
-    def __init__(self, edax_exe: Path, level: int):
+    def __init__(self, edax_exe: Path, level: int, n_tasks: int = 1, move_time_ms: int | None = None):
+        cmd = [
+            str(edax_exe),
+            "-gtp",
+            "-q",
+            "-book-usage",
+            "off",
+            "-n",
+            str(n_tasks),
+            "-eval-file",
+            str(edax_exe.parent / "data" / "eval.dat"),
+        ]
+        if move_time_ms is not None:
+            if move_time_ms < 1000:
+                print(
+                    f"[WARN] Edax clamps -move-time < 1000ms up to 1000ms! "
+                    f"(requested {move_time_ms}ms -> Edax uses 1000ms)",
+                    flush=True,
+                )
+            cmd += ["-l", "60", "-move-time", f"{move_time_ms / 1000.0:.3f}"]
+        else:
+            cmd += ["-l", str(level)]
         self.proc = subprocess.Popen(
-            [
-                str(edax_exe),
-                "-gtp",
-                "-l",
-                str(level),
-                "-book-usage",
-                "off",
-                "-eval-file",
-                str(edax_exe.parent / "data" / "eval.dat"),
-            ],
+            cmd,
             cwd=str(edax_exe.parent),
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
@@ -48,19 +60,25 @@ class EdaxGtp:
         self.proc.stdin.write(line + "\n")
         self.proc.stdin.flush()
         out = []
+        seen_reply = False
         while True:
             ln = self.proc.stdout.readline()
             if not ln:
                 break
             s = ln.strip()
             if s == "":
-                if out:
+                if seen_reply:
                     break
                 continue
             out.append(s)
+            if s.startswith("=") or s.startswith("?") or " = " in s:
+                seen_reply = True
+        for s in out:
+            if s.startswith("="):
+                return s[1:].strip()
         joined = " ".join(out)
-        if joined.startswith("="):
-            return joined[1:].strip()
+        if "=" in joined:
+            return joined.split("=", 1)[1].strip()
         raise RuntimeError(f"Edax GTP error on `{line}`: {joined}")
 
     def close(self) -> None:
@@ -224,13 +242,20 @@ async def run_match(args) -> None:
         "--search",
         args.search,
         "--tt-mb",
-        "64",
+        "128",
+        "--threads",
+        str(args.threads),
     ]
     if args.weights:
         ws_cmd += ["--weights", str(args.weights)]
 
     srv = subprocess.Popen(ws_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    edax = EdaxGtp(Path(args.edax), args.edax_level)
+    edax = EdaxGtp(Path(args.edax), args.edax_level, args.edax_threads, args.edax_move_time)
+    opp_label = (
+        f"Edax 4.7 ({args.edax_move_time}ms x{args.edax_threads}T)"
+        if args.edax_move_time is not None
+        else f"Edax 4.7 L{args.edax_level} (x{args.edax_threads}T)"
+    )
     try:
         await asyncio.sleep(0.6)
         async with websockets.connect(f"ws://127.0.0.1:{args.port}", max_size=4 * 1024 * 1024) as ws:
@@ -240,10 +265,13 @@ async def run_match(args) -> None:
 
             wins = draws = losses = 0
             disc_sum = 0
+            pair_means = []
             t0 = time.time()
             for idx, op in enumerate(openings):
+                diffs = []
                 for ours_black in (True, False):
                     diff = await play_one_game(ws, edax, op, ours_black, args.time_ms)
+                    diffs.append(diff)
                     disc_sum += diff
                     if diff > 0:
                         wins += 1
@@ -251,20 +279,26 @@ async def run_match(args) -> None:
                         losses += 1
                     else:
                         draws += 1
-                if (idx + 1) % 5 == 0 or idx + 1 == len(openings):
-                    print(
-                        f"  [Edax L{args.edax_level:02d}] {idx+1:2d}/{len(openings)} pairs -> "
-                        f"{wins}W-{draws}D-{losses}L ({time.time() - t0:.1f}s)",
-                        flush=True,
-                    )
+                pair_means.append(0.5 * (diffs[0] + diffs[1]))
+                print(
+                    f"  [{opp_label}] pair {idx+1:2d}/{len(openings)}: B={diffs[0]:+3d}, W={diffs[1]:+3d} "
+                    f"-> {wins}W-{draws}D-{losses}L | avg_diff={disc_sum/(2*(idx+1)):+.2f} ({time.time() - t0:.1f}s)",
+                    flush=True,
+                )
 
             games = wins + draws + losses
             score = (wins + 0.5 * draws) / games
             clamped = max(0.001, min(0.999, score))
             elo = -400.0 * math.log10((1.0 / clamped) - 1.0)
+            mean_d = disc_sum / games
+            se_d = (
+                math.sqrt(sum((x - mean_d) ** 2 for x in pair_means) / (len(pair_means) * (len(pair_means) - 1)))
+                if len(pair_means) > 1
+                else 0.0
+            )
             print(
-                f"RESULT {args.engine}/{args.search} ({args.time_ms}ms) vs Edax 4.7 L{args.edax_level} (book=off): "
-                f"{wins}W-{draws}D-{losses}L ({score*100:.1f}%) | avg_diff={disc_sum/games:+.2f} | Elo={elo:+.1f}",
+                f"RESULT {args.engine}/{args.search} ({args.time_ms}ms x{args.threads}T) vs {opp_label} (book=off): "
+                f"{wins}W-{draws}D-{losses}L ({score*100:.1f}%) | avg_diff={mean_d:+.2f} ± {1.96*se_d:.2f} (95% CI) | Elo={elo:+.1f}",
                 flush=True,
             )
     finally:
@@ -278,11 +312,14 @@ async def run_match(args) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--edax", default=r"D:\Temp\antigravity\edax\bin\edax.exe")
+    ap.add_argument("--edax", default="edax")
     ap.add_argument("--engine", default="pattern")
     ap.add_argument("--search", default="pvs")
     ap.add_argument("--weights", default=str(ROOT / "weights" / "pattern.bin"))
     ap.add_argument("--edax-level", type=int, default=6)
+    ap.add_argument("--edax-threads", type=int, default=1)
+    ap.add_argument("--edax-move-time", type=int, default=None)
+    ap.add_argument("--threads", type=int, default=1)
     ap.add_argument("--openings", type=int, default=20)
     ap.add_argument("--time-ms", type=int, default=250)
     ap.add_argument("--port", type=int, default=9011)

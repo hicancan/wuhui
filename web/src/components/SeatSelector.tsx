@@ -58,7 +58,7 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, models, 
       <select value={seatToKey(seat)} onChange={(e) => handleSelect(e.target.value)}>
         <option value="human">人类玩家（鼠标点击落子）</option>
         <option value="pattern:pvs" disabled={!models.pattern}>
-          Pattern + PVS/MPC（端侧主力 WASM）{models.pattern ? '' : ' [未加载]'}
+          Othello-NNUE + PVS/MPC（端侧主力 WASM）{models.pattern ? '' : ' [未加载]'}
         </option>
         <option value="resnet:mcts" disabled={!models.resnet}>
           SE-ResNet + MCTS（端侧神经网络）{models.resnet ? '' : ' [未加载]'}
