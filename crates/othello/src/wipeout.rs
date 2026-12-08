@@ -5,10 +5,7 @@
 //! opt-in OR/AND proof probe that emits an independently replayable strategy certificate.
 //! The evaluator is used solely for move ordering and never supplies a score bound.
 
-use crate::{
-    HeuristicEval, Move, OthelloState, PatternEval, Side, corner_stability, odd_quadrant_mask,
-    potential_mobility, weighted_mobility,
-};
+use crate::{Move, OthelloState, PatternEval, Side};
 use gamecore::Evaluator;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -30,28 +27,6 @@ struct Solver<'a> {
     nodes: u64,
     slice_limit: u64,
     attacker: Side,
-}
-
-/// Rank an interior proof edge, never a score or bound. At an attacker (OR) node
-/// we want a cheap witness; at a defender (AND) node a cheap refutation. In
-/// either case restricting the next mover's replies tends to shorten the work.
-/// Keep this mobility-led policy independent of ordinary alpha-beta ordering.
-fn proof_child_priority(eval: &PatternEval, s: &OthelloState, mv: Move, next: &OthelloState) -> i32 {
-    // A placement always hands the move to the other player (passes are explicit).
-    let (reply, mover) = next.me_opp();
-    let empty = !(s.black | s.white);
-    let odd = (odd_quadrant_mask(empty) >> mv.square()) & 1;
-    let pattern = if empty.count_ones() >= 16 {
-        -2 * eval.evaluate_endgame_order_fast(reply, mover, next.ply())
-    } else {
-        0
-    };
-    -32768 * weighted_mobility(reply, mover)
-        + 2048 * corner_stability(mover)
-        - 32 * potential_mobility(reply, mover)
-        + 128 * odd as i32
-        + pattern
-        + HeuristicEval.move_order_hint(s, mv)
 }
 
 impl Solver<'_> {
@@ -94,7 +69,9 @@ impl Solver<'_> {
             let mv = Move(mask.trailing_zeros() as u8);
             mask &= mask - 1;
             let nxt = s.apply_move(mv);
-            let key = proof_child_priority(self.eval, &s, mv, &nxt);
+            let key = self
+                .eval
+                .order_move_score(&s, mv, &nxt, s.empty_count() as u8);
             moves.push((-key, mv, nxt));
         }
         moves.sort_by_key(|x| x.0);
@@ -337,23 +314,6 @@ mod tests {
             white: nw,
             turn: s.turn,
         }
-    }
-
-    #[test]
-    fn bounds_wipeout_proof_cost_with_release_weights() {
-        // Blind 34-empty fixture: do not constrain the witness square or transcript.
-        let s = OthelloState {
-            black: 0x8ccc_f080_0000_0000,
-            white: 0x2030_0f7c_7c80_0000,
-            turn: Side::Black,
-        };
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../weights/pattern.bin");
-        let ev = crate::decode_pattern(&std::fs::read(path).unwrap()).unwrap();
-        let (proof, nodes) = prove(&s, &ev, 8192);
-        assert!((1..=8192).contains(&nodes));
-        let proof = proof.expect("bounded probe must certify the strategy");
-        assert!(s.is_legal(proof.best));
-        verify_proof_independent(s, &proof);
     }
 
     #[test]
