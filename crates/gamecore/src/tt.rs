@@ -3,6 +3,7 @@ use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 pub const NO_MOVE_CODE: u16 = 0xffff;
+const NO_MOVE_U8: u8 = 0xff;
 pub const SEL_FULL_WIDTH: u8 = 5;
 pub const SEL_EXACT: u8 = 7;
 
@@ -31,22 +32,27 @@ pub struct TtEntry<A: Copy + Default> {
     pub cost: u8,
 }
 
-/// Lock-free 24-byte slot (`3 x AtomicU64`) verified via 64-bit XOR checksum (`key ^ w1 ^ w2`).
+/// Lock-free 16-byte slot (`2 x AtomicU64`):
+/// - `data`: `lower(i16) | upper(i16) | m0(u8) | m1(u8) | key_mid16(u16)`
+/// - `tag_meta`: `meta32 (depth:8 | gen:8 | cost:8 | sel:3 | exact:1 | valid:1@31)` +
+///   upper 32 bits `chk32 = key_fold32 ^ data_lo32 ^ data_hi32 ^ meta32`
 ///
-/// Stores FULL-PRECISION `i16` dual bounds `[lower, upper]` + TWO best moves `(move0, move1)` +
-/// strict `(depth, selectivity, is_exact, generation, log2_cost)` metadata — zero spinlocks!
+/// Four slots pack into one exact 64-byte CPU cache line (`AtomicBucket`), doubling TT capacity
+/// per MiB and halving L3/DRAM cache-line reads per probe across parallel threads!
+#[repr(C)]
 struct AtomicSlot {
-    key_xor: AtomicU64,
-    w1: AtomicU64, // lower(i16) | upper(i16) | move0(u16) | move1(u16)
-    w2: AtomicU64, // depth(u8) | sel(u8) | exact(u8) | gen(u8) | cost(u8) | valid(u8)
+    tag_meta: AtomicU64,
+    data: AtomicU64,
 }
 
-#[repr(align(64))]
+#[repr(C, align(64))]
 struct AtomicBucket {
     slots: [AtomicSlot; 4],
 }
 
-/// Lock-free XOR-verified 4-way Dual-Bound & Dual-Move Selectivity-Stratified Transposition Table.
+const _: () = assert!(std::mem::size_of::<AtomicBucket>() == 64);
+
+/// Lock-free single-cache-line 4-way Dual-Bound & Dual-Move Selectivity-Stratified Transposition Table.
 ///
 /// Same-level stores monotonically tighten `[lower, upper]` until `lower >= upper` (exact point
 /// convergence!) while maintaining a 2-element move history `(move0, move1)`.
@@ -66,24 +72,20 @@ impl<G: Game> TranspositionTable<G> {
             buckets.push(AtomicBucket {
                 slots: [
                     AtomicSlot {
-                        key_xor: AtomicU64::new(0),
-                        w1: AtomicU64::new(0),
-                        w2: AtomicU64::new(0),
+                        tag_meta: AtomicU64::new(0),
+                        data: AtomicU64::new(0),
                     },
                     AtomicSlot {
-                        key_xor: AtomicU64::new(0),
-                        w1: AtomicU64::new(0),
-                        w2: AtomicU64::new(0),
+                        tag_meta: AtomicU64::new(0),
+                        data: AtomicU64::new(0),
                     },
                     AtomicSlot {
-                        key_xor: AtomicU64::new(0),
-                        w1: AtomicU64::new(0),
-                        w2: AtomicU64::new(0),
+                        tag_meta: AtomicU64::new(0),
+                        data: AtomicU64::new(0),
                     },
                     AtomicSlot {
-                        key_xor: AtomicU64::new(0),
-                        w1: AtomicU64::new(0),
-                        w2: AtomicU64::new(0),
+                        tag_meta: AtomicU64::new(0),
+                        data: AtomicU64::new(0),
                     },
                 ],
             });
@@ -98,7 +100,7 @@ impl<G: Game> TranspositionTable<G> {
 
     pub fn with_mb(mb: usize) -> Self {
         let bytes = mb.max(1) * 1024 * 1024;
-        let bucket_bytes = std::mem::size_of::<AtomicBucket>().max(96);
+        let bucket_bytes = std::mem::size_of::<AtomicBucket>();
         let raw_buckets = (bytes / bucket_bytes).max(256);
         let pow2_buckets = 1usize << (usize::BITS - 1 - raw_buckets.leading_zeros());
         Self::with_capacity(pow2_buckets * 4)
@@ -114,9 +116,8 @@ impl<G: Game> TranspositionTable<G> {
     pub fn clear(&self) {
         for b in &self.buckets {
             for s in &b.slots {
-                s.w2.store(0, Ordering::Relaxed);
-                s.w1.store(0, Ordering::Relaxed);
-                s.key_xor.store(0, Ordering::Relaxed);
+                s.tag_meta.store(0, Ordering::Relaxed);
+                s.data.store(0, Ordering::Relaxed);
             }
         }
         self.generation.store(1, Ordering::Relaxed);
@@ -133,40 +134,88 @@ impl<G: Game> TranspositionTable<G> {
         let _ = key;
     }
 
-    #[inline]
-    fn pack_w1(lower: Score, upper: Score, m0: u16, m1: u16) -> u64 {
+    #[inline(always)]
+    fn encode_m(a: Option<G::Action>) -> u8 {
+        match a {
+            Some(act) => {
+                let raw = G::encode_action(act);
+                if raw < (NO_MOVE_U8 as u16) {
+                    raw as u8
+                } else {
+                    NO_MOVE_U8
+                }
+            }
+            None => NO_MOVE_U8,
+        }
+    }
+
+    #[inline(always)]
+    fn key_fold32(key: u64) -> u32 {
+        (key as u32) ^ ((key >> 32) as u32)
+    }
+
+    #[inline(always)]
+    fn pack_data(lower: Score, upper: Score, m0: u8, m1: u8, key: u64) -> u64 {
         let lo = lower.clamp(-SCORE_INF, SCORE_INF) as i16 as u16 as u64;
         let hi = upper.clamp(-SCORE_INF, SCORE_INF) as i16 as u16 as u64;
-        lo | (hi << 16) | ((m0 as u64) << 32) | ((m1 as u64) << 48)
+        let key_mid16 = (key >> 16) & 0xffff;
+        lo | (hi << 16) | ((m0 as u64) << 32) | ((m1 as u64) << 40) | (key_mid16 << 48)
     }
 
-    #[inline]
-    fn pack_w2(depth: u8, selectivity: u8, exact: bool, generation: u8, cost: u8) -> u64 {
-        (depth as u64)
-            | (((selectivity & 7) as u64) << 8)
-            | ((exact as u64) << 16)
-            | ((generation as u64) << 24)
-            | ((cost as u64) << 32)
-            | (1u64 << 40) // valid bit
+    #[inline(always)]
+    fn pack_meta32(depth: u8, selectivity: u8, exact: bool, generation: u8, cost: u8) -> u32 {
+        (depth as u32)
+            | ((generation as u32) << 8)
+            | ((cost as u32) << 16)
+            | (((selectivity & 7) as u32) << 24)
+            | ((exact as u32) << 27)
+            | (1u32 << 31)
     }
 
-    #[inline]
-    fn unpack(key: u64, w1: u64, w2: u64) -> TtEntry<G::Action> {
-        let lower = (w1 & 0xffff) as u16 as i16 as Score;
-        let upper = ((w1 >> 16) & 0xffff) as u16 as i16 as Score;
-        let m0 = ((w1 >> 32) & 0xffff) as u16;
-        let m1 = ((w1 >> 48) & 0xffff) as u16;
-        let depth = (w2 & 0xff) as u8;
-        let sel = ((w2 >> 8) & 7) as u8;
-        let is_exact = ((w2 >> 16) & 1) != 0;
-        let generation = ((w2 >> 24) & 0xff) as u8;
-        let cost = ((w2 >> 32) & 0xff) as u8;
+    #[inline(always)]
+    fn pack_tag_meta(key: u64, data: u64, meta32: u32) -> u64 {
+        let chk32 = Self::key_fold32(key) ^ (data as u32) ^ ((data >> 32) as u32) ^ meta32;
+        (meta32 as u64) | ((chk32 as u64) << 32)
+    }
+
+    #[inline(always)]
+    fn matches_key(key: u64, tag_meta: u64, data: u64) -> bool {
+        if (tag_meta & 0x8000_0000) == 0 {
+            return false;
+        }
+        if ((data >> 48) & 0xffff) != ((key >> 16) & 0xffff) {
+            return false;
+        }
+        let meta32 = tag_meta as u32;
+        let chk32 = (tag_meta >> 32) as u32;
+        chk32 == (Self::key_fold32(key) ^ (data as u32) ^ ((data >> 32) as u32) ^ meta32)
+    }
+
+    #[inline(always)]
+    fn unpack(key: u64, meta32: u32, data: u64) -> TtEntry<G::Action> {
+        let lower = (data & 0xffff) as u16 as i16 as Score;
+        let upper = ((data >> 16) & 0xffff) as u16 as i16 as Score;
+        let m0 = ((data >> 32) & 0xff) as u8;
+        let m1 = ((data >> 40) & 0xff) as u8;
+        let depth = (meta32 & 0xff) as u8;
+        let generation = ((meta32 >> 8) & 0xff) as u8;
+        let cost = ((meta32 >> 16) & 0xff) as u8;
+        let sel = ((meta32 >> 24) & 7) as u8;
+        let is_exact = ((meta32 >> 27) & 1) != 0;
         TtEntry {
             key,
-            move0: G::decode_action(m0),
-            has_move0: m0 != NO_MOVE_CODE,
-            move1: G::decode_action(m1),
-            has_move1: m1 != NO_MOVE_CODE,
+            move0: if m0 != NO_MOVE_U8 {
+                G::decode_action(m0 as u16)
+            } else {
+                G::Action::default()
+            },
+            has_move0: m0 != NO_MOVE_U8,
+            move1: if m1 != NO_MOVE_U8 {
+                G::decode_action(m1 as u16)
+            } else {
+                G::Action::default()
+            },
+            has_move1: m1 != NO_MOVE_U8,
             lower,
             upper,
             depth,
@@ -185,14 +234,13 @@ impl<G: Game> TranspositionTable<G> {
     pub fn probe(&self, key: u64) -> Option<TtEntry<G::Action>> {
         let bucket = unsafe { self.buckets.get_unchecked((key as usize) & self.mask) };
         for slot in &bucket.slots {
-            let w2 = slot.w2.load(Ordering::Relaxed);
-            if w2 == 0 {
+            let tm = slot.tag_meta.load(Ordering::Relaxed);
+            if (tm & 0x8000_0000) == 0 {
                 continue;
             }
-            let w1 = slot.w1.load(Ordering::Relaxed);
-            let kx = slot.key_xor.load(Ordering::Relaxed);
-            if (kx ^ w1 ^ w2) == key {
-                return Some(Self::unpack(key, w1, w2));
+            let d = slot.data.load(Ordering::Relaxed);
+            if Self::matches_key(key, tm, d) {
+                return Some(Self::unpack(key, tm as u32, d));
             }
         }
         None
@@ -216,8 +264,8 @@ impl<G: Game> TranspositionTable<G> {
         let bucket = unsafe { self.buckets.get_unchecked((key as usize) & self.mask) };
         let new_exact = certainty == Certainty::Exact;
         let eff_sel = if new_exact { SEL_EXACT } else { selectivity & 7 };
-        let new_m = best_move.map(G::encode_action).unwrap_or(NO_MOVE_CODE);
-        let good_move = new_m != NO_MOVE_CODE && bound != Bound::Upper;
+        let new_m = Self::encode_m(best_move);
+        let good_move = new_m != NO_MOVE_U8 && bound != Bound::Upper;
 
         let new_lo = match bound {
             Bound::Exact | Bound::Lower => score,
@@ -232,34 +280,31 @@ impl<G: Game> TranspositionTable<G> {
         let mut victim_prio = i32::MAX;
 
         for (i, slot) in bucket.slots.iter().enumerate() {
-            let old_w2 = slot.w2.load(Ordering::Relaxed);
-            if old_w2 == 0 {
-                let w1 = Self::pack_w1(new_lo, new_hi, new_m, NO_MOVE_CODE);
-                let w2 = Self::pack_w2(depth, eff_sel, new_exact, cur_gen, cost);
-                slot.w1.store(w1, Ordering::Relaxed);
-                slot.w2.store(w2, Ordering::Relaxed);
-                slot.key_xor.store(key ^ w1 ^ w2, Ordering::Relaxed);
+            let old_tm = slot.tag_meta.load(Ordering::Relaxed);
+            if (old_tm & 0x8000_0000) == 0 {
+                let d = Self::pack_data(new_lo, new_hi, new_m, NO_MOVE_U8, key);
+                let m32 = Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost);
+                slot.data.store(d, Ordering::Relaxed);
+                slot.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
                 return;
             }
-            let old_w1 = slot.w1.load(Ordering::Relaxed);
-            let old_kx = slot.key_xor.load(Ordering::Relaxed);
-            let old_key = old_kx ^ old_w1 ^ old_w2;
-
-            let old_depth = (old_w2 & 0xff) as u8;
-            let old_exact = ((old_w2 >> 16) & 1) != 0;
+            let old_d = slot.data.load(Ordering::Relaxed);
+            let old_meta = old_tm as u32;
+            let old_depth = (old_meta & 0xff) as u8;
+            let old_gen = ((old_meta >> 8) & 0xff) as u8;
+            let old_cost = ((old_meta >> 16) & 0xff) as u8;
+            let old_exact = ((old_meta >> 27) & 1) != 0;
             let old_sel = if old_exact {
                 SEL_EXACT
             } else {
-                ((old_w2 >> 8) & 7) as u8
+                ((old_meta >> 24) & 7) as u8
             };
-            let old_gen = ((old_w2 >> 24) & 0xff) as u8;
-            let old_cost = ((old_w2 >> 32) & 0xff) as u8;
 
-            if old_key == key {
-                let old_lo = (old_w1 & 0xffff) as u16 as i16 as Score;
-                let old_hi = ((old_w1 >> 16) & 0xffff) as u16 as i16 as Score;
-                let old_m0 = ((old_w1 >> 32) & 0xffff) as u16;
-                let old_m1 = ((old_w1 >> 48) & 0xffff) as u16;
+            if Self::matches_key(key, old_tm, old_d) {
+                let old_lo = (old_d & 0xffff) as u16 as i16 as Score;
+                let old_hi = ((old_d >> 16) & 0xffff) as u16 as i16 as Score;
+                let old_m0 = ((old_d >> 32) & 0xff) as u8;
+                let old_m1 = ((old_d >> 40) & 0xff) as u8;
 
                 let (m0, m1) = if good_move {
                     if new_m == old_m0 {
@@ -267,7 +312,7 @@ impl<G: Game> TranspositionTable<G> {
                     } else {
                         (new_m, old_m0)
                     }
-                } else if old_m0 != NO_MOVE_CODE {
+                } else if old_m0 != NO_MOVE_U8 {
                     (old_m0, old_m1)
                 } else {
                     (new_m, old_m1)
@@ -288,34 +333,29 @@ impl<G: Game> TranspositionTable<G> {
                     // Tighten dual bounds `[lower, upper]` monotonically!
                     let mut lo = old_lo.max(new_lo);
                     let mut hi = old_hi.min(new_hi);
-                    // Guard against mild MPC oscillation crossing bounds
                     if lo > hi {
                         lo = new_lo;
                         hi = new_hi;
                     }
-                    let w1 = Self::pack_w1(lo, hi, m0, m1);
-                    let w2 = Self::pack_w2(depth, eff_sel, new_exact, cur_gen, cost.max(old_cost));
-                    slot.w1.store(w1, Ordering::Relaxed);
-                    slot.w2.store(w2, Ordering::Relaxed);
-                    slot.key_xor.store(key ^ w1 ^ w2, Ordering::Relaxed);
+                    let d = Self::pack_data(lo, hi, m0, m1, key);
+                    let m32 = Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost.max(old_cost));
+                    slot.data.store(d, Ordering::Relaxed);
+                    slot.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
                 } else if strictly_stronger {
-                    // Upgrade depth/selectivity cleanly while preserving `(m0, m1)`!
-                    let w1 = Self::pack_w1(new_lo, new_hi, m0, m1);
-                    let w2 = Self::pack_w2(depth, eff_sel, new_exact, cur_gen, cost.max(old_cost));
-                    slot.w1.store(w1, Ordering::Relaxed);
-                    slot.w2.store(w2, Ordering::Relaxed);
-                    slot.key_xor.store(key ^ w1 ^ w2, Ordering::Relaxed);
-                } else if good_move && (old_m0 == NO_MOVE_CODE || (old_m1 == NO_MOVE_CODE && new_m != old_m0)) {
-                    // Preserve stronger bounds while recording newly discovered good move
-                    let w1 = Self::pack_w1(old_lo, old_hi, m0, m1);
-                    slot.w1.store(w1, Ordering::Relaxed);
-                    slot.key_xor.store(key ^ w1 ^ old_w2, Ordering::Relaxed);
+                    let d = Self::pack_data(new_lo, new_hi, m0, m1, key);
+                    let m32 = Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost.max(old_cost));
+                    slot.data.store(d, Ordering::Relaxed);
+                    slot.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
+                } else if good_move && (old_m0 == NO_MOVE_U8 || (old_m1 == NO_MOVE_U8 && new_m != old_m0)) {
+                    let d = Self::pack_data(old_lo, old_hi, m0, m1, key);
+                    slot.data.store(d, Ordering::Relaxed);
+                    slot.tag_meta.store(Self::pack_tag_meta(key, d, old_meta), Ordering::Relaxed);
                 }
                 return;
             }
 
-            let old_lo = (old_w1 & 0xffff) as u16 as i16 as Score;
-            let old_hi = ((old_w1 >> 16) & 0xffff) as u16 as i16 as Score;
+            let old_lo = (old_d & 0xffff) as u16 as i16 as Score;
+            let old_hi = ((old_d >> 16) & 0xffff) as u16 as i16 as Score;
             let prio = if old_gen == cur_gen { 0 } else { -2048 }
                 + if old_exact { 1024 } else { 0 }
                 + (old_depth as i32) * 16
@@ -329,10 +369,59 @@ impl<G: Game> TranspositionTable<G> {
         }
 
         let target = &bucket.slots[victim_idx];
-        let w1 = Self::pack_w1(new_lo, new_hi, new_m, NO_MOVE_CODE);
-        let w2 = Self::pack_w2(depth, eff_sel, new_exact, cur_gen, cost);
-        target.w1.store(w1, Ordering::Relaxed);
-        target.w2.store(w2, Ordering::Relaxed);
-        target.key_xor.store(key ^ w1 ^ w2, Ordering::Relaxed);
+        let d = Self::pack_data(new_lo, new_hi, new_m, NO_MOVE_U8, key);
+        let m32 = Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost);
+        target.data.store(d, Ordering::Relaxed);
+        target.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::ActionBuf;
+
+    struct DummyGame;
+    impl Game for DummyGame {
+        type State = u64;
+        type Action = u8;
+        const MAX_SCORE: Score = 6400;
+        fn initial_state() -> u64 { 0 }
+        fn current_player(_: &u64) -> usize { 0 }
+        fn legal_actions(_: &u64, _: &mut ActionBuf<u8>) {}
+        fn apply(s: &u64, _: u8) -> u64 { *s }
+        fn terminal(_: &u64) -> Option<Score> { None }
+        fn ply(_: &u64) -> u16 { 0 }
+        fn hash(s: &u64) -> u64 { *s }
+        fn encode_action(a: u8) -> u16 { a as u16 }
+        fn decode_action(c: u16) -> u8 { c as u8 }
+    }
+
+    #[test]
+    fn single_cache_line_tt_tightens_dual_bounds_and_tracks_dual_moves() {
+        assert_eq!(std::mem::size_of::<AtomicBucket>(), 64);
+        let tt = TranspositionTable::<DummyGame>::with_capacity(4096);
+        let k = 0x1234_5678_9abc_def0u64;
+        tt.store(k, Some(7), -200, 10, Bound::Lower, Certainty::Heuristic, SEL_FULL_WIDTH, 5);
+        tt.store(k, Some(12), 400, 10, Bound::Upper, Certainty::Heuristic, SEL_FULL_WIDTH, 6);
+        let e = tt.probe(k).expect("hit");
+        assert_eq!(e.lower, -200);
+        assert_eq!(e.upper, 400);
+        assert_eq!(e.move0, 7);
+        assert!(!e.has_move1);
+        tt.store(k, Some(19), 200, 10, Bound::Lower, Certainty::Heuristic, SEL_FULL_WIDTH, 7);
+        let e2 = tt.probe(k).expect("hit2");
+        assert_eq!(e2.lower, 200);
+        assert_eq!(e2.upper, 400);
+        assert_eq!(e2.move0, 19);
+        assert_eq!(e2.move1, 7);
+        // Exact entry cannot be downgraded by heuristic entry of higher depth
+        tt.store(k, Some(3), 300, 10, Bound::Exact, Certainty::Exact, SEL_EXACT, 8);
+        tt.store(k, Some(9), -100, 14, Bound::Lower, Certainty::Heuristic, SEL_FULL_WIDTH, 9);
+        let e3 = tt.probe(k).expect("hit3");
+        assert_eq!(e3.certainty, Certainty::Exact);
+        assert_eq!(e3.lower, 300);
+        assert_eq!(e3.upper, 300);
+        assert_eq!(e3.move0, 3);
     }
 }

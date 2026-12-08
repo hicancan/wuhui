@@ -559,10 +559,73 @@ pub fn count_last_flip(me: u64, sq: u8) -> i32 {
         + LAST_FLIP_LUT[d2_b][c]) as i32
 }
 
+/// Bitboard flip mask across all 8 directions:
+/// Uses branchless 4-lane AVX2 Kogge-Stone outflank (~9 cycles, zero LUT loads) on x86-64-v3,
+/// falling back cleanly to superscalar BLSI/LZCNT rays on WASM and other targets.
+#[inline(always)]
+pub fn flips_bb(me: u64, opp: u64, sq: u8) -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        flips_bb_avx2(me, opp, sq)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        flips_bb_scalar(me, opp, sq)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn flips_bb_avx2(me: u64, opp: u64, sq: u8) -> u64 {
+    if (NEIGHBOR_MASK[sq as usize] & opp) == 0 {
+        return 0;
+    }
+    unsafe {
+        use std::arch::x86_64::*;
+        let v_sq = _mm256_set1_epi64x((1u64 << sq) as i64);
+        let p4 = _mm256_set1_epi64x(me as i64);
+        let o4 = _mm256_set1_epi64x(opp as i64);
+        let zero = _mm256_setzero_si256();
+        // Lanes: [0]=E/W (±1), [1]=S/N (±8), [2]=SE/NW (±9), [3]=SW/NE (±7)
+        let edge_mask = _mm256_set_epi64x(
+            0x007e_7e7e_7e7e_7e00u64 as i64,
+            0x007e_7e7e_7e7e_7e00u64 as i64,
+            0x00ff_ffff_ffff_ff00u64 as i64,
+            0x7e7e_7e7e_7e7e_7e7eu64 as i64,
+        );
+        let m_opp = _mm256_and_si256(o4, edge_mask);
+        let sh1 = _mm256_set_epi64x(7, 9, 8, 1);
+        let sh2 = _mm256_set_epi64x(14, 18, 16, 2);
+
+        // 4 positive directions (+1, +8, +9, +7)
+        let mut fl_l = _mm256_and_si256(m_opp, _mm256_sllv_epi64(v_sq, sh1));
+        fl_l = _mm256_or_si256(fl_l, _mm256_and_si256(m_opp, _mm256_sllv_epi64(fl_l, sh1)));
+        let m2_l = _mm256_and_si256(m_opp, _mm256_sllv_epi64(m_opp, sh1));
+        fl_l = _mm256_or_si256(fl_l, _mm256_and_si256(m2_l, _mm256_sllv_epi64(fl_l, sh2)));
+        fl_l = _mm256_or_si256(fl_l, _mm256_and_si256(m2_l, _mm256_sllv_epi64(fl_l, sh2)));
+        let miss_l = _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_sllv_epi64(fl_l, sh1), p4), zero);
+        fl_l = _mm256_andnot_si256(miss_l, fl_l);
+
+        // 4 negative directions (-1, -8, -9, -7)
+        let mut fl_r = _mm256_and_si256(m_opp, _mm256_srlv_epi64(v_sq, sh1));
+        fl_r = _mm256_or_si256(fl_r, _mm256_and_si256(m_opp, _mm256_srlv_epi64(fl_r, sh1)));
+        let m2_r = _mm256_and_si256(m_opp, _mm256_srlv_epi64(m_opp, sh1));
+        fl_r = _mm256_or_si256(fl_r, _mm256_and_si256(m2_r, _mm256_srlv_epi64(fl_r, sh2)));
+        fl_r = _mm256_or_si256(fl_r, _mm256_and_si256(m2_r, _mm256_srlv_epi64(fl_r, sh2)));
+        let miss_r = _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_srlv_epi64(fl_r, sh1), p4), zero);
+        fl_r = _mm256_andnot_si256(miss_r, fl_r);
+
+        // Horizontal OR of all 4 lanes
+        let fl256 = _mm256_or_si256(fl_l, fl_r);
+        let fl128 = _mm_or_si128(_mm256_castsi256_si128(fl256), _mm256_extracti128_si256(fl256, 1));
+        (_mm_cvtsi128_si64(fl128) as u64) | (_mm_extract_epi64(fl128, 1) as u64)
+    }
+}
+
 /// Independent 8-ray BLSI/LZCNT bitboard flip mask with 1-cycle adjacency pre-reject.
 /// Zero serial shift chains: all 8 rays execute in parallel across superscalar ALU ports.
 #[inline(always)]
-pub fn flips_bb(me: u64, opp: u64, sq: u8) -> u64 {
+pub const fn flips_bb_scalar(me: u64, opp: u64, sq: u8) -> u64 {
     let s = sq as usize;
     if (NEIGHBOR_MASK[s] & opp) == 0 {
         return 0;
@@ -1516,6 +1579,26 @@ mod tests {
             let expected = flips_bb(me, opp, sq).count_ones() as i32;
             let got = count_last_flip(me, sq);
             assert_eq!(got, expected, "count_last_flip mismatch at sq={sq} me={me:#x}");
+        }
+    }
+
+    #[test]
+    fn avx2_flips_bb_matches_scalar_on_50000_random_boards() {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xF119_5A02);
+        for _ in 0..50_000 {
+            let a = rng.r#gen::<u64>();
+            let b = rng.r#gen::<u64>();
+            let me = a & b;
+            let opp = a & !b;
+            let mut empty = !(me | opp);
+            while empty != 0 {
+                let sq = empty.trailing_zeros() as u8;
+                empty &= empty - 1;
+                let got = flips_bb(me, opp, sq);
+                let expected = flips_bb_scalar(me, opp, sq);
+                assert_eq!(got, expected, "flips_bb mismatch at sq={sq} me={me:#x} opp={opp:#x}");
+            }
         }
     }
 

@@ -19,6 +19,14 @@ pub trait Evaluator<G: Game>: Send + Sync {
     /// Expected final score from the perspective of `G::current_player(state)`.
     fn evaluate(&self, state: &G::State) -> Score;
 
+    /// Fast approximate static score `(approx_score, max_error_slack)` for MPC pre-gating
+    /// when `shallow_depth >= 1`. Evaluators with a fast linear base + expensive neural residual
+    /// can override this to skip neural gathers on nodes far outside the `[alpha, beta]` window.
+    #[inline]
+    fn evaluate_mpc_pregate(&self, state: &G::State) -> (Score, Score) {
+        (self.evaluate(state), 0)
+    }
+
     /// Fused `depth == 0` leaf check returning `(score, is_exact_terminal)`.
     /// Evaluators that also compute mobility inside `evaluate` can override this to avoid
     /// running duplicate terminal move-generation on every search leaf.

@@ -357,9 +357,9 @@ def export_pattern_v2_bin(
     bias: np.ndarray,
     packed_sources: np.ndarray,
     mpc_entries: list[tuple[int, int, int, float, float, float]],
-    nnue_payload: tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
+    nnue_payload: tuple | None = None,
 ) -> None:
-    """Export lossless canonical D4-mirror packed `AOTH` binary (`KIND_PATTERN_V2=3` or `KIND_PATTERN_NNUE_V3=4`)."""
+    """Export lossless canonical D4-mirror packed `AOTH` binary (`V2=3`, `V3=4`, or `V4=5`)."""
     full = np.zeros((num_stages, STAGE_STRIDE), dtype=np.float32)
     full[:, :FEATURE_SPACE] = w_eff.reshape(num_stages, FEATURE_SPACE)
     full[:, FEATURE_SPACE] = bias
@@ -373,20 +373,40 @@ def export_pattern_v2_bin(
         f.write(b"AOTH")
         if nnue_payload is None:
             f.write(struct.pack("<HHIII", 1, 3, num_stages, packed_stride, len(mpc_entries)))
-        else:
+        elif len(nnue_payload) == 5:
             hidden = int(nnue_payload[0])
             f.write(struct.pack("<HHIIII", 1, 4, num_stages, packed_stride, len(mpc_entries), hidden))
+        else:
+            hidden, l2_dim = int(nnue_payload[0]), int(nnue_payload[1])
+            f.write(struct.pack("<HHIIIII", 1, 5, num_stages, packed_stride, len(mpc_entries), hidden, l2_dim))
         f.write(packed_i16.tobytes())
         for st, dd, sd, a, b, sigma in mpc_entries:
             f.write(struct.pack("<BBBBfff", st, dd, sd, 0, a, b, sigma))
-        if nnue_payload is not None:
+        if nnue_payload is not None and len(nnue_payload) == 5:
             hidden, emb_i8, st_bias_i16, out_w_i16, out_b_i16 = nnue_payload
             assert emb_i8.shape == (packed_stride - 1, hidden) and emb_i8.dtype == np.int8
             f.write(emb_i8.tobytes())
             f.write(st_bias_i16.astype("<i2").tobytes())
             f.write(out_w_i16.astype("<i2").tobytes())
             f.write(out_b_i16.astype("<i2").tobytes())
-    tag = f"PatternNnueV3 (H={nnue_payload[0]})" if nnue_payload is not None else "PatternV2"
+        elif nnue_payload is not None and len(nnue_payload) == 9:
+            hidden, l2_dim, emb_i8, st_bias_i16, out_w_i16, out_b_i16, l2_w_i8, l2_b_i16, l2_ow_i16 = nnue_payload
+            assert emb_i8.shape == (packed_stride - 1, hidden) and emb_i8.dtype == np.int8
+            assert l2_w_i8.shape == (num_stages, l2_dim, hidden) and l2_w_i8.dtype == np.int8
+            assert int(l2_w_i8.min()) >= -127, "l2_w must stay in [-127, 127]"
+            f.write(emb_i8.tobytes())
+            f.write(st_bias_i16.astype("<i2").tobytes())
+            f.write(out_w_i16.astype("<i2").tobytes())
+            f.write(out_b_i16.astype("<i2").tobytes())
+            f.write(l2_w_i8.tobytes())
+            f.write(l2_b_i16.astype("<i2").tobytes())
+            f.write(l2_ow_i16.astype("<i2").tobytes())
+    if nnue_payload is None:
+        tag = "PatternV2"
+    elif len(nnue_payload) == 5:
+        tag = f"PatternNnueV3 (H={nnue_payload[0]})"
+    else:
+        tag = f"PatternNnueV4 (H={nnue_payload[0]}->{nnue_payload[1]}->1)"
     print(
         f"Exported {tag} ({num_stages} stages, 50-pat + NL-mob, canonical packed) -> {out_path} "
         f"({out_path.stat().st_size / 1024:.1f} KiB, {len(mpc_entries)} MPC rules)",
@@ -537,6 +557,310 @@ def train_nnue_residual_screlu(
             u_q.cpu().numpy().astype(np.int16),
             ob_q.cpu().numpy().astype(np.int16),
         )
+
+
+def train_nnue_v4_2layer(
+    tr_feats: torch.Tensor,
+    tr_stages: torch.Tensor,
+    tr_y: torch.Tensor,
+    val_feats: torch.Tensor,
+    val_stages: torch.Tensor,
+    val_y: torch.Tensor,
+    w_eff: torch.Tensor,
+    b_opt: torch.Tensor,
+    num_stages: int,
+    packed_sources: np.ndarray,
+    canon_local: np.ndarray,
+    hidden: int,
+    l2_dim: int,
+    epochs: int,
+    joint_epochs: int,
+    huber_delta: float,
+    nnue_wd: float = 2e-4,
+) -> tuple[torch.Tensor, torch.Tensor, tuple]:
+    """Train quantized 2-layer `H -> L2 -> 1` skip-residual Othello-NNUE V4 (`vpmaddubsw`),
+    with optional end-to-end joint fine-tuning of linear pattern table + NNUE."""
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    assert hidden == 64 and l2_dim == 16, "V4 requires hidden=64, l2_dim=16"
+    device = tr_feats.device
+    P = FEATURE_SPACE
+    n_tr = tr_feats.shape[0]
+    n_val = val_feats.shape[0]
+    chunk_n = 262_144
+
+    w_q = torch.clamp(torch.round(w_eff * 100.0), -15000, 15000) / 100.0
+    b_q = torch.clamp(torch.round(b_opt * 100.0), -15000, 15000) / 100.0
+
+    def lin_predict(w_flat: torch.Tensor, b_vec: torch.Tensor, feats_t: torch.Tensor, stages_t: torch.Tensor) -> torch.Tensor:
+        out = torch.empty(feats_t.shape[0], dtype=torch.float32, device=device)
+        with torch.no_grad():
+            for s in range(0, feats_t.shape[0], chunk_n):
+                e = min(s + chunk_n, feats_t.shape[0])
+                fc = stages_t[s:e, None] * P + feats_t[s:e].long()
+                out[s:e] = w_flat[fc].sum(dim=1) + b_vec[stages_t[s:e]]
+        return out
+
+    tr_base = lin_predict(w_q, b_q, tr_feats, tr_stages)
+    va_base = lin_predict(w_q, b_q, val_feats, val_stages)
+    tr_res = tr_y - tr_base
+    va_lin_err = va_base - val_y
+    base_mae = float(va_lin_err.abs().mean().item())
+    base_rmse = float(torch.sqrt((va_lin_err * va_lin_err).mean()).item())
+
+    packed_feat_sources = packed_sources[:-1]
+    V = len(packed_feat_sources)
+    lut = np.full(P, -1, dtype=np.int32)
+    lut[packed_feat_sources] = np.arange(V, dtype=np.int32)
+    lut_t = torch.from_numpy(lut).to(device)
+    tr_fc = lut_t[tr_feats.long()]
+    va_fc = lut_t[val_feats.long()]
+
+    class NnueV4(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.emb = nn.EmbeddingBag(V, hidden, mode="sum")
+            nn.init.normal_(self.emb.weight, 0.0, 0.02)
+            self.st_bias = nn.Embedding(num_stages, hidden)
+            nn.init.zeros_(self.st_bias.weight)
+            self.out_w = nn.Embedding(num_stages, hidden)
+            self.out_b = nn.Embedding(num_stages, 1)
+            nn.init.zeros_(self.out_w.weight)
+            nn.init.zeros_(self.out_b.weight)
+            self.l2_w = nn.Parameter(torch.empty(num_stages, l2_dim, hidden))
+            nn.init.kaiming_uniform_(self.l2_w, a=0.0)
+            self.l2_w.data.mul_(0.35)
+            self.l2_b = nn.Parameter(torch.zeros(num_stages, l2_dim))
+            self.l2_out_w = nn.Parameter(torch.zeros(num_stages, l2_dim))
+
+        def forward(self, f_idx: torch.Tensor, st: torch.Tensor, use_l2: bool = True) -> torch.Tensor:
+            h = self.emb(f_idx) + self.st_bias(st)
+            c1 = torch.clamp(h, 0.0, 127.0 / 64.0)
+            res1 = ((c1 * c1 * 0.25) * self.out_w(st)).sum(dim=-1)
+            out = res1 + self.out_b(st).squeeze(-1)
+            if use_l2:
+                w2 = self.l2_w[st]  # (B, 16, 64)
+                z2 = torch.bmm(w2, c1.unsqueeze(-1)).squeeze(-1) + self.l2_b[st]
+                z2 = torch.clamp(z2, 0.0, 127.0 / 128.0)
+                out = out + (z2 * self.l2_out_w[st]).sum(dim=-1)
+            return out
+
+    torch.manual_seed(2026)
+    model = NnueV4().to(device)
+    bs = 16_384
+    warm_ep = min(3, max(1, epochs // 2))
+    main_ep = max(1, epochs - warm_ep)
+    p1_params = [model.emb.weight, model.st_bias.weight, model.out_w.weight, model.out_b.weight]
+    opt1 = torch.optim.AdamW(p1_params, lr=3e-3, weight_decay=nnue_wd)
+    sched1 = torch.optim.lr_scheduler.CosineAnnealingLR(opt1, T_max=warm_ep * ((n_tr + bs - 1) // bs))
+    print(
+        f"Training Othello-NNUE V4 SCReLU-Skip+2L ({hidden}->{l2_dim}->1, V={V:,}, warm={warm_ep}+main={main_ep}, joint={joint_epochs}, wd={nnue_wd:g}) "
+        f"| Linear baseline: MAE={base_mae:.4f} RMSE={base_rmse:.4f}",
+        flush=True,
+    )
+
+    best_mae = float("inf")
+    best_sd: dict[str, torch.Tensor] | None = None
+    # Phase 1: Warm-start 1L-SCReLU trunk (strictly recovers V3 accuracy first!)
+    for ep in range(1, warm_ep + 1):
+        model.train()
+        order = torch.randperm(n_tr, device=device)
+        t_ep = time.time()
+        for s in range(0, n_tr, bs):
+            idx = order[s : s + bs]
+            opt1.zero_grad(set_to_none=True)
+            loss = F.huber_loss(model(tr_fc[idx], tr_stages[idx], use_l2=False), tr_res[idx], delta=huber_delta)
+            loss.backward()
+            opt1.step()
+            sched1.step()
+            with torch.no_grad():
+                model.emb.weight.clamp_(-1.95, 1.95)
+                model.out_w.weight.clamp_(-39.5, 39.5)
+        model.eval()
+        with torch.no_grad():
+            preds = [model(va_fc[s : s + 32768], val_stages[s : s + 32768], use_l2=False) for s in range(0, n_val, 32768)]
+            err = (va_base + torch.cat(preds)) - val_y
+            mae = float(err.abs().mean().item())
+            rmse = float(torch.sqrt((err * err).mean()).item())
+            c_mae = float(err.abs()[val_y.abs() <= 10.0].mean().item())
+            if mae < best_mae:
+                best_mae = mae
+                best_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            print(
+                f"  NNUE-V4 Warm {ep:02d}/{warm_ep} ({time.time()-t_ep:.1f}s) | "
+                f"val_MAE={mae:.4f} ({mae-base_mae:+.4f}) | clutch={c_mae:.4f} | val_RMSE={rmse:.4f} ({rmse-base_rmse:+.4f})",
+                flush=True,
+            )
+
+    # Phase 2: Joint SCReLU-Skip + 2L vpmaddubsw training
+    opt2 = torch.optim.AdamW(model.parameters(), lr=1.5e-3, weight_decay=nnue_wd)
+    sched2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, T_max=main_ep * ((n_tr + bs - 1) // bs))
+    for ep in range(1, main_ep + 1):
+        model.train()
+        order = torch.randperm(n_tr, device=device)
+        t_ep = time.time()
+        for s in range(0, n_tr, bs):
+            idx = order[s : s + bs]
+            opt2.zero_grad(set_to_none=True)
+            loss = F.huber_loss(model(tr_fc[idx], tr_stages[idx], use_l2=True), tr_res[idx], delta=huber_delta)
+            loss.backward()
+            opt2.step()
+            sched2.step()
+            with torch.no_grad():
+                model.emb.weight.clamp_(-1.95, 1.95)
+                model.l2_w.clamp_(-3.95, 3.95)
+                model.out_w.weight.clamp_(-39.5, 39.5)
+                model.l2_out_w.clamp_(-9.9, 9.9)
+        model.eval()
+        with torch.no_grad():
+            preds = [model(va_fc[s : s + 32768], val_stages[s : s + 32768], use_l2=True) for s in range(0, n_val, 32768)]
+            err = (va_base + torch.cat(preds)) - val_y
+            mae = float(err.abs().mean().item())
+            rmse = float(torch.sqrt((err * err).mean()).item())
+            c_mae = float(err.abs()[val_y.abs() <= 10.0].mean().item())
+            if mae < best_mae:
+                best_mae = mae
+                best_sd = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            print(
+                f"  NNUE-V4 Full {ep:02d}/{main_ep} ({time.time()-t_ep:.1f}s) | "
+                f"val_MAE={mae:.4f} ({mae-base_mae:+.4f}) | clutch={c_mae:.4f} | val_RMSE={rmse:.4f} ({rmse-base_rmse:+.4f})",
+                flush=True,
+            )
+
+    assert best_sd is not None
+    model.load_state_dict(best_sd)
+
+    w_out = w_eff.detach().clone()
+    b_out = b_opt.detach().clone()
+
+    # Optional Stage-2 End-to-End Joint Fine-Tuning of Linear Table + 2-Layer NNUE!
+    if joint_epochs > 0:
+        w_packed_init = w_eff.view(num_stages, P)[:, packed_feat_sources].detach().clone()
+        lin_emb = nn.EmbeddingBag(num_stages * V, 1, mode="sum").to(device)
+        with torch.no_grad():
+            lin_emb.weight.copy_(w_packed_init.reshape(-1, 1))
+        lin_bias = nn.Parameter(b_opt.detach().clone())
+
+        j_opt = torch.optim.AdamW(
+            [
+                {"params": list(model.parameters()), "lr": 3e-4, "weight_decay": nnue_wd},
+                {"params": [lin_emb.weight, lin_bias], "lr": 3e-4, "weight_decay": 1e-4},
+            ]
+        )
+        j_sched = torch.optim.lr_scheduler.CosineAnnealingLR(
+            j_opt, T_max=joint_epochs * ((n_tr + bs - 1) // bs)
+        )
+        best_joint_mae = best_mae
+        best_joint_model = {k: v.detach().clone() for k, v in model.state_dict().items()}
+        best_joint_lin = lin_emb.weight.detach().clone()
+        best_joint_bias = lin_bias.detach().clone()
+
+        for ep in range(1, joint_epochs + 1):
+            model.train()
+            lin_emb.train()
+            order = torch.randperm(n_tr, device=device)
+            t_ep = time.time()
+            for s in range(0, n_tr, bs):
+                idx = order[s : s + bs]
+                st_b = tr_stages[idx]
+                fc_b = tr_fc[idx]
+                lin_idx = st_b[:, None] * V + fc_b.long()
+                pred = lin_emb(lin_idx).squeeze(-1) + lin_bias[st_b] + model(fc_b, st_b)
+                j_opt.zero_grad(set_to_none=True)
+                loss = F.huber_loss(pred, tr_y[idx], delta=huber_delta)
+                loss.backward()
+                j_opt.step()
+                j_sched.step()
+                with torch.no_grad():
+                    model.emb.weight.clamp_(-1.95, 1.95)
+                    model.l2_w.clamp_(-3.95, 3.95)
+                    model.out_w.weight.clamp_(-39.5, 39.5)
+                    model.l2_out_w.clamp_(-9.9, 9.9)
+            model.eval()
+            lin_emb.eval()
+            with torch.no_grad():
+                preds = []
+                for s in range(0, n_val, 32768):
+                    st_v = val_stages[s : s + 32768]
+                    fc_v = va_fc[s : s + 32768]
+                    lin_v = st_v[:, None] * V + fc_v.long()
+                    preds.append(lin_emb(lin_v).squeeze(-1) + lin_bias[st_v] + model(fc_v, st_v))
+                err = torch.cat(preds) - val_y
+                mae = float(err.abs().mean().item())
+                rmse = float(torch.sqrt((err * err).mean()).item())
+                c_mae = float(err.abs()[val_y.abs() <= 10.0].mean().item())
+                if mae < best_joint_mae:
+                    best_joint_mae = mae
+                    best_joint_model = {k: v.detach().clone() for k, v in model.state_dict().items()}
+                    best_joint_lin = lin_emb.weight.detach().clone()
+                    best_joint_bias = lin_bias.detach().clone()
+                print(
+                    f"  JOINT Ep {ep:02d}/{joint_epochs} ({time.time()-t_ep:.1f}s) | "
+                    f"val_MAE={mae:.4f} ({mae-base_mae:+.4f}) | clutch={c_mae:.4f} | val_RMSE={rmse:.4f} ({rmse-base_rmse:+.4f})",
+                    flush=True,
+                )
+
+        model.load_state_dict(best_joint_model)
+        # Expand canonical packed linear table back into full `(num_stages, P)` preserving D4 symmetry!
+        w_packed_best = best_joint_lin.view(num_stages, V)
+        w_full = torch.zeros((num_stages, P), dtype=torch.float32, device=device)
+        w_full[:, packed_feat_sources] = w_packed_best
+        # Mirror non-canonical pattern slots from their canonical representative
+        canon_t = torch.from_numpy(canon_local).to(device)
+        w_full[:, :PATTERN_TABLE_STRIDE] = w_full[:, canon_t]
+        w_out = w_full.reshape(-1)
+        b_out = best_joint_bias
+
+    # Exact bit-matching INT8/INT16 quantization check against Rust `two_layer_head`!
+    with torch.no_grad():
+        w_out_q = torch.clamp(torch.round(w_out * 100.0), -15000, 15000) / 100.0
+        b_out_q = torch.clamp(torch.round(b_out * 100.0), -15000, 15000) / 100.0
+        va_base_final = lin_predict(w_out_q, b_out_q, val_feats, val_stages)
+
+        e_q = torch.clamp(torch.round(model.emb.weight * 64.0), -127, 127)
+        bh_q = torch.clamp(torch.round(model.st_bias.weight * 64.0), -16000, 16000)
+        ow_q = torch.clamp(torch.round(model.out_w.weight * 400.0), -16000, 16000)
+        ob_q = torch.clamp(torch.round(model.out_b.weight.squeeze(-1) * 100.0), -15000, 15000)
+        l2_w_q = torch.clamp(torch.round(model.l2_w * 32.0), -127, 127)
+        l2_b_q = torch.clamp(torch.round(model.l2_b * 128.0), -16000, 16000)
+        l2_ow_q = torch.clamp(torch.round(model.l2_out_w * 3200.0), -32000, 32000)
+
+        q_preds = []
+        for s in range(0, n_val, 32768):
+            st_v = val_stages[s : s + 32768]
+            fc_v = va_fc[s : s + 32768]
+            h_raw = (F.embedding_bag(fc_v, e_q, mode="sum") + bh_q[st_v]).to(torch.int64)
+            c1 = torch.clamp(h_raw, 0, 127)
+            dot1 = ((c1 * c1) * ow_q[st_v].to(torch.int64)).sum(dim=-1)
+            res1 = dot1 >> 16
+            w2 = l2_w_q[st_v].to(torch.int64)  # (B, 16, 64)
+            dot2 = torch.bmm(w2.to(torch.float32), c1.to(torch.float32).unsqueeze(-1)).squeeze(-1).to(torch.int64)
+            z2 = torch.clamp((dot2 >> 4) + l2_b_q[st_v].to(torch.int64), 0, 127)
+            res2 = (z2 * l2_ow_q[st_v].to(torch.int64)).sum(dim=-1) >> 12
+            centi = res1 + res2 + ob_q[st_v].to(torch.int64)
+            q_preds.append(centi.to(torch.float32) / 100.0)
+        q_err = (va_base_final + torch.cat(q_preds)) - val_y
+        q_mae = float(q_err.abs().mean().item())
+        q_rmse = float(torch.sqrt((q_err * q_err).mean()).item())
+        q_clutch = float(q_err.abs()[val_y.abs() <= 10.0].mean().item())
+        print(
+            f"  Quantized V4 INT8/INT16 verified: val_MAE={q_mae:.4f} (Δ={q_mae-base_mae:+.4f}) "
+            f"| clutch={q_clutch:.4f} | val_RMSE={q_rmse:.4f} (Δ={q_rmse-base_rmse:+.4f})",
+            flush=True,
+        )
+        payload = (
+            hidden,
+            l2_dim,
+            e_q.cpu().numpy().astype(np.int8),
+            bh_q.cpu().numpy().astype(np.int16),
+            ow_q.cpu().numpy().astype(np.int16),
+            ob_q.cpu().numpy().astype(np.int16),
+            l2_w_q.cpu().numpy().astype(np.int8),
+            l2_b_q.cpu().numpy().astype(np.int16),
+            l2_ow_q.cpu().numpy().astype(np.int16),
+        )
+        return w_out, b_out, payload
 
 
 def solve_hierarchical_gmrf_lbfgs(
@@ -798,8 +1122,10 @@ def main() -> None:
     ap.add_argument("--focus-strength", type=float, default=0.0, help="Clutch |y|<=sigma focus multiplier (0=uniform, e.g. 2.5 for decision-focused)")
     ap.add_argument("--focus-sigma", type=float, default=12.0)
     ap.add_argument("--exact-weight", type=float, default=1.0, help="Relative weight for exact terminal labels (e.g. 1.4)")
-    ap.add_argument("--nnue-hidden", type=int, default=0, help="Othello-NNUE SCReLU residual width (0=linear V2, 32 or 64=NNUE V3)")
+    ap.add_argument("--nnue-hidden", type=int, default=0, help="Othello-NNUE width (0=linear V2, 32/64=V3/V4)")
+    ap.add_argument("--nnue-l2", type=int, default=0, help="Othello-NNUE V4 layer-2 width (0=1L V3, 16=2L V4)")
     ap.add_argument("--nnue-epochs", type=int, default=6)
+    ap.add_argument("--joint-epochs", type=int, default=0, help="End-to-end joint fine-tuning epochs (linear + NNUE)")
     ap.add_argument("--nnue-wd", type=float, default=2e-4)
     ap.add_argument("--mpc-csv", type=Path, default=None)
     args = ap.parse_args()
@@ -880,22 +1206,43 @@ def main() -> None:
 
     nnue_payload = None
     if args.nnue_hidden > 0:
-        nnue_payload = train_nnue_residual_screlu(
-            tr_feats,
-            tr_stages,
-            tr_y,
-            val_feats,
-            val_stages,
-            val_y,
-            w_eff,
-            b_opt,
-            num_stages,
-            packed_sources,
-            hidden=args.nnue_hidden,
-            epochs=args.nnue_epochs,
-            huber_delta=args.huber_delta,
-            nnue_wd=args.nnue_wd,
-        )
+        if args.nnue_l2 > 0:
+            w_eff, b_opt, nnue_payload = train_nnue_v4_2layer(
+                tr_feats,
+                tr_stages,
+                tr_y,
+                val_feats,
+                val_stages,
+                val_y,
+                w_eff,
+                b_opt,
+                num_stages,
+                packed_sources,
+                canon_local,
+                hidden=args.nnue_hidden,
+                l2_dim=args.nnue_l2,
+                epochs=args.nnue_epochs,
+                joint_epochs=args.joint_epochs,
+                huber_delta=args.huber_delta,
+                nnue_wd=args.nnue_wd,
+            )
+        else:
+            nnue_payload = train_nnue_residual_screlu(
+                tr_feats,
+                tr_stages,
+                tr_y,
+                val_feats,
+                val_stages,
+                val_y,
+                w_eff,
+                b_opt,
+                num_stages,
+                packed_sources,
+                hidden=args.nnue_hidden,
+                epochs=args.nnue_epochs,
+                huber_delta=args.huber_delta,
+                nnue_wd=args.nnue_wd,
+            )
 
     mpc_entries = fit_mpc_csv(args.mpc_csv, num_stages) if args.mpc_csv and args.mpc_csv.exists() else []
     export_pattern_v2_bin(

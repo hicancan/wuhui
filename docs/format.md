@@ -10,7 +10,7 @@ and Browser WASM with zero Python or ONNX Runtime dependencies.
 | :--- | :--- | :--- |
 | `0..4` | `[u8; 4]` | Magic bytes: `"AOTH"` |
 | `4..6` | `u16` | Format version: `1` |
-| `6..8` | `u16` | Payload kind: `2 = ResNetV1`, `3 = PatternV2`, `4 = PatternNnueV3` |
+| `6..8` | `u16` | Payload kind: `2 = ResNetV1`, `3 = PatternV2`, `4 = PatternNnueV3`, `5 = PatternNnueV4` |
 
 ## Kind 2: `ResNetV1` (Compact BatchNorm-Folded SE-ResNet Policy + Value)
 
@@ -51,3 +51,17 @@ $$r_{\text{nnue}} = \left(\left(\sum_{j=0}^{H-1} \operatorname{clamp}(h_j, 0, 12
 $$V(s) = \operatorname{quantize}_{100}\!\left(V_{\text{linear}}(\text{stage}, s) + r_{\text{nnue}}\right)$$
 
 Total disk footprint: **`12.6 MiB` (`H=32`)** or **`17.0 MiB` (`H=64`, default `weights/pattern.bin`)** — loaded directly by Native CLI, WebSocket server, and Browser WASM Worker.
+
+## Kind 5: `PatternNnueV4` (`SCReLU-Skip + 2-Layer vpmaddubsw` `64 -> 16 -> 1`)
+
+Strict mathematical superset of `PatternNnueV3` (`l2_out_w = 0` is bit-for-bit identical to `PatternNnueV3`), adding a 32.6 KiB L1-resident per-stage cross-channel hidden layer accelerated via 4-row batched AVX2 `vpmaddubsw`:
+
+- Header extension: `hidden: u32 = 64` (`20..24`), `l2_dim: u32 = 16` (`24..28`)
+- `weights_packed` + `mpc_entries` + `emb_packed` + `st_bias` + `out_w` + `out_b` (identical to `PatternNnueV3`)
+- `l2_w: [i8; num_stages * 16 * 64]` — strictly clamped to `[-127, 127]` (`scale = 32`), guaranteeing max adjacent pair sum `127 * 127 * 2 = 32,258 <= 32,767` so `_mm256_maddubs_epi16` never saturates and matches portable scalar WASM bit-for-bit
+- `l2_b: [i16; num_stages * 16]` (`scale = 128`)
+- `l2_out_w: [i16; num_stages * 16]` (`scale = 3200`)
+
+$$z_{2,m} = \operatorname{clamp}\!\left(\left(\left(\sum_{k=0}^{63} \operatorname{clamp}(h_k, 0, 127) \cdot W^{(2)}_{\text{stage},m,k}\right) \gg 4\right) + b^{(2)}_{\text{stage},m},\; 0,\; 127\right)$$
+
+$$r_{\text{nnue}} = r_{\text{SCReLU}} + \left(\left(\sum_{m=0}^{15} z_{2,m} \cdot w^{(2)}_{\text{stage},m}\right) \gg 12\right) + b_{\text{out,stage}}$$

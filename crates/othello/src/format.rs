@@ -1,6 +1,6 @@
 use crate::pattern::{
-    MAX_STAGES, MOB_BINS, MpcEntry, NnueResidual, PATTERN_TABLE_STRIDE, PatternEval, STAGE_STRIDE,
-    canonical_packing,
+    MAX_STAGES, MOB_BINS, MpcEntry, NnueL2, NnueResidual, PATTERN_TABLE_STRIDE, PatternEval,
+    STAGE_STRIDE, canonical_packing,
 };
 use crate::resnet::{ResNetEval, SeResBlock};
 
@@ -9,12 +9,13 @@ use crate::resnet::{ResNetEval, SeResBlock};
 /// Header (8 bytes, little-endian):
 /// - `magic`: `[u8; 4] = *b"AOTH"`
 /// - `version`: `u16 = 1`
-/// - `kind`: `u16` (`2 = ResNetV1`, `3 = PatternV2` linear, `4 = PatternNnueV3` linear + SCReLU NNUE)
+/// - `kind`: `u16` (`2 = ResNetV1`, `3 = PatternV2` linear, `4 = PatternNnueV3` 1L-SCReLU, `5 = PatternNnueV4` 2L-vpmaddubsw)
 pub const MAGIC: &[u8; 4] = b"AOTH";
 pub const FORMAT_VERSION: u16 = 1;
 pub const KIND_RESNET_V1: u16 = 2;
 pub const KIND_PATTERN_V2: u16 = 3;
 pub const KIND_PATTERN_NNUE_V3: u16 = 4;
+pub const KIND_PATTERN_NNUE_V4: u16 = 5;
 
 #[derive(Debug)]
 pub enum FormatError {
@@ -110,12 +111,12 @@ pub fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
     let num_stages = eval.num_stages;
     let packed_total = num_stages * pack.packed_stage_stride;
     let packed_feat_stride = pack.packed_stage_stride - 1;
-    let kind = if eval.nnue.is_some() {
-        KIND_PATTERN_NNUE_V3
-    } else {
-        KIND_PATTERN_V2
+    let kind = match eval.nnue.as_ref() {
+        Some(n) if n.l2.is_some() => KIND_PATTERN_NNUE_V4,
+        Some(_) => KIND_PATTERN_NNUE_V3,
+        None => KIND_PATTERN_V2,
     };
-    let mut out = Vec::with_capacity(24 + packed_total * 2 + eval.mpc_table.len() * 16);
+    let mut out = Vec::with_capacity(28 + packed_total * 2 + eval.mpc_table.len() * 16);
     out.extend_from_slice(MAGIC);
     out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
     out.extend_from_slice(&kind.to_le_bytes());
@@ -124,6 +125,9 @@ pub fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
     out.extend_from_slice(&(eval.mpc_table.len() as u32).to_le_bytes());
     if let Some(ref nnue) = eval.nnue {
         out.extend_from_slice(&(nnue.hidden as u32).to_le_bytes());
+        if let Some(ref l2) = nnue.l2 {
+            out.extend_from_slice(&(l2.l2_dim as u32).to_le_bytes());
+        }
     }
     for st in 0..num_stages {
         let base = st * STAGE_STRIDE;
@@ -157,15 +161,26 @@ pub fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
         for &v in &nnue.out_b {
             out.extend_from_slice(&v.to_le_bytes());
         }
+        if let Some(ref l2) = nnue.l2 {
+            for &v in &l2.l2_w {
+                out.push(v as u8);
+            }
+            for &v in &l2.l2_b {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            for &v in &l2.l2_out_w {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
     }
     out
 }
 
 pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
     let kind = peek_kind(bytes)?;
-    if kind != KIND_PATTERN_V2 && kind != KIND_PATTERN_NNUE_V3 {
+    if kind != KIND_PATTERN_V2 && kind != KIND_PATTERN_NNUE_V3 && kind != KIND_PATTERN_NNUE_V4 {
         return Err(FormatError::UnexpectedKind {
-            expected: KIND_PATTERN_NNUE_V3,
+            expected: KIND_PATTERN_NNUE_V4,
             actual: kind,
         });
     }
@@ -174,7 +189,12 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
     let num_stages = r.read_u32()? as usize;
     let packed_stride = r.read_u32()? as usize;
     let mpc_len = r.read_u32()? as usize;
-    let nnue_hidden = if kind == KIND_PATTERN_NNUE_V3 {
+    let nnue_hidden = if kind == KIND_PATTERN_NNUE_V3 || kind == KIND_PATTERN_NNUE_V4 {
+        r.read_u32()? as usize
+    } else {
+        0
+    };
+    let nnue_l2 = if kind == KIND_PATTERN_NNUE_V4 {
         r.read_u32()? as usize
     } else {
         0
@@ -183,6 +203,9 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
         return Err(FormatError::Truncated);
     }
     if nnue_hidden != 0 && nnue_hidden != 32 && nnue_hidden != 64 {
+        return Err(FormatError::Truncated);
+    }
+    if kind == KIND_PATTERN_NNUE_V4 && (nnue_hidden != 64 || nnue_l2 != 16) {
         return Err(FormatError::Truncated);
     }
     let packed = r.read_i16_vec(num_stages * packed_stride)?;
@@ -228,13 +251,27 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
         let st_bias = r.read_i16_vec(num_stages * nnue_hidden)?;
         let out_w = r.read_i16_vec(num_stages * nnue_hidden)?;
         let out_b = r.read_i16_vec(num_stages)?;
-        Some(NnueResidual::new(
+        let l2 = if nnue_l2 > 0 {
+            let l2_w = r.read_i8_vec(num_stages * nnue_l2 * nnue_hidden)?;
+            let l2_b = r.read_i16_vec(num_stages * nnue_l2)?;
+            let l2_out_w = r.read_i16_vec(num_stages * nnue_l2)?;
+            Some(NnueL2 {
+                l2_dim: nnue_l2,
+                l2_w,
+                l2_b,
+                l2_out_w,
+            })
+        } else {
+            None
+        };
+        Some(NnueResidual::new_with_l2(
             nnue_hidden,
             num_stages,
             emb_old,
             st_bias,
             out_w,
             out_b,
+            l2,
         ))
     } else {
         None

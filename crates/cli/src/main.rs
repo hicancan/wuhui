@@ -74,6 +74,8 @@ enum Cmd {
         eps: f64,
         #[arg(long)]
         weights: Option<PathBuf>,
+        #[arg(long, default_value_t = 18)]
+        exact_empties: u32,
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
@@ -361,6 +363,7 @@ fn cmd_selfplay(
     random_plies: usize,
     eps: f64,
     weights: Option<&PathBuf>,
+    exact_empties: u32,
     seed: u64,
 ) {
     let eval: Arc<LoadedEval> = Arc::new(
@@ -403,9 +406,13 @@ fn cmd_selfplay(
                     continue;
                 }
 
-                // Naturally solves last 18 empties exact (~6ms/game + 1ms TT warm-start!)
+                // Naturally solves last `exact_empties` exact with TT warm-start!
                 let empties = state.empty_count();
-                let target_depth = if empties <= 18 { 24 } else { depth };
+                let target_depth = if empties <= exact_empties {
+                    (exact_empties as u8).saturating_add(6)
+                } else {
+                    depth
+                };
                 let res = match eval.as_ref() {
                     LoadedEval::Heuristic(h) => ab.search(&state, SearchBudget::depth(target_depth), h),
                     LoadedEval::Pattern(p) => ab.search(&state, SearchBudget::depth(target_depth), p.as_ref()),
@@ -781,8 +788,18 @@ async fn main() {
             random_plies,
             eps,
             weights,
+            exact_empties,
             seed,
-        } => cmd_selfplay(&out, games, depth, random_plies, eps, weights.as_ref(), seed),
+        } => cmd_selfplay(
+            &out,
+            games,
+            depth,
+            random_plies,
+            eps,
+            weights.as_ref(),
+            exact_empties,
+            seed,
+        ),
         Cmd::MpcData {
             weights,
             out,

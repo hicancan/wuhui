@@ -486,8 +486,8 @@ fn solve_shallow_nws(
     best
 }
 
-/// Thread-local 4096-entry L2-resident exact endgame hash table (96 KiB/thread, zero atomics!).
-const LOCAL_TT_SIZE: usize = 4096;
+/// Thread-local 32768-entry L2-resident exact endgame hash table (768 KiB/thread, zero atomics!).
+const LOCAL_TT_SIZE: usize = 32768;
 const LOCAL_TT_MASK: usize = LOCAL_TT_SIZE - 1;
 
 #[derive(Clone, Copy)]
@@ -497,7 +497,7 @@ struct LocalEntry {
     lower: i8,
     upper: i8,
     best_move: u8,
-    _pad: u8,
+    empties: u8,
 }
 
 impl Default for LocalEntry {
@@ -508,7 +508,7 @@ impl Default for LocalEntry {
             lower: -64,
             upper: 64,
             best_move: 255,
-            _pad: 0,
+            empties: 0,
         }
     }
 }
@@ -686,8 +686,9 @@ fn solve_local_nws(
         }
     }
 
-    // Store dual bounds `[lower, upper]` into thread-local L2 hash table
+    // Store dual bounds `[lower, upper]` into thread-local L2 hash table (depth-preferred replacement)
     let slot = &mut tt.entries[h_idx];
+    let emp_u8 = empties as u8;
     if slot.me == me && slot.opp == opp {
         if best >= beta {
             if best as i8 > slot.lower {
@@ -697,9 +698,11 @@ fn solve_local_nws(
         } else if (best as i8) < slot.upper {
             slot.upper = best as i8;
         }
-    } else {
+        slot.empties = emp_u8;
+    } else if emp_u8 >= slot.empties.saturating_sub(1) {
         slot.me = me;
         slot.opp = opp;
+        slot.empties = emp_u8;
         if best >= beta {
             slot.lower = best as i8;
             slot.upper = 64;
@@ -762,6 +765,17 @@ fn solve_local_pvs(
         return -solve_local_pvs(opp, me, empty, empties, -beta, -alpha, true, nodes, tt);
     }
 
+    let tt_move = if empties >= 7 {
+        let e = &tt.entries[LocalTt::hash_idx(me, opp)];
+        if e.me == me && e.opp == opp {
+            e.best_move
+        } else {
+            255u8
+        }
+    } else {
+        255u8
+    };
+
     let odd_mask = odd_quadrant_mask(empty);
     let mut list = [ScoredEndMove::default(); 32];
     let mut n_moves = 0usize;
@@ -773,15 +787,19 @@ fn solve_local_pvs(
         if f == opp {
             return 64;
         }
-        let n_me = opp ^ f;
-        let n_opp = me | (1u64 << sq) | f;
-        let opp_mob = if empties >= 6 {
-            weighted_mobility(n_me, n_opp)
+        let sc = if sq == tt_move {
+            1 << 29
         } else {
-            0
+            let n_me = opp ^ f;
+            let n_opp = me | (1u64 << sq) | f;
+            let opp_mob = if empties >= 6 {
+                weighted_mobility(n_me, n_opp)
+            } else {
+                0
+            };
+            let par = if ((odd_mask >> sq) & 1) != 0 { 16 } else { 0 };
+            (36 - opp_mob) * 1024 + par + SQ_PRIORITY[sq as usize]
         };
-        let par = if ((odd_mask >> sq) & 1) != 0 { 16 } else { 0 };
-        let sc = (36 - opp_mob) * 1024 + par + SQ_PRIORITY[sq as usize];
         list[n_moves] = ScoredEndMove {
             sq,
             flipped: f,

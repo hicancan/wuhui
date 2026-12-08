@@ -811,12 +811,24 @@ impl<G: Game> AlphaBetaEngine<G> {
         //       (`1.10 -> 1.50 -> 2.00 -> 2.60 -> 3.30 -> Exact`), scaled to `h`!
         //   - Otherwise (midgame or fixed-depth): parity-aligned +2 steps matching target parity.
         let mut schedule: Vec<(u8, bool, Option<f32>)> = Vec::with_capacity(48);
+        #[cfg(not(target_arch = "wasm32"))]
+        let is_par = self.ybwc.is_some();
+        #[cfg(target_arch = "wasm32")]
+        let is_par = false;
+        let jump_cap: u8 = if is_par { 26 } else { 22 };
+
         if let Some(h) = horizon {
             if max_depth >= h {
-                if h <= 10 {
+                if h <= 12 {
                     schedule.push((h, false, None));
                 } else {
-                    let mid_end = h.saturating_sub(8);
+                    // Only jump early (`h - 6 -> h`) when `h <= jump_cap` so late-midgame moves
+                    // (`23..32` empties on 1T, `27..34` on 12T) never stall on an unreachable 8-ply cliff!
+                    let mid_end = if h <= jump_cap {
+                        h.saturating_sub(6)
+                    } else {
+                        h.saturating_sub(2)
+                    };
                     if mid_end >= 2 {
                         let mut d = if mid_end <= 6 {
                             2 - (mid_end & 1)
@@ -825,31 +837,30 @@ impl<G: Game> AlphaBetaEngine<G> {
                         };
                         while d <= mid_end {
                             let use_m = saved_use_mpc && d >= 8;
-                            schedule.push((d, use_m, if use_m { Some(1.10) } else { None }));
+                            schedule.push((d, use_m, if use_m { Some(1.20) } else { None }));
                             d = d.saturating_add(2);
                         }
                     }
-                    // Jump directly to `depth = h` with selectivity ladder
+                    // Selectivity-stratified endgame solve ladder (`sel = 0 -> 1 -> 2 -> 3 -> Exact`)
                     if !saved_use_mpc || h <= 16 {
                         schedule.push((h, false, None));
                     } else if h <= 20 {
-                        schedule.push((h, true, Some(1.10)));
+                        schedule.push((h, true, Some(1.20)));
                         schedule.push((h, false, None));
                     } else if h <= 23 {
-                        schedule.push((h, true, Some(1.10)));
-                        schedule.push((h, true, Some(1.50)));
+                        schedule.push((h, true, Some(1.20)));
+                        schedule.push((h, true, Some(1.60)));
                         schedule.push((h, false, None));
                     } else if h <= 26 {
-                        schedule.push((h, true, Some(1.10)));
-                        schedule.push((h, true, Some(1.50)));
-                        schedule.push((h, true, Some(2.00)));
+                        schedule.push((h, true, Some(1.20)));
+                        schedule.push((h, true, Some(1.60)));
+                        schedule.push((h, true, Some(2.20)));
                         schedule.push((h, false, None));
                     } else {
-                        schedule.push((h, true, Some(1.10)));
-                        schedule.push((h, true, Some(1.50)));
-                        schedule.push((h, true, Some(2.00)));
-                        schedule.push((h, true, Some(2.60)));
-                        schedule.push((h, true, Some(3.30)));
+                        schedule.push((h, true, Some(1.20)));
+                        schedule.push((h, true, Some(1.60)));
+                        schedule.push((h, true, Some(2.20)));
+                        schedule.push((h, true, Some(2.90)));
                         schedule.push((h, false, None));
                     }
                 }
@@ -862,7 +873,7 @@ impl<G: Game> AlphaBetaEngine<G> {
                 };
                 while d <= max_depth {
                     let use_m = saved_use_mpc && d >= 8;
-                    schedule.push((d, use_m, if use_m { Some(1.10) } else { None }));
+                    schedule.push((d, use_m, if use_m { Some(1.20) } else { None }));
                     d = if max_depth <= 4 {
                         d + 1
                     } else {
@@ -1471,46 +1482,47 @@ impl<G: Game> AlphaBetaEngine<G> {
             && let Some(mpc) = eval.mpc_params(G::ply(state), depth)
         {
             let t_sig = self.mpc_t_override.unwrap_or(mpc.t_sigma);
-            let static_v = eval.evaluate(state);
-            let eval_err: Score = if mpc.shallow_depth == 0 {
-                SCORE_INF
-            } else {
-                let sig0 = (320.0 + 18.0 * depth as f32).max(mpc.sigma);
-                (t_sig * 0.5 * (sig0 + mpc.sigma)).max(150.0) as Score
-            };
-            if static_v >= beta.saturating_sub(eval_err) {
+            if mpc.shallow_depth == 0 {
+                let static_v = eval.evaluate(state);
                 let bound_hi =
                     ((t_sig * mpc.sigma + (beta as f32) - mpc.b) / mpc.a).ceil() as Score;
-                if bound_hi < G::MAX_SCORE {
-                    let s = if mpc.shallow_depth == 0 {
-                        static_v
-                    } else {
-                        self.mpc_level += 1;
-                        let (r, _) =
-                            self.negamax(state, mpc.shallow_depth, bound_hi - 1, bound_hi, ply, eval);
-                        self.mpc_level -= 1;
-                        r
-                    };
-                    if !self.aborted && s >= bound_hi {
-                        return (beta, false);
-                    }
+                if bound_hi < G::MAX_SCORE && static_v >= bound_hi {
+                    return (beta, false);
                 }
-            }
-            if static_v <= alpha.saturating_add(eval_err) {
                 let bound_lo =
                     ((-t_sig * mpc.sigma + (alpha as f32) - mpc.b) / mpc.a).floor() as Score;
-                if bound_lo > -G::MAX_SCORE {
-                    let s = if mpc.shallow_depth == 0 {
-                        static_v
-                    } else {
+                if bound_lo > -G::MAX_SCORE && static_v <= bound_lo {
+                    return (alpha, false);
+                }
+            } else {
+                let (pre_v, slack) = eval.evaluate_mpc_pregate(state);
+                let sig0 = (320.0 + 18.0 * depth as f32).max(mpc.sigma);
+                let eval_err: Score = ((t_sig * 0.5 * (sig0 + mpc.sigma)).max(150.0) as Score)
+                    .saturating_add(slack);
+                if pre_v >= beta.saturating_sub(eval_err) {
+                    let bound_hi =
+                        ((t_sig * mpc.sigma + (beta as f32) - mpc.b) / mpc.a).ceil() as Score;
+                    if bound_hi < G::MAX_SCORE {
                         self.mpc_level += 1;
-                        let (r, _) =
+                        let (s, _) =
+                            self.negamax(state, mpc.shallow_depth, bound_hi - 1, bound_hi, ply, eval);
+                        self.mpc_level -= 1;
+                        if !self.aborted && s >= bound_hi {
+                            return (beta, false);
+                        }
+                    }
+                }
+                if pre_v <= alpha.saturating_add(eval_err) {
+                    let bound_lo =
+                        ((-t_sig * mpc.sigma + (alpha as f32) - mpc.b) / mpc.a).floor() as Score;
+                    if bound_lo > -G::MAX_SCORE {
+                        self.mpc_level += 1;
+                        let (s, _) =
                             self.negamax(state, mpc.shallow_depth, bound_lo, bound_lo + 1, ply, eval);
                         self.mpc_level -= 1;
-                        r
-                    };
-                    if !self.aborted && s <= bound_lo {
-                        return (alpha, false);
+                        if !self.aborted && s <= bound_lo {
+                            return (alpha, false);
+                        }
                     }
                 }
             }

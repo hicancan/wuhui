@@ -794,22 +794,26 @@ fn build_bt_weights(weights: &[i16], num_stages: usize) -> Vec<i16> {
     out
 }
 
-/// Stage-shared quantized `int8/int16` SCReLU nonlinear residual head (Othello-NNUE).
-///
-/// Supports `hidden == 32` (2 AVX2 YMM registers) and `hidden == 64` (4 AVX2 YMM registers,
-/// exactly 1 CPU cache line per pattern embedding row!). All integer math is 100% overflow-proof
-/// and bit-for-bit identical across AVX2 SIMD and portable scalar WASM builds:
-///   `h[j] = st_bias[stage][j] + sum_{i=0..49} emb[idx_i][j] + emb_mob[my_mob][j] + emb_mob[32+opp_mob][j]`
-///   `nnue_centi = (sum_{j=0..H-1} clamp(h[j], 0, 127)^2 * out_w[stage][j]) >> 16 + out_b[stage]`
+/// Optional per-stage Layer 2 (`H -> L2 -> 1`) micro-MLP for `KIND_PATTERN_NNUE_V4` (`H=64, L2=16`).
+#[derive(Clone)]
+pub struct NnueL2 {
+    pub l2_dim: usize,
+    pub l2_w: Vec<i8>,      // num_stages * l2_dim * hidden, strictly in [-127, 127] (zero maddubs overflow!)
+    pub l2_b: Vec<i16>,     // num_stages * l2_dim (scale 128)
+    pub l2_out_w: Vec<i16>, // num_stages * l2_dim (scale 3200 -> dot >> 12 = centi-discs)
+}
+
+/// Stage-shared quantized `int8/int16` nonlinear residual head (Othello-NNUE V3 1L-SCReLU & V4 2L-vpmaddubsw).
 #[derive(Clone)]
 pub struct NnueResidual {
     pub hidden: usize,
     pub emb_old: Vec<i8>,  // (PATTERN_TABLE_STRIDE + 2 * MOB_BINS) * hidden
     pub emb_bt: Vec<i8>,   // PATTERN_TABLE_STRIDE * hidden
     pub emb_mob: Vec<i8>,  // (2 * MOB_BINS) * hidden
-    pub st_bias: Vec<i16>, // num_stages * hidden (scale 64)
-    pub out_w: Vec<i16>,   // num_stages * hidden (scale 400 -> dot >> 16 = centi-discs)
+    pub st_bias: Vec<i16>, // num_stages * hidden (V3: scale 64; V4: scale 128)
+    pub out_w: Vec<i16>,   // num_stages * hidden (V3: SCReLU scale 400; V4: CReLU skip scale 3200)
     pub out_b: Vec<i16>,   // num_stages (centi-discs)
+    pub l2: Option<NnueL2>,
 }
 
 impl NnueResidual {
@@ -821,12 +825,35 @@ impl NnueResidual {
         out_w: Vec<i16>,
         out_b: Vec<i16>,
     ) -> Self {
+        Self::new_with_l2(hidden, num_stages, emb_old, st_bias, out_w, out_b, None)
+    }
+
+    pub fn new_with_l2(
+        hidden: usize,
+        num_stages: usize,
+        emb_old: Vec<i8>,
+        st_bias: Vec<i16>,
+        out_w: Vec<i16>,
+        out_b: Vec<i16>,
+        l2: Option<NnueL2>,
+    ) -> Self {
         assert!(hidden == 32 || hidden == 64, "NNUE hidden must be 32 or 64");
         let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
         assert_eq!(emb_old.len(), feat_space * hidden);
         assert_eq!(st_bias.len(), num_stages * hidden);
         assert_eq!(out_w.len(), num_stages * hidden);
         assert_eq!(out_b.len(), num_stages);
+        if let Some(ref layer2) = l2 {
+            assert_eq!(hidden, 64, "NNUE V4 2-layer requires hidden == 64");
+            assert_eq!(layer2.l2_dim, 16, "NNUE V4 2-layer requires l2_dim == 16");
+            assert_eq!(layer2.l2_w.len(), num_stages * layer2.l2_dim * hidden);
+            assert_eq!(layer2.l2_b.len(), num_stages * layer2.l2_dim);
+            assert_eq!(layer2.l2_out_w.len(), num_stages * layer2.l2_dim);
+            debug_assert!(
+                layer2.l2_w.iter().all(|&v| v != i8::MIN),
+                "l2_w must stay in [-127, 127] so vpmaddubsw never saturates"
+            );
+        }
 
         let bt_to_old = bt_to_old_table();
         let mut emb_bt = vec![0i8; PATTERN_TABLE_STRIDE * hidden];
@@ -844,6 +871,7 @@ impl NnueResidual {
             st_bias,
             out_w,
             out_b,
+            l2,
         }
     }
 
@@ -945,6 +973,148 @@ impl NnueResidual {
         ((dot_i64 >> 16) as i32) + ob
     }
 
+    /// Reference portable scalar 2-layer `SCReLU-Skip + 64 -> 16 -> 1` head (`V4`, strict superset of `V3`).
+    #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
+    #[inline(always)]
+    fn two_layer_head_scalar(&self, acc: &[i16], stage: usize, l2: &NnueL2) -> i32 {
+        let base = stage * 64;
+        let sb = &self.st_bias[base..base + 64];
+        let ow = &self.out_w[base..base + 64];
+        let ob = self.out_b[stage] as i32;
+
+        let mut c1 = [0u8; 64];
+        let mut dot1_i64: i64 = 0;
+        for k in 0..64 {
+            let ck = (acc[k] as i32 + sb[k] as i32).clamp(0, 127);
+            c1[k] = ck as u8;
+            dot1_i64 += ((ck * ck) as i64) * (ow[k] as i64);
+        }
+        let res1 = (dot1_i64 >> 16) as i32;
+
+        let l2_w_stage = &l2.l2_w[stage * (16 * 64)..(stage + 1) * (16 * 64)];
+        let l2_b_stage = &l2.l2_b[stage * 16..(stage + 1) * 16];
+        let l2_ow_stage = &l2.l2_out_w[stage * 16..(stage + 1) * 16];
+
+        let mut dot2_out: i32 = 0;
+        for m in 0..16 {
+            let row = &l2_w_stage[m * 64..(m + 1) * 64];
+            let mut dot_m: i32 = 0;
+            for k in 0..64 {
+                dot_m += (c1[k] as i32) * (row[k] as i32);
+            }
+            let z2 = ((dot_m >> 4) + (l2_b_stage[m] as i32)).clamp(0, 127);
+            dot2_out += z2 * (l2_ow_stage[m] as i32);
+        }
+        let res2 = dot2_out >> 12;
+        res1 + res2 + ob
+    }
+
+    /// Overflow-proof ~24-cycle AVX2 `SCReLU-Skip + vpmaddubsw 64 -> 16 -> 1` head (`V4`).
+    /// Strict superset of `V3` (`l2_out_w = 0` is bit-for-bit identical to `screlu_head`) and
+    /// bit-for-bit identical to `two_layer_head_scalar` (max `maddubs` pair `127*127*2 = 32,258 <= 32,767`).
+    #[inline(always)]
+    fn two_layer_head(&self, acc: &[i16], stage: usize, l2: &NnueL2) -> i32 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+        unsafe {
+            use std::arch::x86_64::*;
+            let base = stage * 64;
+            let ap = acc.as_ptr() as *const __m256i;
+            let bp = self.st_bias.as_ptr().add(base) as *const __m256i;
+            let wp = self.out_w.as_ptr().add(base) as *const __m256i;
+
+            let zero = _mm256_setzero_si256();
+            let v127_16 = _mm256_set1_epi16(127);
+            let ones_16 = _mm256_set1_epi16(1);
+
+            let c0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(ap), _mm256_loadu_si256(bp)), zero), v127_16);
+            let c1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(ap.add(1)), _mm256_loadu_si256(bp.add(1))), zero), v127_16);
+            let c2 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(ap.add(2)), _mm256_loadu_si256(bp.add(2))), zero), v127_16);
+            let c3 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(ap.add(3)), _mm256_loadu_si256(bp.add(3))), zero), v127_16);
+
+            // 1L SCReLU skip (`c^2 · out_w >> 16`, exact match to `screlu_head`!)
+            let mut dot1_i64: i64 = 0;
+            for (c_vec, k) in [(c0, 0usize), (c1, 1), (c2, 2), (c3, 3)] {
+                let sq = _mm256_mullo_epi16(c_vec, c_vec);
+                let prod = _mm256_madd_epi16(sq, _mm256_loadu_si256(wp.add(k)));
+                let mut lanes = [0i32; 8];
+                _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, prod);
+                dot1_i64 += (lanes[0] as i64)
+                    + (lanes[1] as i64)
+                    + (lanes[2] as i64)
+                    + (lanes[3] as i64)
+                    + (lanes[4] as i64)
+                    + (lanes[5] as i64)
+                    + (lanes[6] as i64)
+                    + (lanes[7] as i64);
+            }
+            let res1 = (dot1_i64 >> 16) as i32;
+
+            // Pack `c0..c3` (`i16 ∈ [0,127]`) into sequential `u8` `[0..31]` and `[32..63]`
+            let u_lo = _mm256_permute4x64_epi64(_mm256_packus_epi16(c0, c1), 0b11_01_10_00);
+            let u_hi = _mm256_permute4x64_epi64(_mm256_packus_epi16(c2, c3), 0b11_01_10_00);
+
+            // 4-row batched `vpmaddubsw` across all 16 L2 neurons
+            let w2_base = l2.l2_w.as_ptr().add(stage * (16 * 64));
+            let mut dots16 = [0i32; 16];
+            for g in 0..4usize {
+                let r_ptr = w2_base.add(g * 4 * 64);
+                let p0 = _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, _mm256_loadu_si256(r_ptr as *const __m256i)), ones_16),
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, _mm256_loadu_si256(r_ptr.add(32) as *const __m256i)), ones_16),
+                );
+                let p1 = _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, _mm256_loadu_si256(r_ptr.add(64) as *const __m256i)), ones_16),
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, _mm256_loadu_si256(r_ptr.add(96) as *const __m256i)), ones_16),
+                );
+                let p2 = _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, _mm256_loadu_si256(r_ptr.add(128) as *const __m256i)), ones_16),
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, _mm256_loadu_si256(r_ptr.add(160) as *const __m256i)), ones_16),
+                );
+                let p3 = _mm256_add_epi32(
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, _mm256_loadu_si256(r_ptr.add(192) as *const __m256i)), ones_16),
+                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, _mm256_loadu_si256(r_ptr.add(224) as *const __m256i)), ones_16),
+                );
+                let h01 = _mm256_hadd_epi32(p0, p1);
+                let h23 = _mm256_hadd_epi32(p2, p3);
+                let h0123 = _mm256_hadd_epi32(h01, h23);
+                let sum4 = _mm_add_epi32(_mm256_castsi256_si128(h0123), _mm256_extracti128_si256(h0123, 1));
+                _mm_storeu_si128(dots16.as_mut_ptr().add(g * 4) as *mut __m128i, _mm_srai_epi32(sum4, 4));
+            }
+
+            let d_lo = _mm256_loadu_si256(dots16.as_ptr() as *const __m256i);
+            let d_hi = _mm256_loadu_si256(dots16.as_ptr().add(8) as *const __m256i);
+            let b_ptr = l2.l2_b.as_ptr().add(stage * 16) as *const __m128i;
+            let b_lo = _mm256_cvtepi16_epi32(_mm_loadu_si128(b_ptr));
+            let b_hi = _mm256_cvtepi16_epi32(_mm_loadu_si128(b_ptr.add(1)));
+            let v127_32 = _mm256_set1_epi32(127);
+            let z_lo = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(d_lo, b_lo), zero), v127_32);
+            let z_hi = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(d_hi, b_hi), zero), v127_32);
+            let z16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(z_lo, z_hi), 0b11_01_10_00);
+            let ow2 = _mm256_loadu_si256(l2.l2_out_w.as_ptr().add(stage * 16) as *const __m256i);
+            let s2 = _mm256_madd_epi16(z16, ow2);
+            let s2_128 = _mm_add_epi32(_mm256_castsi256_si128(s2), _mm256_extracti128_si256(s2, 1));
+            let s2_h = _mm_hadd_epi32(s2_128, s2_128);
+            let dot2_out = _mm_cvtsi128_si32(_mm_hadd_epi32(s2_h, s2_h));
+            let res2 = dot2_out >> 12;
+
+            res1 + res2 + (self.out_b[stage] as i32)
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+        {
+            self.two_layer_head_scalar(acc, stage, l2)
+        }
+    }
+
+    #[inline(always)]
+    fn eval_head<const H: usize>(&self, acc: &[i16; H], stage: usize) -> i32 {
+        if let Some(ref l2) = self.l2 {
+            self.two_layer_head(acc, stage, l2)
+        } else {
+            self.screlu_head::<H>(acc, stage)
+        }
+    }
+
+    #[cfg(test)]
     #[inline(always)]
     fn eval_old_indices<const H: usize>(
         &self,
@@ -961,7 +1131,7 @@ impl NnueResidual {
         let mob_ptr = self.emb_mob.as_ptr();
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add(my_mob * H) });
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add((MOB_BINS + opp_mob) * H) });
-        self.screlu_head::<H>(&acc, stage)
+        self.eval_head::<H>(&acc, stage)
     }
 
     #[inline(always)]
@@ -1094,7 +1264,7 @@ impl NnueResidual {
         let mob_ptr = self.emb_mob.as_ptr();
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add(my_mob * H) });
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add((MOB_BINS + opp_mob) * H) });
-        quantize_leaf_disc(lin_total + self.screlu_head::<H>(&acc, stage))
+        quantize_leaf_disc(lin_total + self.eval_head::<H>(&acc, stage))
     }
 
     #[inline(always)]
@@ -1110,7 +1280,7 @@ impl NnueResidual {
         let mob_ptr = self.emb_mob.as_ptr();
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add(my_mob * H) });
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add((MOB_BINS + opp_mob) * H) });
-        self.screlu_head::<H>(&acc, stage)
+        self.eval_head::<H>(&acc, stage)
     }
 }
 
@@ -1130,6 +1300,7 @@ pub struct PatternEval {
     pub num_stages: usize,
     pub weights: Vec<i16>,
     weights_bt: Vec<i16>,
+    stage_tails: Vec<[i16; 1 + 2 * MOB_BINS]>, // [0]=bias, [1..33]=my_mob, [33..65]=opp_mob (3.9 KiB L1!)
     pub nnue: Option<NnueResidual>,
     pub mpc_table: Vec<(u8, u8, MpcEntry)>,
     mpc_grid: [[Option<MpcEntry>; MAX_MPC_DEPTH]; MAX_STAGES],
@@ -1169,11 +1340,22 @@ impl PatternEval {
             }
         }
         let weights_bt = build_bt_weights(&weights, num_stages);
+        let mut stage_tails = Vec::with_capacity(num_stages);
+        for st in 0..num_stages {
+            let base = st * STAGE_STRIDE;
+            let mut t = [0i16; 1 + 2 * MOB_BINS];
+            t[0] = weights[base + OFF_BIAS];
+            t[1..1 + MOB_BINS].copy_from_slice(&weights[base + OFF_MY_MOB..base + OFF_MY_MOB + MOB_BINS]);
+            t[1 + MOB_BINS..1 + 2 * MOB_BINS]
+                .copy_from_slice(&weights[base + OFF_OPP_MOB..base + OFF_OPP_MOB + MOB_BINS]);
+            stage_tails.push(t);
+        }
         let _ = bt_tables();
         Self {
             num_stages,
             weights,
             weights_bt,
+            stage_tails,
             nnue,
             mpc_table,
             mpc_grid,
@@ -1194,6 +1376,8 @@ impl PatternEval {
         }
     }
 
+    /// Full linear + NNUE evaluation using ONLY L3-resident `weights_bt` + `stage_tails` + `emb_bt`.
+    /// Eliminates 33.8 MiB of cold `self.weights` + `emb_old` L3 thrashing (67.6 MiB -> 33.8 MiB < 36 MiB L3!).
     #[inline]
     pub fn evaluate_planes_with_mobs(
         &self,
@@ -1204,48 +1388,109 @@ impl PatternEval {
         opp_mob: usize,
     ) -> Score {
         let stage = self.stage_for_ply(ply);
-        let base = stage * STAGE_STRIDE;
-        let table = &self.weights[base..base + STAGE_STRIDE];
-        let mut idxs = [0u32; NUM_INSTANCES];
-        extract_pattern_indices(me, opp, &mut idxs);
-
-        let mut acc: i32 = table[OFF_BIAS] as i32;
-        for &idx in &idxs {
-            acc += unsafe { *table.get_unchecked(idx as usize) } as i32;
-        }
+        let bt = bt_tables();
+        let v = extract_bt_features(me, opp);
+        let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
+        let tail = &self.stage_tails[stage];
+        let offs = &bt.inst_offsets;
         let mm = my_mob.min(MOB_BINS - 1);
         let om = opp_mob.min(MOB_BINS - 1);
-        acc += table[OFF_MY_MOB + mm] as i32;
-        acc += table[OFF_OPP_MOB + om] as i32;
+        let mut acc: i32 = tail[0] as i32
+            + tail[1 + mm] as i32
+            + tail[1 + MOB_BINS + om] as i32;
+        for i in 0..NUM_INSTANCES {
+            acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
+        }
         if let Some(ref nnue) = self.nnue {
             acc += if nnue.hidden == 32 {
-                nnue.eval_old_indices::<32>(&idxs, mm, om, stage)
+                nnue.eval_bt_full::<32>(&v, mm, om, stage, bt)
             } else {
-                nnue.eval_old_indices::<64>(&idxs, mm, om, stage)
+                nnue.eval_bt_full::<64>(&v, mm, om, stage, bt)
             };
         }
         quantize_leaf_disc(acc)
     }
 
-    /// Pure linear pattern + nonlinear mobility evaluation (skips NNUE `emb_old` completely).
-    /// Used in internal `order_move_score` so move ordering never pollutes L3 with `emb_old`.
+    /// Pure linear pattern + nonlinear mobility evaluation using ONLY `weights_bt` + L1 `stage_tails`.
+    /// Never touches `self.weights` (8.2 MiB) or `emb_old` (8.8 MiB), saving 17 MiB of L3 cache pressure!
     #[inline]
     pub fn evaluate_linear_planes(&self, me: u64, opp: u64, ply: u16) -> Score {
         let stage = self.stage_for_ply(ply);
-        let base = stage * STAGE_STRIDE;
-        let table = &self.weights[base..base + STAGE_STRIDE];
-        let mut idxs = [0u32; NUM_INSTANCES];
-        extract_pattern_indices(me, opp, &mut idxs);
-
-        let mut acc: i32 = table[OFF_BIAS] as i32;
-        for &idx in &idxs {
-            acc += unsafe { *table.get_unchecked(idx as usize) } as i32;
-        }
+        let bt = bt_tables();
+        let v = extract_bt_features(me, opp);
+        let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
+        let tail = &self.stage_tails[stage];
+        let offs = &bt.inst_offsets;
         let mm = (legal_moves_bb(me, opp).count_ones() as usize).min(MOB_BINS - 1);
         let om = (legal_moves_bb(opp, me).count_ones() as usize).min(MOB_BINS - 1);
-        acc += table[OFF_MY_MOB + mm] as i32;
-        acc += table[OFF_OPP_MOB + om] as i32;
+        let mut acc: i32 = tail[0] as i32
+            + tail[1 + mm] as i32
+            + tail[1 + MOB_BINS + om] as i32;
+        for i in 0..NUM_INSTANCES {
+            acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
+        }
         quantize_leaf_disc(acc)
+    }
+
+    /// Ultra-fast 12-pattern corner/edge endgame ordering evaluation (`4x` cheaper than full 50-pattern!):
+    /// sums only `edge_2x` (0..4), `corner_3x3` (4..8), and `edge_block_10` (46..50) from `weights_bt`.
+    #[inline]
+    pub fn evaluate_endgame_order_fast(&self, me: u64, opp: u64, ply: u16) -> Score {
+        let stage = self.stage_for_ply(ply);
+        let bt = bt_tables();
+        let luts = row_luts();
+        let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
+        let offs = &bt.inst_offsets;
+
+        let t_m = transpose(me);
+        let t_o = transpose(opp);
+        let rb = me.to_le_bytes();
+        let rw = opp.to_le_bytes();
+        let cb = t_m.to_le_bytes();
+        let cw = t_o.to_le_bytes();
+
+        #[inline(always)]
+        fn cell_bt(me: u64, opp: u64, sq: u8) -> i32 {
+            1 + (((opp >> sq) & 1) as i32) - (((me >> sq) & 1) as i32)
+        }
+        #[inline(always)]
+        fn line8_bt(luts: &RowLuts, bb: u8, bw: u8) -> i32 {
+            3280 + (luts.fwd[bw as usize] as i32) - (luts.fwd[bb as usize] as i32)
+        }
+        #[inline(always)]
+        fn c3_lo_bt(luts: &RowLuts, bb: u8, bw: u8) -> i32 {
+            13 + (luts.c3[(bw & 7) as usize] as i32) - (luts.c3[(bb & 7) as usize] as i32)
+        }
+        #[inline(always)]
+        fn c3_hi_bt(luts: &RowLuts, bb: u8, bw: u8) -> i32 {
+            13 + (luts.c3_rev[(bw >> 5) as usize] as i32) - (luts.c3_rev[(bb >> 5) as usize] as i32)
+        }
+        #[inline(always)]
+        fn edge_blk_bt(luts: &RowLuts, r0b: u8, r0w: u8, r1b: u8, r1w: u8) -> usize {
+            let hi = 364 + (luts.eb6[r0w as usize] as i32) - (luts.eb6[r0b as usize] as i32);
+            let lo = 40 + (luts.eb4[r1w as usize] as i32) - (luts.eb4[r1b as usize] as i32);
+            (hi * 81 + lo) as usize
+        }
+
+        let mut acc: i32 = self.stage_tails[stage][0] as i32;
+        unsafe {
+            // 0..4: edge_2x
+            acc += *w.get_unchecked(offs[0] + (line8_bt(luts, rb[0], rw[0]) * 9 + cell_bt(me, opp, 9) * 3 + cell_bt(me, opp, 14)) as usize) as i32;
+            acc += *w.get_unchecked(offs[1] + (line8_bt(luts, rb[7], rw[7]) * 9 + cell_bt(me, opp, 49) * 3 + cell_bt(me, opp, 54)) as usize) as i32;
+            acc += *w.get_unchecked(offs[2] + (line8_bt(luts, cb[0], cw[0]) * 9 + cell_bt(me, opp, 9) * 3 + cell_bt(me, opp, 49)) as usize) as i32;
+            acc += *w.get_unchecked(offs[3] + (line8_bt(luts, cb[7], cw[7]) * 9 + cell_bt(me, opp, 14) * 3 + cell_bt(me, opp, 54)) as usize) as i32;
+            // 4..8: corner_3x3
+            acc += *w.get_unchecked(offs[4] + (c3_lo_bt(luts, rb[0], rw[0]) * 729 + c3_lo_bt(luts, rb[1], rw[1]) * 27 + c3_lo_bt(luts, rb[2], rw[2])) as usize) as i32;
+            acc += *w.get_unchecked(offs[5] + (c3_hi_bt(luts, rb[0], rw[0]) * 729 + c3_hi_bt(luts, rb[1], rw[1]) * 27 + c3_hi_bt(luts, rb[2], rw[2])) as usize) as i32;
+            acc += *w.get_unchecked(offs[6] + (c3_lo_bt(luts, rb[7], rw[7]) * 729 + c3_lo_bt(luts, rb[6], rw[6]) * 27 + c3_lo_bt(luts, rb[5], rw[5])) as usize) as i32;
+            acc += *w.get_unchecked(offs[7] + (c3_hi_bt(luts, rb[7], rw[7]) * 729 + c3_hi_bt(luts, rb[6], rw[6]) * 27 + c3_hi_bt(luts, rb[5], rw[5])) as usize) as i32;
+            // 46..50: edge_block_10
+            acc += *w.get_unchecked(offs[46] + edge_blk_bt(luts, rb[0], rw[0], rb[1], rw[1])) as i32;
+            acc += *w.get_unchecked(offs[47] + edge_blk_bt(luts, rb[7], rw[7], rb[6], rw[6])) as i32;
+            acc += *w.get_unchecked(offs[48] + edge_blk_bt(luts, cb[0], cw[0], cb[1], cw[1])) as i32;
+            acc += *w.get_unchecked(offs[49] + edge_blk_bt(luts, cb[7], cw[7], cb[6], cw[6])) as i32;
+        }
+        acc.clamp(-6350, 6350)
     }
 
     #[inline]
@@ -1273,15 +1518,15 @@ impl PatternEval {
         }
         let stage = self.stage_for_ply(ply);
         let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
-        let tail = &self.weights[stage * STAGE_STRIDE..(stage + 1) * STAGE_STRIDE];
+        let tail = &self.stage_tails[stage];
         let v = if is_black { *f } else { bt_swap_color(f, bt) };
         let offs = &bt.inst_offsets;
 
         let mm = (my_m.count_ones() as usize).min(MOB_BINS - 1);
         let om = (opp_m.count_ones() as usize).min(MOB_BINS - 1);
-        let mut acc: i32 = tail[OFF_BIAS] as i32
-            + tail[OFF_MY_MOB + mm] as i32
-            + tail[OFF_OPP_MOB + om] as i32;
+        let mut acc: i32 = tail[0] as i32
+            + tail[1 + mm] as i32
+            + tail[1 + MOB_BINS + om] as i32;
         for i in 0..NUM_INSTANCES {
             acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
         }
@@ -1345,8 +1590,8 @@ impl PatternEval {
         let use_lazy = alpha > -6000 && beta < 6000;
         let child_is_black = !is_black;
         let w = &self.weights_bt[leaf_stage * PATTERN_TABLE_STRIDE..(leaf_stage + 1) * PATTERN_TABLE_STRIDE];
-        let tail = &self.weights[leaf_stage * STAGE_STRIDE..(leaf_stage + 1) * STAGE_STRIDE];
-        let base_bias = tail[OFF_BIAS] as i32;
+        let tail = &self.stage_tails[leaf_stage];
+        let base_bias = tail[0] as i32;
 
         let mut base_h = [0i16; H];
         let mut has_base_h = false;
@@ -1381,8 +1626,8 @@ impl PatternEval {
                     let c_lin = NnueResidual::diff_lin_only(base_lin, base_v, &v_child, w, bt);
                     let lin_total = base_bias
                         + c_lin
-                        + tail[OFF_MY_MOB + mm] as i32
-                        + tail[OFF_OPP_MOB + om] as i32;
+                        + tail[1 + mm] as i32
+                        + tail[1 + MOB_BINS + om] as i32;
                     let bound_lo = best.max(alpha);
                     if use_lazy
                         && (-lin_total >= beta + LAZY_MARGIN || -lin_total <= bound_lo - LAZY_MARGIN)
@@ -1670,6 +1915,17 @@ impl Evaluator<Othello> for PatternEval {
         self.evaluate_planes(me, opp, state.ply())
     }
 
+    #[inline]
+    fn evaluate_mpc_pregate(&self, state: &OthelloState) -> (Score, Score) {
+        let (me, opp) = state.me_opp();
+        let lin = self.evaluate_linear_planes(me, opp, state.ply());
+        if self.nnue.is_some() {
+            (lin, 200)
+        } else {
+            (lin, 0)
+        }
+    }
+
     /// Fused `depth == 0` leaf evaluation: computes `legal_moves_bb` ONCE for both
     /// terminal detection and nonlinear mobility lookup.
     #[inline]
@@ -1751,7 +2007,7 @@ impl Evaluator<Othello> for PatternEval {
             let parity_bonus = if ((odd_mask >> sq) & 1) != 0 { 128 } else { 0 };
             let pat_bonus = if empties >= 16 {
                 let sign = if next.turn == state.turn { 1 } else { -1 };
-                (sign * self.evaluate_linear_planes(n_me, n_opp, next.ply())) * 2
+                (sign * self.evaluate_endgame_order_fast(n_me, n_opp, next.ply())) * 2
             } else {
                 0
             };
@@ -1811,7 +2067,7 @@ impl Evaluator<Othello> for PatternEval {
         nodes: &mut u64,
     ) -> Option<Score> {
         let e = state.empty_count();
-        if e <= 6 || (e <= 10 && (depth as u32) >= e) {
+        if e <= 6 || (e <= 12 && (depth as u32) >= e) {
             let (me, opp) = state.me_opp();
             Some(solve_endgame_exact(me, opp, alpha, beta, nodes))
         } else {
@@ -2099,6 +2355,132 @@ mod tests {
                         st = st.apply_move(Move::PASS);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn evaluate_linear_planes_bt_matches_reference_weights_bit_for_bit() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1201);
+        let mut w = vec![0i16; 4 * STAGE_STRIDE];
+        for slot in &mut w {
+            *slot = rng.gen_range(-100..=100);
+        }
+        let eval = PatternEval::new(w, vec![]);
+        for _ in 0..500 {
+            let a: u64 = rng.r#gen();
+            let b: u64 = rng.r#gen();
+            let black = a & !b;
+            let white = b & !a;
+            for turn in [Side::Black, Side::White] {
+                let st = OthelloState { black, white, turn };
+                let (me, opp) = st.me_opp();
+                let ply = st.ply();
+                let got = eval.evaluate_linear_planes(me, opp, ply);
+                // Compute reference directly from `extract_pattern_indices` + `eval.weights`
+                let stage = eval.stage_for_ply(ply);
+                let base = &eval.weights[stage * STAGE_STRIDE..(stage + 1) * STAGE_STRIDE];
+                let mut idxs = [0u32; NUM_INSTANCES];
+                extract_pattern_indices(me, opp, &mut idxs);
+                let mut sum = base[OFF_BIAS] as i32;
+                for &idx in &idxs {
+                    sum += base[idx as usize] as i32;
+                }
+                let my_mob = legal_moves_bb(me, opp).count_ones().min((MOB_BINS - 1) as u32) as usize;
+                let opp_mob = legal_moves_bb(opp, me).count_ones().min((MOB_BINS - 1) as u32) as usize;
+                sum += base[OFF_MY_MOB + my_mob] as i32;
+                sum += base[OFF_OPP_MOB + opp_mob] as i32;
+                let exp = quantize_leaf_disc(sum);
+                assert_eq!(got, exp, "evaluate_linear_planes mismatch on turn={turn:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nnue_v4_2layer_avx2_matches_reference_scalar_bit_for_bit() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1204);
+        let hidden = 64usize;
+        let l2_dim = 16usize;
+        let stages = 2usize;
+        let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
+
+        let w: Vec<i16> = (0..stages * STAGE_STRIDE).map(|_| rng.gen_range(-60..=60)).collect();
+        let emb_old: Vec<i8> = (0..feat_space * hidden).map(|_| rng.gen_range(-127..=127)).collect();
+        let st_bias: Vec<i16> = (0..stages * hidden).map(|_| rng.gen_range(-800..=800)).collect();
+        let out_w: Vec<i16> = (0..stages * hidden).map(|_| rng.gen_range(-16000..=16000)).collect();
+        let out_b: Vec<i16> = (0..stages).map(|_| rng.gen_range(-150..=150)).collect();
+        let l2_w: Vec<i8> = (0..stages * l2_dim * hidden).map(|_| rng.gen_range(-127..=127)).collect();
+        let l2_b: Vec<i16> = (0..stages * l2_dim).map(|_| rng.gen_range(-800..=800)).collect();
+        let l2_out_w: Vec<i16> = (0..stages * l2_dim).map(|_| rng.gen_range(-20000..=20000)).collect();
+
+        let l2 = NnueL2 {
+            l2_dim,
+            l2_w,
+            l2_b,
+            l2_out_w,
+        };
+        let nnue = NnueResidual::new_with_l2(hidden, stages, emb_old, st_bias, out_w, out_b, Some(l2));
+
+        // 1. Direct extreme-value stress test: AVX2 two_layer_head vs two_layer_head_scalar!
+        let l2_ref = nnue.l2.as_ref().unwrap();
+        for trial in 0..500 {
+            let mut acc = [0i16; 64];
+            for k in 0..64 {
+                acc[k] = if trial == 0 {
+                    // Saturating extreme positive test: c1=127 everywhere!
+                    3000
+                } else if trial == 1 {
+                    -3000
+                } else {
+                    rng.gen_range(-600..=600)
+                };
+            }
+            for st in 0..stages {
+                let got = nnue.two_layer_head(&acc, st, l2_ref);
+                let exp = nnue.two_layer_head_scalar(&acc, st, l2_ref);
+                assert_eq!(got, exp, "V4 two_layer_head AVX2/scalar mismatch trial={trial} st={st}");
+            }
+        }
+
+        // 2. Encode/decode format roundtrip + eval_0_bt bit-exactness!
+        let eval_orig = PatternEval::new_with_nnue(w, vec![], Some(nnue));
+        let encoded = crate::format::encode_pattern(&eval_orig);
+        assert_eq!(crate::format::peek_kind(&encoded).unwrap(), crate::format::KIND_PATTERN_NNUE_V4);
+        let eval = crate::format::decode_pattern(&encoded).expect("decode V4");
+        let bt = bt_tables();
+
+        for _ in 0..200 {
+            let a: u64 = rng.r#gen();
+            let b: u64 = rng.r#gen();
+            let black = a & !b;
+            let white = b & !a;
+            for turn in [Side::Black, Side::White] {
+                let st = OthelloState { black, white, turn };
+                let f = extract_bt_features(black, white);
+                let (me, opp) = st.me_opp();
+                let got = eval.eval_0_bt(me, opp, turn == Side::Black, st.ply(), &f, bt);
+                let exp = eval.evaluate_leaf(&st);
+                assert_eq!(got, exp, "V4 eval_0_bt mismatch after encode/decode roundtrip");
+                // Also verify BT evaluate_planes_with_mobs matches legacy self.weights + emb_old bit-for-bit!
+                let mm = (legal_moves_bb(me, opp).count_ones() as usize).min(MOB_BINS - 1);
+                let om = (legal_moves_bb(opp, me).count_ones() as usize).min(MOB_BINS - 1);
+                let stage = eval.stage_for_ply(st.ply());
+                let base = stage * STAGE_STRIDE;
+                let table = &eval.weights[base..base + STAGE_STRIDE];
+                let mut idxs = [0u32; NUM_INSTANCES];
+                extract_pattern_indices(me, opp, &mut idxs);
+                let mut leg = table[OFF_BIAS] as i32
+                    + table[OFF_MY_MOB + mm] as i32
+                    + table[OFF_OPP_MOB + om] as i32;
+                for &idx in &idxs {
+                    leg += table[idx as usize] as i32;
+                }
+                leg += eval.nnue.as_ref().unwrap().eval_old_indices::<64>(&idxs, mm, om, stage);
+                assert_eq!(
+                    eval.evaluate_planes_with_mobs(me, opp, st.ply(), mm, om),
+                    quantize_leaf_disc(leg),
+                    "BT evaluate_planes_with_mobs drifted from legacy weights/emb_old!"
+                );
             }
         }
     }
