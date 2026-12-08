@@ -1906,6 +1906,160 @@ impl PatternEval {
         }
         (best, all_exact)
     }
+    /// Ultra-fast pure-linear leaf evaluation directly from incremental `f` (zero NNUE gathers,
+    /// used strictly for shallow move-ordering probes to keep L3/L2 cache hot for exact endgame!).
+    #[inline(always)]
+    fn eval_0_bt_linear(
+        &self,
+        me: u64,
+        opp: u64,
+        is_black: bool,
+        ply: u16,
+        f: &BtVec,
+        bt: &BtTables,
+    ) -> (Score, bool) {
+        let my_m = legal_moves_bb(me, opp);
+        let opp_m = legal_moves_bb(opp, me);
+        if my_m == 0 && opp_m == 0 {
+            return (final_score_centi(me, opp), true);
+        }
+        let stage = self.stage_for_ply(ply);
+        let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
+        let tail = &self.stage_tails[stage];
+        let v = if is_black { *f } else { bt_swap_color(f, bt) };
+        let offs = &bt.inst_offsets;
+        let mm = (my_m.count_ones() as usize).min(MOB_BINS - 1);
+        let om = (opp_m.count_ones() as usize).min(MOB_BINS - 1);
+        let mut acc: i32 = tail[0] as i32
+            + tail[1 + mm] as i32
+            + tail[1 + MOB_BINS + om] as i32;
+        for i in 0..NUM_INSTANCES {
+            acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
+        }
+        (quantize_leaf_disc(acc), false)
+    }
+
+    #[inline]
+    fn eval_1_bt_linear(
+        &self,
+        me: u64,
+        opp: u64,
+        is_black: bool,
+        ply: u16,
+        f: &BtVec,
+        alpha: Score,
+        beta: Score,
+        nodes: &mut u64,
+        bt: &BtTables,
+    ) -> (Score, bool) {
+        let moves = legal_moves_bb(me, opp);
+        if moves == 0 {
+            if legal_moves_bb(opp, me) == 0 {
+                return (final_score_centi(me, opp), true);
+            }
+            *nodes += 1;
+            let (s, ex) = self.eval_1_bt_linear(opp, me, !is_black, ply, f, -beta, -alpha, nodes, bt);
+            return (-s, ex);
+        }
+        const CORNERS: u64 = 0x8100_0000_0000_0081;
+        let mut best = -6500;
+        let mut all_exact = true;
+        for mut rem in [moves & CORNERS, moves & !CORNERS] {
+            while rem != 0 {
+                let sq = rem.trailing_zeros() as u8;
+                rem &= rem - 1;
+                let fl = flips_bb(me, opp, sq);
+                if fl == opp {
+                    return (6400, true);
+                }
+                let f_child = bt_apply_move(f, is_black, sq, fl, bt);
+                *nodes += 1;
+                let (s, ex) = self.eval_0_bt_linear(
+                    opp ^ fl,
+                    me | (1u64 << sq) | fl,
+                    !is_black,
+                    ply + 1,
+                    &f_child,
+                    bt,
+                );
+                let sc = -s;
+                if sc >= beta {
+                    return (sc, ex);
+                }
+                if !ex {
+                    all_exact = false;
+                }
+                if sc > best {
+                    best = sc;
+                }
+            }
+        }
+        (best, all_exact)
+    }
+
+    #[inline]
+    fn eval_2_bt_linear(
+        &self,
+        me: u64,
+        opp: u64,
+        is_black: bool,
+        ply: u16,
+        f: &BtVec,
+        mut alpha: Score,
+        beta: Score,
+        nodes: &mut u64,
+        bt: &BtTables,
+    ) -> (Score, bool) {
+        let moves = legal_moves_bb(me, opp);
+        if moves == 0 {
+            if legal_moves_bb(opp, me) == 0 {
+                return (final_score_centi(me, opp), true);
+            }
+            *nodes += 1;
+            let (s, ex) = self.eval_2_bt_linear(opp, me, !is_black, ply, f, -beta, -alpha, nodes, bt);
+            return (-s, ex);
+        }
+        const CORNERS: u64 = 0x8100_0000_0000_0081;
+        let mut best = -6500;
+        let mut all_exact = true;
+        for mut rem in [moves & CORNERS, moves & !CORNERS] {
+            while rem != 0 {
+                let sq = rem.trailing_zeros() as u8;
+                rem &= rem - 1;
+                let fl = flips_bb(me, opp, sq);
+                if fl == opp {
+                    return (6400, true);
+                }
+                let f_child = bt_apply_move(f, is_black, sq, fl, bt);
+                *nodes += 1;
+                let (s, ex) = self.eval_1_bt_linear(
+                    opp ^ fl,
+                    me | (1u64 << sq) | fl,
+                    !is_black,
+                    ply + 1,
+                    &f_child,
+                    -beta,
+                    -alpha,
+                    nodes,
+                    bt,
+                );
+                let sc = -s;
+                if sc >= beta {
+                    return (sc, ex);
+                }
+                if !ex {
+                    all_exact = false;
+                }
+                if sc > best {
+                    best = sc;
+                    if sc > alpha {
+                        alpha = sc;
+                    }
+                }
+            }
+        }
+        (best, all_exact)
+    }
 }
 
 impl Evaluator<Othello> for PatternEval {
@@ -1997,26 +2151,34 @@ impl Evaluator<Othello> for PatternEval {
         let is_corner = matches!(sq, 0 | 7 | 56 | 63);
         let (n_me, n_opp) = next.me_opp();
         if (depth as u32) >= empties || empties <= 16 {
-            // True fastest-first endgame ordering (Edax proof-tree optimal ratios!):
-            // minimize opponent weighted mobility FIRST, then corner stability, then potential mobility,
-            // with pattern score only as a gentle tie-breaker at >= 15 empties.
             let opp_mob = weighted_mobility(n_me, n_opp);
             let pot_mob = potential_mobility(n_me, n_opp);
             let c_stab = corner_stability(n_opp);
             let odd_mask = odd_quadrant_mask(!(state.black | state.white));
             let parity_bonus = if ((odd_mask >> sq) & 1) != 0 { 128 } else { 0 };
-            let pat_bonus = if empties >= 16 {
-                let sign = if next.turn == state.turn { 1 } else { -1 };
-                (sign * self.evaluate_endgame_order_fast(n_me, n_opp, next.ply())) * 2
+            let hint = HeuristicEval.move_order_hint(state, action);
+            if empties <= 14 {
+                // Pure fastest-first ordering for tiny exact trees (`e <= 14`).
+                (36 - opp_mob) * 32768
+                    + c_stab * 2048
+                    + (36 - pot_mob) * 32
+                    + parity_bonus
+                    + hint
             } else {
-                0
-            };
-            (36 - opp_mob) * 32768
-                + c_stab * 2048
-                + (36 - pot_mob) * 32
-                + parity_bonus
-                + pat_bonus
-                + HeuristicEval.move_order_hint(state, action)
+                // Balanced proof-tree ordering (`p_i / c_i`): evaluation distinguishes real
+                // cutoffs from blunders while opponent mobility minimizes subtree cost.
+                let sign = if next.turn == state.turn { 1 } else { -1 };
+                let pat = sign * self.evaluate_endgame_order_fast(n_me, n_opp, next.ply());
+                let mob_w = if empties >= 20 { 250 } else { 450 };
+                let stab_w = if empties >= 20 { 100 } else { 120 };
+                let pot_w = if empties >= 20 { 15 } else { 20 };
+                (36 - opp_mob) * mob_w
+                    + c_stab * stab_w
+                    + (36 - pot_mob) * pot_w
+                    + parity_bonus
+                    + pat
+                    + hint
+            }
         } else if depth >= 5 {
             let sign = if next.turn == state.turn { 1 } else { -1 };
             let opp_mob = weighted_mobility(n_me, n_opp);
@@ -2094,6 +2256,31 @@ impl Evaluator<Othello> for PatternEval {
                 Some(self.eval_1_bt(me, opp, is_black, ply, &f, alpha, beta, nodes, bt))
             } else {
                 Some(self.eval_2_bt(me, opp, is_black, ply, &f, alpha, beta, nodes, bt))
+            }
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn fast_order_shallow(
+        &self,
+        state: &OthelloState,
+        depth: u8,
+        alpha: Score,
+        beta: Score,
+        nodes: &mut u64,
+    ) -> Option<(Score, bool)> {
+        if depth == 1 || depth == 2 {
+            let bt = bt_tables();
+            let f = extract_bt_features(state.black, state.white);
+            let is_black = state.turn == Side::Black;
+            let (me, opp) = state.me_opp();
+            let ply = state.ply();
+            if depth == 1 {
+                Some(self.eval_1_bt_linear(me, opp, is_black, ply, &f, alpha, beta, nodes, bt))
+            } else {
+                Some(self.eval_2_bt_linear(me, opp, is_black, ply, &f, alpha, beta, nodes, bt))
             }
         } else {
             None

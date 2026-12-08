@@ -138,4 +138,19 @@ pub trait Evaluator<G: Game>: Send + Sync {
     ) -> Option<(Score, bool)> {
         None
     }
+
+    /// Optional ultra-fast move-ordering-only shallow search hook (e.g. pure linear without NNUE
+    /// gathers) used strictly when `in_ordering == true` so move ordering never pollutes L3 cache
+    /// or drags exact endgame NPS. Never used for leaf evaluation or exact bounds!
+    #[inline]
+    fn fast_order_shallow(
+        &self,
+        _state: &G::State,
+        _depth: u8,
+        _alpha: Score,
+        _beta: Score,
+        _nodes: &mut u64,
+    ) -> Option<(Score, bool)> {
+        None
+    }
 }

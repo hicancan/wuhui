@@ -116,6 +116,22 @@ pub fn corner_stability(discs: u64) -> i32 {
     s.count_ones() as i32
 }
 
+const FULL_EDGES_CHECK: [u64; 4] = [
+    0x0000_0000_0000_00ff,
+    0xff00_0000_0000_0000,
+    0x0101_0101_0101_0101,
+    0x8080_8080_8080_8080,
+];
+
+#[inline(always)]
+fn may_have_stable(discs: u64, occ: u64) -> bool {
+    (discs & CORNERS) != 0
+        || ((occ & FULL_EDGES_CHECK[0]) == FULL_EDGES_CHECK[0] && (discs & FULL_EDGES_CHECK[0]) != 0)
+        || ((occ & FULL_EDGES_CHECK[1]) == FULL_EDGES_CHECK[1] && (discs & FULL_EDGES_CHECK[1]) != 0)
+        || ((occ & FULL_EDGES_CHECK[2]) == FULL_EDGES_CHECK[2] && (discs & FULL_EDGES_CHECK[2]) != 0)
+        || ((occ & FULL_EDGES_CHECK[3]) == FULL_EDGES_CHECK[3] && (discs & FULL_EDGES_CHECK[3]) != 0)
+}
+
 /// Window-aware exact stability bounds in centi-discs (`gamecore` Evaluator hook).
 /// Skips expensive `stable_discs_mask` calls whenever the window cannot possibly cut.
 #[inline]
@@ -128,8 +144,8 @@ pub fn stability_bounds_windowed(
     let occ = me | opp;
     let empties = (!occ).count_ones() as usize;
     let thr = SC_THRESHOLD[empties] * 100;
-    let check_ub = alpha_centi >= thr && (opp & CORNERS) != 0;
-    let check_lb = beta_centi <= -thr && (me & CORNERS) != 0;
+    let check_ub = alpha_centi >= thr && may_have_stable(opp, occ);
+    let check_lb = beta_centi <= -thr && may_have_stable(me, occ);
     if !check_ub && !check_lb {
         return None;
     }
@@ -167,14 +183,15 @@ fn final_score_disc(me: u64, opp: u64) -> i32 {
 #[inline(always)]
 fn sc_cutoff_nws(me: u64, opp: u64, empties: usize, alpha: i32) -> Option<i32> {
     let thr = SC_THRESHOLD[empties];
-    if alpha >= thr && (opp & CORNERS) != 0 {
-        let ub = 64 - 2 * (stable_discs_mask(opp, me | opp).count_ones() as i32);
+    let occ = me | opp;
+    if alpha >= thr && may_have_stable(opp, occ) {
+        let ub = 64 - 2 * (stable_discs_mask(opp, occ).count_ones() as i32);
         if ub <= alpha {
             return Some(ub);
         }
     }
-    if alpha + 1 <= -thr && (me & CORNERS) != 0 {
-        let lb = 2 * (stable_discs_mask(me, me | opp).count_ones() as i32) - 64;
+    if alpha + 1 <= -thr && may_have_stable(me, occ) {
+        let lb = 2 * (stable_discs_mask(me, occ).count_ones() as i32) - 64;
         if lb > alpha {
             return Some(lb);
         }
@@ -486,9 +503,11 @@ fn solve_shallow_nws(
     best
 }
 
-/// Thread-local 32768-entry L2-resident exact endgame hash table (768 KiB/thread, zero atomics!).
-const LOCAL_TT_SIZE: usize = 32768;
-const LOCAL_TT_MASK: usize = LOCAL_TT_SIZE - 1;
+/// Thread-local 2-way 32768-entry L2-resident exact endgame hash table (16384 cache-line-aligned
+/// 64-byte buckets = 1.0 MiB/thread, zero atomics, fits cleanly in half of L2 cache!).
+/// Slot 0 = depth-preferred (`empties` protected); Slot 1 = always-replace (recency).
+const LOCAL_TT_BUCKETS: usize = 16384;
+const LOCAL_TT_MASK: usize = LOCAL_TT_BUCKETS - 1;
 
 #[derive(Clone, Copy)]
 struct LocalEntry {
@@ -513,14 +532,22 @@ impl Default for LocalEntry {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(C, align(64))]
+struct LocalBucket {
+    slots: [LocalEntry; 2],
+}
+
+const _: () = assert!(std::mem::size_of::<LocalBucket>() == 64);
+
 struct LocalTt {
-    entries: Box<[LocalEntry; LOCAL_TT_SIZE]>,
+    buckets: Box<[LocalBucket; LOCAL_TT_BUCKETS]>,
 }
 
 impl LocalTt {
     fn new() -> Self {
         Self {
-            entries: vec![LocalEntry::default(); LOCAL_TT_SIZE]
+            buckets: vec![LocalBucket::default(); LOCAL_TT_BUCKETS]
                 .into_boxed_slice()
                 .try_into()
                 .ok()
@@ -535,6 +562,58 @@ impl LocalTt {
         h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
         ((h ^ (h >> 27)) as usize) & LOCAL_TT_MASK
     }
+
+    #[inline(always)]
+    fn probe(&self, me: u64, opp: u64) -> Option<LocalEntry> {
+        let b = unsafe { self.buckets.get_unchecked(Self::hash_idx(me, opp)) };
+        let s0 = b.slots[0];
+        if s0.me == me && s0.opp == opp {
+            return Some(s0);
+        }
+        let s1 = b.slots[1];
+        if s1.me == me && s1.opp == opp {
+            return Some(s1);
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn store(&mut self, me: u64, opp: u64, empties: u8, best: i32, beta: i32, best_sq: u8) {
+        let b = unsafe { self.buckets.get_unchecked_mut(Self::hash_idx(me, opp)) };
+        let is_lower = best >= beta;
+        let b_i8 = best.clamp(-64, 64) as i8;
+        for slot in &mut b.slots {
+            if slot.me == me && slot.opp == opp {
+                if is_lower {
+                    if b_i8 > slot.lower {
+                        slot.lower = b_i8;
+                        slot.best_move = best_sq;
+                    } else if slot.best_move == 255 {
+                        slot.best_move = best_sq;
+                    }
+                } else if b_i8 < slot.upper {
+                    slot.upper = b_i8;
+                }
+                slot.empties = slot.empties.max(empties);
+                return;
+            }
+        }
+        // Depth-preferred in slot 0, always-replace recency in slot 1 (demote evicted slot 0 -> slot 1!)
+        let new_entry = LocalEntry {
+            me,
+            opp,
+            lower: if is_lower { b_i8 } else { -64 },
+            upper: if is_lower { 64 } else { b_i8 },
+            best_move: if is_lower { best_sq } else { 255 },
+            empties,
+        };
+        if empties >= b.slots[0].empties {
+            b.slots[1] = b.slots[0];
+            b.slots[0] = new_entry;
+        } else {
+            b.slots[1] = new_entry;
+        }
+    }
 }
 
 thread_local! {
@@ -548,7 +627,8 @@ struct ScoredEndMove {
     score: i32,
 }
 
-/// 7..10 empty NWS solver with thread-local L2 hash + fastest-first weighted-mobility ordering.
+/// 7..12 empty NWS solver with 2-way 64B-aligned L2 hash, `tt_move`-first cutoff before sibling
+/// scoring, child ETC + proven-loser skipping (`e >= 9`), and fastest-first weighted-mobility ordering.
 fn solve_local_nws(
     me: u64,
     opp: u64,
@@ -597,28 +677,53 @@ fn solve_local_nws(
         );
     }
 
-    // Probe thread-local L2 hash table (exact board match — zero collisions!)
-    let h_idx = LocalTt::hash_idx(me, opp);
+    // Probe 2-way L2 hash table (exact 128-bit board match — zero collisions!)
     let mut tt_move = 255u8;
-    {
-        let e = &tt.entries[h_idx];
-        if e.me == me && e.opp == opp {
-            if (e.lower as i32) >= beta {
-                return e.lower as i32;
-            }
-            if (e.upper as i32) <= alpha {
-                return e.upper as i32;
-            }
-            tt_move = e.best_move;
+    if let Some(e) = tt.probe(me, opp) {
+        if (e.lower as i32) >= beta {
+            return e.lower as i32;
         }
+        if (e.upper as i32) <= alpha {
+            return e.upper as i32;
+        }
+        tt_move = e.best_move;
     }
 
-    // Fastest-first move evaluation: wipeout -> TT move -> min opponent weighted mobility +
-    // potential mobility + corner stability + quadrant parity + square value
+    let mut best = -65;
+    let mut best_sq = 255u8;
+    let mut rem = moves_bb;
+
+    // Fast path: try legal `tt_move` FIRST before scoring ANY sibling move!
+    if tt_move < 64 && ((moves_bb >> tt_move) & 1) != 0 {
+        let f = flips_bb(me, opp, tt_move);
+        if f == opp {
+            return 64;
+        }
+        *nodes += 1;
+        let sc = -solve_local_nws(
+            opp ^ f,
+            me | (1u64 << tt_move) | f,
+            empty ^ (1u64 << tt_move),
+            empties - 1,
+            -beta,
+            false,
+            nodes,
+            tt,
+        );
+        if sc >= beta {
+            tt.store(me, opp, empties as u8, sc, beta, tt_move);
+            return sc;
+        }
+        best = sc;
+        best_sq = tt_move;
+        rem &= !(1u64 << tt_move);
+    }
+
+    // Child ETC (e >= 11) + proven-loser skipping + fastest-first sibling scoring
     let odd_mask = odd_quadrant_mask(empty);
+    let do_etc = empties >= 11;
     let mut list = [ScoredEndMove::default(); 32];
     let mut n_moves = 0usize;
-    let mut rem = moves_bb;
     while rem != 0 {
         let sq = rem.trailing_zeros() as u8;
         rem &= rem - 1;
@@ -626,21 +731,35 @@ fn solve_local_nws(
         if f == opp {
             return 64;
         }
-        let sc = if sq == tt_move {
-            1 << 29
-        } else {
-            let n_me = opp ^ f;
-            let n_opp = me | (1u64 << sq) | f;
-            let opp_mob = weighted_mobility(n_me, n_opp);
-            let pot_mob = potential_mobility(n_me, n_opp);
-            let c_stab = corner_stability(n_opp);
-            let par = if ((odd_mask >> sq) & 1) != 0 { 8 } else { 0 };
-            (36 - opp_mob) * 32768
-                + c_stab * 2048
-                + (36 - pot_mob) * 32
-                + par
-                + SQ_PRIORITY[sq as usize]
-        };
+        let n_me = opp ^ f;
+        let n_opp = me | (1u64 << sq) | f;
+        if do_etc
+            && let Some(ce) = tt.probe(n_me, n_opp)
+        {
+            let child_hi = -(ce.upper as i32);
+            if child_hi >= beta {
+                tt.store(me, opp, empties as u8, child_hi, beta, sq);
+                return child_hi;
+            }
+            let child_lo_ub = -(ce.lower as i32);
+            if child_lo_ub <= alpha {
+                // Proven unable to beat alpha: sound upper bound, skip recursion completely!
+                if child_lo_ub > best {
+                    best = child_lo_ub;
+                    best_sq = sq;
+                }
+                continue;
+            }
+        }
+        let opp_mob = weighted_mobility(n_me, n_opp);
+        let pot_mob = potential_mobility(n_me, n_opp);
+        let c_stab = corner_stability(n_opp);
+        let par = if ((odd_mask >> sq) & 1) != 0 { 8 } else { 0 };
+        let sc = (36 - opp_mob) * 32768
+            + c_stab * 2048
+            + (36 - pot_mob) * 32
+            + par
+            + SQ_PRIORITY[sq as usize];
         list[n_moves] = ScoredEndMove {
             sq,
             flipped: f,
@@ -648,9 +767,6 @@ fn solve_local_nws(
         };
         n_moves += 1;
     }
-
-    let mut best = -65;
-    let mut best_sq = list[0].sq;
 
     // Lazy selection sort: pick next highest-scoring move one by one, stopping on beta cutoff
     for i in 0..n_moves {
@@ -686,45 +802,18 @@ fn solve_local_nws(
         }
     }
 
-    // Store dual bounds `[lower, upper]` into thread-local L2 hash table (depth-preferred replacement)
-    let slot = &mut tt.entries[h_idx];
-    let emp_u8 = empties as u8;
-    if slot.me == me && slot.opp == opp {
-        if best >= beta {
-            if best as i8 > slot.lower {
-                slot.lower = best as i8;
-            }
-            slot.best_move = best_sq;
-        } else if (best as i8) < slot.upper {
-            slot.upper = best as i8;
-        }
-        slot.empties = emp_u8;
-    } else if emp_u8 >= slot.empties.saturating_sub(1) {
-        slot.me = me;
-        slot.opp = opp;
-        slot.empties = emp_u8;
-        if best >= beta {
-            slot.lower = best as i8;
-            slot.upper = 64;
-            slot.best_move = best_sq;
-        } else {
-            slot.lower = -64;
-            slot.upper = best as i8;
-            slot.best_move = 255;
-        }
-    }
-
+    tt.store(me, opp, empties as u8, best, beta, best_sq);
     best
 }
 
-/// Wide-window PVS wrapper over `solve_local_nws` for `empties <= 10`.
+/// Wide-window PVS wrapper over `solve_local_nws` for `empties <= 12`.
 fn solve_local_pvs(
     me: u64,
     opp: u64,
     empty: u64,
     empties: u32,
     mut alpha: i32,
-    beta: i32,
+    mut beta: i32,
     passed: bool,
     nodes: &mut u64,
     tt: &mut LocalTt,
@@ -756,6 +845,30 @@ fn solve_local_pvs(
         };
     }
 
+    // Window-gated symmetric exact stability bounds
+    let thr = SC_THRESHOLD[empties as usize];
+    if alpha >= thr {
+        let ub = 64 - 2 * (stable_discs_mask(opp, me | opp).count_ones() as i32);
+        if ub <= alpha {
+            return ub;
+        }
+        if ub < beta {
+            beta = ub;
+        }
+    }
+    if beta <= -thr {
+        let lb = 2 * (stable_discs_mask(me, me | opp).count_ones() as i32) - 64;
+        if lb >= beta {
+            return lb;
+        }
+        if lb > alpha {
+            alpha = lb;
+        }
+    }
+    if beta <= alpha + 1 || (beta == alpha + 2 && (alpha & 1) == 0) {
+        return solve_local_nws(me, opp, empty, empties, alpha, passed, nodes, tt);
+    }
+
     let moves_bb = legal_moves_bb(me, opp);
     if moves_bb == 0 {
         if passed {
@@ -765,16 +878,32 @@ fn solve_local_pvs(
         return -solve_local_pvs(opp, me, empty, empties, -beta, -alpha, true, nodes, tt);
     }
 
-    let tt_move = if empties >= 7 {
-        let e = &tt.entries[LocalTt::hash_idx(me, opp)];
-        if e.me == me && e.opp == opp {
-            e.best_move
-        } else {
-            255u8
+    let mut tt_move = 255u8;
+    if empties >= 7
+        && let Some(e) = tt.probe(me, opp)
+    {
+        let lo = e.lower as i32;
+        let hi = e.upper as i32;
+        if lo >= beta {
+            return lo;
         }
-    } else {
-        255u8
-    };
+        if hi <= alpha {
+            return hi;
+        }
+        if lo == hi {
+            return lo;
+        }
+        if lo > alpha {
+            alpha = lo;
+        }
+        if hi < beta {
+            beta = hi;
+        }
+        if alpha >= beta {
+            return alpha;
+        }
+        tt_move = e.best_move;
+    }
 
     let odd_mask = odd_quadrant_mask(empty);
     let mut list = [ScoredEndMove::default(); 32];
@@ -808,7 +937,9 @@ fn solve_local_pvs(
         n_moves += 1;
     }
 
+    let orig_alpha = alpha;
     let mut best = -65;
+    let mut best_sq = list[0].sq;
     for i in 0..n_moves {
         let mut bi = i;
         let mut bs = list[i].score;
@@ -838,12 +969,25 @@ fn solve_local_pvs(
         };
         if sc > best {
             best = sc;
+            best_sq = mv.sq;
             if best >= beta {
+                if empties >= 7 {
+                    tt.store(me, opp, empties as u8, best, beta, best_sq);
+                }
                 return best;
             }
             if best > alpha {
                 alpha = best;
             }
+        }
+    }
+    if empties >= 7 {
+        if best > orig_alpha {
+            // Exact score inside `(orig_alpha, beta)`: tighten both lower and upper to `best`!
+            tt.store(me, opp, empties as u8, best, best, best_sq);
+            tt.store(me, opp, empties as u8, best, best + 1, best_sq);
+        } else {
+            tt.store(me, opp, empties as u8, best, beta, best_sq);
         }
     }
     best

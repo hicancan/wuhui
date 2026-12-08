@@ -306,23 +306,15 @@ impl<G: Game> TranspositionTable<G> {
                 let old_m0 = ((old_d >> 32) & 0xff) as u8;
                 let old_m1 = ((old_d >> 40) & 0xff) as u8;
 
-                let (m0, m1) = if good_move {
-                    if new_m == old_m0 {
-                        (old_m0, old_m1)
-                    } else {
-                        (new_m, old_m0)
-                    }
-                } else if old_m0 != NO_MOVE_U8 {
-                    (old_m0, old_m1)
-                } else {
-                    (new_m, old_m1)
-                };
-
-                // Compare lattice dominance `(exact, depth, selectivity)`
-                let same_level = (new_exact && old_exact && depth == old_depth)
+                // Compare lattice dominance `(exact, depth, selectivity)`.
+                // Mathematical invariant: any proved `Certainty::Exact` bound `[lower, upper]` is
+                // depth-invariant (it bounds the true game-theoretic value regardless of remaining
+                // search depth across forced-pass chains or budget offsets), so exact entries ALWAYS
+                // tighten `[lo, hi]` monotonically instead of discarding the prior bound.
+                let same_level = (new_exact && old_exact)
                     || (!new_exact && !old_exact && depth == old_depth && eff_sel == old_sel);
                 let strictly_stronger = if new_exact {
-                    !old_exact || depth > old_depth
+                    !old_exact
                 } else if old_exact {
                     false
                 } else {
@@ -333,23 +325,76 @@ impl<G: Game> TranspositionTable<G> {
                     // Tighten dual bounds `[lower, upper]` monotonically!
                     let mut lo = old_lo.max(new_lo);
                     let mut hi = old_hi.min(new_hi);
-                    if lo > hi {
+                    let conflict = lo > hi;
+                    if conflict {
                         lo = new_lo;
                         hi = new_hi;
                     }
+                    // Best-move witness invariant: `m0` MUST witness `>= lo`.
+                    // A weaker lower bound (`new_lo < old_lo`) must NEVER hijack `m0` from the
+                    // move that witnessed `old_lo` — demote it to `m1` only!
+                    let (m0, m1) = if conflict {
+                        if good_move {
+                            (new_m, NO_MOVE_U8)
+                        } else {
+                            (NO_MOVE_U8, NO_MOVE_U8)
+                        }
+                    } else if good_move {
+                        if new_lo > old_lo || old_m0 == NO_MOVE_U8 {
+                            if new_m == old_m0 {
+                                (old_m0, old_m1)
+                            } else {
+                                (new_m, old_m0)
+                            }
+                        } else if new_lo == old_lo {
+                            if new_m == old_m0 {
+                                (old_m0, old_m1)
+                            } else {
+                                (old_m0, new_m)
+                            }
+                        } else if new_m != old_m0 {
+                            (old_m0, new_m)
+                        } else {
+                            (old_m0, old_m1)
+                        }
+                    } else {
+                        (old_m0, old_m1)
+                    };
+                    let store_d = if new_exact { depth.max(old_depth) } else { depth };
                     let d = Self::pack_data(lo, hi, m0, m1, key);
-                    let m32 = Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost.max(old_cost));
+                    let m32 = Self::pack_meta32(store_d, eff_sel, new_exact, cur_gen, cost.max(old_cost));
                     slot.data.store(d, Ordering::Relaxed);
                     slot.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
                 } else if strictly_stronger {
+                    let (m0, m1) = if good_move {
+                        if new_m == old_m0 {
+                            (old_m0, old_m1)
+                        } else {
+                            (new_m, old_m0)
+                        }
+                    } else if old_m0 != NO_MOVE_U8 {
+                        // Safe ordering hint only: `new_lo == -SCORE_INF` on Bound::Upper, so
+                        // `lo == hi` cannot hold until a proven lower/exact bound overwrites `m0`.
+                        (old_m0, old_m1)
+                    } else {
+                        (NO_MOVE_U8, old_m1)
+                    };
                     let d = Self::pack_data(new_lo, new_hi, m0, m1, key);
                     let m32 = Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost.max(old_cost));
                     slot.data.store(d, Ordering::Relaxed);
                     slot.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
-                } else if good_move && (old_m0 == NO_MOVE_U8 || (old_m1 == NO_MOVE_U8 && new_m != old_m0)) {
-                    let d = Self::pack_data(old_lo, old_hi, m0, m1, key);
-                    slot.data.store(d, Ordering::Relaxed);
-                    slot.tag_meta.store(Self::pack_tag_meta(key, d, old_meta), Ordering::Relaxed);
+                } else if good_move {
+                    // Weaker search result: NEVER overwrite an existing `old_m0` witness!
+                    // Only populate empty `old_m0` (if no lower bound exists) or empty `old_m1`.
+                    if old_m0 == NO_MOVE_U8 && old_lo <= -SCORE_INF {
+                        let d = Self::pack_data(old_lo, old_hi, new_m, old_m1, key);
+                        slot.data.store(d, Ordering::Relaxed);
+                        slot.tag_meta.store(Self::pack_tag_meta(key, d, old_meta), Ordering::Relaxed);
+                    } else if old_m0 != NO_MOVE_U8 && old_m1 == NO_MOVE_U8 && new_m != old_m0 {
+                        let d = Self::pack_data(old_lo, old_hi, old_m0, new_m, key);
+                        slot.data.store(d, Ordering::Relaxed);
+                        slot.tag_meta.store(Self::pack_tag_meta(key, d, old_meta), Ordering::Relaxed);
+                    }
                 }
                 return;
             }
@@ -423,5 +468,25 @@ mod tests {
         assert_eq!(e3.lower, 300);
         assert_eq!(e3.upper, 300);
         assert_eq!(e3.move0, 3);
+
+        // Regression guard for P0 m0-hijack bug (Game #38 / Edax 01w / Edax 06b):
+        // 1. A weaker heuristic entry with empty m1 MUST NOT overwrite exact m0!
+        let k2 = 0xfeed_face_cafe_babeu64;
+        tt.store(k2, Some(14), 0, 19, Bound::Exact, Certainty::Exact, SEL_EXACT, 12);
+        tt.store(k2, Some(4), -200, 15, Bound::Lower, Certainty::Heuristic, 0, 8);
+        let e4 = tt.probe(k2).expect("hit4");
+        assert_eq!(e4.certainty, Certainty::Exact);
+        assert_eq!(e4.lower, 0);
+        assert_eq!(e4.upper, 0);
+        assert_eq!(e4.move0, 14, "weaker heuristic entry must never hijack exact m0");
+        assert!(e4.has_move1 && e4.move1 == 4);
+
+        // 2. A same-level weaker Bound::Lower (-200 < old_lo 0) MUST NOT hijack exact m0!
+        tt.store(k2, Some(5), -200, 19, Bound::Lower, Certainty::Exact, SEL_EXACT, 10);
+        let e5 = tt.probe(k2).expect("hit5");
+        assert_eq!(e5.lower, 0);
+        assert_eq!(e5.upper, 0);
+        assert_eq!(e5.move0, 14, "weaker lower bound must never hijack m0 witness");
+        assert!(e5.has_move1 && e5.move1 == 5);
     }
 }

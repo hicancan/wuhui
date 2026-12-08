@@ -778,122 +778,127 @@ pub const fn final_score_centi(me: u64, opp: u64) -> Score {
 #[inline]
 pub fn stable_discs_mask(discs: u64, occ: u64) -> u64 {
     const CORNERS: u64 = 0x8100_0000_0000_0081;
-    let corners = discs & CORNERS;
-    if corners == 0 {
-        return 0;
-    }
-
-    // 1. Edge stability: propagate from occupied corners along the 4 outer edges
-    let mut stable = corners;
-    // Top edge (row 0: bits 0..7)
-    if (stable & (1u64 << 0)) != 0 {
-        let mut m = 1u64 << 1;
-        while m <= (1u64 << 7) && (discs & m) != 0 {
-            stable |= m;
-            m <<= 1;
-        }
-    }
-    if (stable & (1u64 << 7)) != 0 {
-        let mut m = 1u64 << 6;
-        while m >= (1u64 << 0) && (discs & m) != 0 {
-            stable |= m;
-            m >>= 1;
-        }
-    }
-    // Bottom edge (row 7: bits 56..63)
-    if (stable & (1u64 << 56)) != 0 {
-        let mut m = 1u64 << 57;
-        while m != 0 && (discs & m) != 0 {
-            stable |= m;
-            m <<= 1;
-        }
-    }
-    if (stable & (1u64 << 63)) != 0 {
-        let mut m = 1u64 << 62;
-        while m >= (1u64 << 56) && (discs & m) != 0 {
-            stable |= m;
-            m >>= 1;
-        }
-    }
-    // Left edge (col 0: bits 0,8,16,...,56)
-    if (stable & (1u64 << 0)) != 0 {
-        let mut m = 1u64 << 8;
-        while m != 0 && (discs & m) != 0 {
-            stable |= m;
-            m <<= 8;
-        }
-    }
-    if (stable & (1u64 << 56)) != 0 {
-        let mut m = 1u64 << 48;
-        while m != 0 && (discs & m) != 0 {
-            stable |= m;
-            m >>= 8;
-        }
-    }
-    // Right edge (col 7: bits 7,15,...,63)
-    if (stable & (1u64 << 7)) != 0 {
-        let mut m = 1u64 << 15;
-        while m != 0 && (discs & m) != 0 {
-            stable |= m;
-            m <<= 8;
-        }
-    }
-    if (stable & (1u64 << 63)) != 0 {
-        let mut m = 1u64 << 55;
-        while m != 0 && (discs & m) != 0 {
-            stable |= m;
-            m >>= 8;
-        }
-    }
-
-    // Full edges also stabilize all `discs` on them (no empty square remains on that edge!)
     const TOP_EDGE: u64 = 0x0000_0000_0000_00ff;
     const BOT_EDGE: u64 = 0xff00_0000_0000_0000;
     const LEFT_EDGE: u64 = 0x0101_0101_0101_0101;
     const RIGHT_EDGE: u64 = 0x8080_8080_8080_8080;
-    if (occ & TOP_EDGE) == TOP_EDGE {
-        stable |= discs & TOP_EDGE;
-    }
-    if (occ & BOT_EDGE) == BOT_EDGE {
-        stable |= discs & BOT_EDGE;
-    }
-    if (occ & LEFT_EDGE) == LEFT_EDGE {
-        stable |= discs & LEFT_EDGE;
-    }
-    if (occ & RIGHT_EDGE) == RIGHT_EDGE {
-        stable |= discs & RIGHT_EDGE;
-    }
-
-    // 2. Interior stability propagation: a disc is stable if on ALL 4 axes (H, V, D1, D2)
-    // it has a stable same-color neighbor on at least one side of that axis.
+    const BORDER_V: u64 = TOP_EDGE | BOT_EDGE;
+    const BORDER_H: u64 = LEFT_EDGE | RIGHT_EDGE;
+    const BORDER_ALL: u64 = BORDER_V | BORDER_H;
     const NOT_A: u64 = 0xfefe_fefe_fefe_fefe;
     const NOT_H: u64 = 0x7f7f_7f7f_7f7f_7f7f;
-    let interior = discs & !stable;
-    if interior != 0 {
-        // Compute full-row and full-col bitmasks (a full line guarantees that axis cannot flip)
-        let mut full_h = 0u64;
-        let mut full_v = 0u64;
-        for i in 0..8 {
-            let rm = 0xffu64 << (i * 8);
-            if (occ & rm) == rm {
-                full_h |= rm;
+
+    // 1. Seed corner-anchored edge chains + full outer edges (works even without own corners!)
+    let mut stable = discs & CORNERS;
+    if stable != 0 {
+        if (stable & (1u64 << 0)) != 0 {
+            let mut m = 1u64 << 1;
+            while m <= (1u64 << 7) && (discs & m) != 0 {
+                stable |= m;
+                m <<= 1;
             }
-            let cm = LEFT_EDGE << i;
-            if (occ & cm) == cm {
-                full_v |= cm;
+            let mut m = 1u64 << 8;
+            while m != 0 && (discs & m) != 0 {
+                stable |= m;
+                m <<= 8;
             }
         }
-        for _ in 0..4 {
-            let h_ok = full_h | ((stable & NOT_H) << 1) | ((stable & NOT_A) >> 1);
-            let v_ok = full_v | (stable << 8) | (stable >> 8);
-            let d1_ok = ((stable & NOT_H) << 9) | ((stable & NOT_A) >> 9);
-            let d2_ok = ((stable & NOT_A) << 7) | ((stable & NOT_H) >> 7);
-            let next = stable | (discs & h_ok & v_ok & d1_ok & d2_ok);
-            if next == stable {
-                break;
+        if (stable & (1u64 << 7)) != 0 {
+            let mut m = 1u64 << 6;
+            while m >= (1u64 << 0) && (discs & m) != 0 {
+                stable |= m;
+                m >>= 1;
             }
-            stable = next;
+            let mut m = 1u64 << 15;
+            while m != 0 && (discs & m) != 0 {
+                stable |= m;
+                m <<= 8;
+            }
         }
+        if (stable & (1u64 << 56)) != 0 {
+            let mut m = 1u64 << 57;
+            while m != 0 && (discs & m) != 0 {
+                stable |= m;
+                m <<= 1;
+            }
+            let mut m = 1u64 << 48;
+            while m != 0 && (discs & m) != 0 {
+                stable |= m;
+                m >>= 8;
+            }
+        }
+        if (stable & (1u64 << 63)) != 0 {
+            let mut m = 1u64 << 62;
+            while m >= (1u64 << 56) && (discs & m) != 0 {
+                stable |= m;
+                m >>= 1;
+            }
+            let mut m = 1u64 << 55;
+            while m != 0 && (discs & m) != 0 {
+                stable |= m;
+                m >>= 8;
+            }
+        }
+    }
+
+    // 2. Branchless 4-axis full-line bitmasks (horizontal, vertical, +9 diag, +7 diag)
+    let mut fh = occ;
+    fh &= fh >> 4;
+    fh &= fh >> 2;
+    fh &= fh >> 1;
+    let full_h = (fh & LEFT_EDGE).wrapping_mul(0xff);
+
+    let mut fv = occ;
+    fv &= fv >> 32;
+    fv &= fv >> 16;
+    fv &= fv >> 8;
+    let full_v = (fv & TOP_EDGE).wrapping_mul(LEFT_EDGE);
+
+    let e = !occ;
+    let mut e9_up = e;
+    e9_up |= (e9_up & 0x7f7f_7f7f_7f7f_7f7f) << 9;
+    e9_up |= (e9_up & 0x3f3f_3f3f_3f3f_3f3f) << 18;
+    e9_up |= (e9_up & 0x0f0f_0f0f_0f0f_0f0f) << 36;
+    let mut e9_dn = e;
+    e9_dn |= (e9_dn & 0xfefe_fefe_fefe_fefe) >> 9;
+    e9_dn |= (e9_dn & 0xfcfc_fcfc_fcfc_fcfc) >> 18;
+    e9_dn |= (e9_dn & 0xf0f0_f0f0_f0f0_f0f0) >> 36;
+    let full_d9 = !(e9_up | e9_dn);
+
+    let mut e7_up = e;
+    e7_up |= (e7_up & 0xfefe_fefe_fefe_fefe) << 7;
+    e7_up |= (e7_up & 0xfcfc_fcfc_fcfc_fcfc) << 14;
+    e7_up |= (e7_up & 0xf0f0_f0f0_f0f0_f0f0) << 28;
+    let mut e7_dn = e;
+    e7_dn |= (e7_dn & 0x7f7f_7f7f_7f7f_7f7f) >> 7;
+    e7_dn |= (e7_dn & 0x3f3f_3f3f_3f3f_3f3f) >> 14;
+    e7_dn |= (e7_dn & 0x0f0f_0f0f_0f0f_0f0f) >> 28;
+    let full_d7 = !(e7_up | e7_dn);
+
+    // Full outer edges and full 4-axis interior discs are immediately stable!
+    stable |= discs & ((full_h & BORDER_V) | (full_v & BORDER_H) | (full_h & full_v & full_d9 & full_d7));
+    if stable == 0 {
+        return 0;
+    }
+
+    // 3. Complete 4-axis fixpoint propagation (outer borders are trivially safe perpendicular to edge)
+    let h_base = full_h | BORDER_H;
+    let v_base = full_v | BORDER_V;
+    let d9_base = full_d9 | BORDER_ALL;
+    let d7_base = full_d7 | BORDER_ALL;
+
+    let mut rem = discs & !stable;
+    while rem != 0 {
+        let h_ok = h_base | ((stable & NOT_H) << 1) | ((stable & NOT_A) >> 1);
+        let v_ok = v_base | (stable << 8) | (stable >> 8);
+        let d9_ok = d9_base | ((stable & NOT_H) << 9) | ((stable & NOT_A) >> 9);
+        let d7_ok = d7_base | ((stable & NOT_A) << 7) | ((stable & NOT_H) >> 7);
+        let added = rem & h_ok & v_ok & d9_ok & d7_ok;
+        if added == 0 {
+            break;
+        }
+        stable |= added;
+        rem ^= added;
     }
     stable
 }
