@@ -1,4 +1,5 @@
 use crate::game::{Game, Score};
+use crate::tt::TranspositionTable;
 
 /// Statistically calibrated Multi-ProbCut (MPC) parameters for a given `(ply, depth)`.
 ///
@@ -111,16 +112,23 @@ pub trait Evaluator<G: Game>: Send + Sync {
     }
 
     /// Optional specialized fast exact solver hook (e.g. bitboard small-empties endgame solver).
-    /// `depth` is the remaining search depth so evaluators can dispatch dedicated exact solvers
-    /// when `depth >= empties` (e.g. `<= 12` empties) or unconditionally at tiny leaves (`<= 6`).
+    /// Receives the shared lock-free `TranspositionTable<G>`, whether idle parallel workers can
+    /// currently split this node (`can_split`), a node counter, an `aborted` out-flag, and a
+    /// budget/cancellation predicate `should_stop(nodes)` so deep bitboard leaves stay responsive
+    /// to timeouts and YBWC sibling cutoffs without any game-specific code in `gamecore`.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn fast_exact_leaf(
         &self,
         _state: &G::State,
         _depth: u8,
         _alpha: Score,
         _beta: Score,
+        _tt: &TranspositionTable<G>,
+        _can_split: bool,
         _nodes: &mut u64,
+        _aborted: &mut bool,
+        _should_stop: &mut dyn FnMut(u64) -> bool,
     ) -> Option<Score> {
         None
     }

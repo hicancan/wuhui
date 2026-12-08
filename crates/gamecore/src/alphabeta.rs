@@ -10,6 +10,10 @@ use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Condvar, Mutex};
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "numeric_proof_tests.rs"]
+mod numeric_proof_tests;
+
 const MAX_PLY: usize = 128;
 #[cfg(not(target_arch = "wasm32"))]
 const YBWC_MIN_DEPTH: u8 = 8;
@@ -42,6 +46,38 @@ fn selectivity_level(use_mpc: bool, t_override: Option<f32>) -> u8 {
     }
 }
 
+/// A fail-soft result in the *parent's* score orientation. A search that reached
+/// terminal positions can still return a one-sided bound, not the move's value.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct SplitValue {
+    score: Score,
+    bound: Bound,
+    solved: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SplitValue {
+    fn from_window(score: Score, solved: bool, alpha: Score, beta: Score) -> Self {
+        let bound = if score <= alpha {
+            Bound::Upper
+        } else if score >= beta {
+            Bound::Lower
+        } else {
+            Bound::Exact
+        };
+        Self { score, bound, solved }
+    }
+
+    fn witnesses_lower(self) -> bool {
+        matches!(self.bound, Bound::Exact | Bound::Lower)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+// Fail-soft score, move, solved lower witness, per-move records, best bound kind.
+type SplitBest<A> = (Score, Option<A>, bool, Vec<(A, Score, bool)>, Bound);
+
 #[cfg(not(target_arch = "wasm32"))]
 struct SplitPoint<G: Game> {
     moves: Vec<(G::Action, G::State)>,
@@ -64,7 +100,7 @@ struct SplitPoint<G: Game> {
     parent_cutoffs: Vec<Arc<AtomicBool>>,
     had_abort: AtomicBool,
     all_exact: AtomicBool,
-    best_mutex: Mutex<(Score, Option<G::Action>, bool, Vec<(G::Action, Score, bool)>)>,
+    best_mutex: Mutex<SplitBest<G::Action>>,
     record_all: bool,
 }
 
@@ -109,7 +145,7 @@ impl<G: Game> SplitPoint<G> {
             parent_cutoffs,
             had_abort: AtomicBool::new(false),
             all_exact: AtomicBool::new(true),
-            best_mutex: Mutex::new((-SCORE_INF, None, false, Vec::new())),
+            best_mutex: Mutex::new((-SCORE_INF, None, false, Vec::new(), Bound::None)),
             record_all,
         }
     }
@@ -164,32 +200,40 @@ impl<G: Game> SplitPoint<G> {
         }
     }
 
-    fn finish_move(&self, action: G::Action, score: Score, exact: bool, aborted: bool) {
-        if aborted {
-            if !self.is_cancelled() {
+    fn finish_move(&self, action: G::Action, value: Option<SplitValue>) {
+        if !self.is_cancelled() {
+            if let Some(v) = value {
+                if !v.solved {
+                    self.all_exact.store(false, Ordering::Relaxed);
+                }
+                {
+                    let mut result = self.best_mutex.lock().unwrap();
+                    let (best, best_move, solved_witness, records, old_bound) = &mut *result;
+                    if self.record_all {
+                        records.push((action, v.score, v.solved && v.bound == Bound::Exact));
+                    }
+                    // If every sibling fails low, retain the largest upper bound for the
+                    // caller's fail-soft return. It cannot displace a move that attained a
+                    // lower bound, even if both searches returned the same numerical score.
+                    let was_witness = matches!(old_bound, Bound::Exact | Bound::Lower);
+                    if best_move.is_none() || (v.witnesses_lower(), v.score) > (was_witness, *best) {
+                        *best = v.score;
+                        *best_move = Some(action);
+                        *solved_witness = v.solved && v.witnesses_lower();
+                        *old_bound = v.bound;
+                    }
+                }
+                // The witness must already be visible under best_mutex before a sibling
+                // can read the new alpha, fail low against it, or observe a beta cutoff.
+                if v.witnesses_lower() {
+                    self.alpha.fetch_max(v.score, Ordering::AcqRel);
+                    if v.score >= self.beta {
+                        self.cutoff.store(true, Ordering::Release);
+                    }
+                }
+            } else {
                 self.had_abort.store(true, Ordering::Release);
                 self.all_exact.store(false, Ordering::Relaxed);
-            }
-        } else if !self.is_cancelled() {
-            if !exact {
-                self.all_exact.store(false, Ordering::Relaxed);
-            }
-            if score > self.alpha.load(Ordering::Relaxed) {
-                self.alpha.fetch_max(score, Ordering::AcqRel);
-            }
-            {
-                let mut g = self.best_mutex.lock().unwrap();
-                if self.record_all {
-                    g.3.push((action, score, exact));
-                }
-                if score > g.0 {
-                    g.0 = score;
-                    g.1 = Some(action);
-                    g.2 = exact;
-                }
-            }
-            if score >= self.beta {
-                self.cutoff.store(true, Ordering::Release);
             }
         }
         self.pending.fetch_sub(1, Ordering::Release);
@@ -567,7 +611,7 @@ impl<G: Game> AlphaBetaEngine<G> {
 
         // Check cancellation strictly under `sp`'s causal lineage + global budget
         if sp.is_cancelled() || self.global_stopped() {
-            sp.finish_move(action, -SCORE_INF, false, true);
+            sp.finish_move(action, None);
             self.local_stops = saved_stops;
             self.use_mpc = saved_use_mpc;
             self.mpc_t_override = saved_t;
@@ -583,7 +627,7 @@ impl<G: Game> AlphaBetaEngine<G> {
 
         let live_alpha = sp.alpha.load(Ordering::Acquire);
         let child_d = sp.depth - 1;
-        let (score, exact) = {
+        let value = {
             let (ps_raw, pex) = if sign == -1 {
                 self.negamax(&next, child_d, -live_alpha - 1, -live_alpha, sp.ply + 1, eval)
             } else {
@@ -598,17 +642,17 @@ impl<G: Game> AlphaBetaEngine<G> {
                     } else {
                         self.negamax(&next, child_d, fresh_a, sp.beta, sp.ply + 1, eval)
                     };
-                    (sign * fs_raw, fex)
+                    SplitValue::from_window(sign * fs_raw, fex, fresh_a, sp.beta)
                 } else {
-                    (ps, pex)
+                    SplitValue::from_window(ps, pex, live_alpha, live_alpha + 1)
                 }
             } else {
-                (ps, pex)
+                SplitValue::from_window(ps, pex, live_alpha, live_alpha + 1)
             }
         };
 
         let was_aborted = self.aborted || sp.is_cancelled();
-        sp.finish_move(action, score, exact, was_aborted);
+        sp.finish_move(action, (!was_aborted).then_some(value));
 
         self.local_stops = saved_stops;
         self.use_mpc = saved_use_mpc;
@@ -855,11 +899,6 @@ impl<G: Game> AlphaBetaEngine<G> {
         //       (`1.10 -> 1.50 -> 2.00 -> 2.60 -> 3.30 -> Exact`), scaled to `h`!
         //   - Otherwise (midgame or fixed-depth): parity-aligned +2 steps matching target parity.
         let mut schedule: Vec<(u8, bool, Option<f32>)> = Vec::with_capacity(48);
-        #[cfg(not(target_arch = "wasm32"))]
-        let is_par = self.ybwc.is_some();
-        #[cfg(target_arch = "wasm32")]
-        let is_par = false;
-        let jump_cap: u8 = if is_par { 26 } else { 22 };
 
         if let Some(h) = horizon {
             if max_depth >= h {
@@ -872,8 +911,6 @@ impl<G: Game> AlphaBetaEngine<G> {
                     // selectivity-stratified endgame ladder takes over cleanly after priming TT.
                     let mid_end = if total_budget_ms.is_none() {
                         h.saturating_sub(8).min(18)
-                    } else if h <= jump_cap {
-                        h.saturating_sub(6)
                     } else {
                         h.saturating_sub(6)
                     };
@@ -1117,7 +1154,7 @@ impl<G: Game> AlphaBetaEngine<G> {
                                 },
                             ));
                         }
-                        if !self.global_stopped() {
+                        if !self.aborted && !self.global_stopped() {
                             if !sp_all_ex {
                                 iter_all_exact = false;
                             }
@@ -1208,6 +1245,14 @@ impl<G: Game> AlphaBetaEngine<G> {
                 if use_exact_mtd {
                     // Fail-soft exact zero-window convergence (`MTD(f)`):
                     // every probe runs strictly with `beta == alpha + 1` (100% pure NWS!).
+                    // An exact lower needs its witness; an exact upper must cover every move.
+                    // Do not promote an incomplete or heuristic probe into a theorem.
+                    if (iter_score >= win_beta && !iter_best_exact)
+                        || (iter_score < win_beta && !iter_all_exact)
+                    {
+                        self.aborted = true;
+                        break;
+                    }
                     let mut cur_beta = win_beta;
                     if iter_score >= cur_beta {
                         // Proved exact lower bound `>= iter_score` via `iter_best`!
@@ -1499,9 +1544,70 @@ impl<G: Game> AlphaBetaEngine<G> {
             depth = h;
         }
 
-        // 3. Specialized fast exact leaf / endgame micro-solver (e.g. <= 10 empties exact!)
-        if let Some(exact_score) = eval.fast_exact_leaf(state, depth, alpha, beta, &mut self.nodes)
-        {
+        // 3. Specialized fast exact leaf / endgame micro-solver (e.g. bitboard Global-TT endgame!)
+        #[cfg(not(target_arch = "wasm32"))]
+        let can_split = !self.in_ordering && self.ybwc.as_ref().is_some_and(|p| p.can_split());
+        #[cfg(target_arch = "wasm32")]
+        let can_split = false;
+        let check_mask = eval.budget_check_mask();
+        let mut leaf_nodes = self.nodes;
+        let mut leaf_aborted = false;
+        let leaf_res = {
+            let max_nodes = self.max_nodes;
+            let max_time_ms = self.max_time_ms;
+            let stopwatch = &self.stopwatch;
+            let ext_stop = self.external_stop.as_deref();
+            #[cfg(not(target_arch = "wasm32"))]
+            let local_stops = &self.local_stops;
+            let mut next_stop_check = leaf_nodes.saturating_add(check_mask + 1);
+            let mut should_stop = |n: u64| -> bool {
+                if let Some(lim) = max_nodes
+                    && n >= lim
+                {
+                    return true;
+                }
+                if n >= next_stop_check {
+                    next_stop_check = n.saturating_add(check_mask + 1);
+                    if let Some(st) = ext_stop
+                        && st.load(Ordering::Relaxed)
+                    {
+                        return true;
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    for ls in local_stops {
+                        if ls.load(Ordering::Relaxed) {
+                            return true;
+                        }
+                    }
+                    if let Some(lim_ms) = max_time_ms
+                        && stopwatch.elapsed_ms() >= lim_ms
+                    {
+                        if let Some(st) = ext_stop {
+                            st.store(true, Ordering::Relaxed);
+                        }
+                        return true;
+                    }
+                }
+                false
+            };
+            eval.fast_exact_leaf(
+                state,
+                depth,
+                alpha,
+                beta,
+                &self.tt,
+                can_split,
+                &mut leaf_nodes,
+                &mut leaf_aborted,
+                &mut should_stop,
+            )
+        };
+        self.nodes = leaf_nodes;
+        if leaf_aborted {
+            self.aborted = true;
+            return (0, false);
+        }
+        if let Some(exact_score) = leaf_res {
             return (exact_score, true);
         }
 
@@ -1557,7 +1663,7 @@ impl<G: Game> AlphaBetaEngine<G> {
                 }
                 let is_exact = entry.certainty == Certainty::Exact;
                 let usable = is_exact
-                    || (!is_pv && entry.depth >= depth && entry.selectivity >= cur_sel);
+                    || (cur_sel != SEL_EXACT && !is_pv && entry.depth >= depth && entry.selectivity >= cur_sel);
                 if usable {
                     if entry.lower >= beta {
                         return (entry.lower, is_exact);
@@ -1746,15 +1852,23 @@ impl<G: Game> AlphaBetaEngine<G> {
         let mut etc_entries = [std::mem::MaybeUninit::<Option<crate::tt::TtEntry<G::Action>>>::uninit(); 65];
         let pre_etc = is_endgame_solve && depth >= 13 && n_acts > 1 && n_acts <= 65;
         if pre_etc {
+            let mut hashes = [0u64; 65];
+            for i in 0..n_acts {
+                let nxt = G::apply(state, slice[i]);
+                let h = G::hash(&nxt);
+                self.tt.prefetch(h);
+                nexts[i].write(nxt);
+                hashes[i] = h;
+            }
             let mut live = 0usize;
             for i in 0..n_acts {
                 let a = slice[i];
-                let nxt = G::apply(state, a);
-                let mut ce_opt = self.tt.probe(G::hash(&nxt));
+                let nxt = unsafe { nexts[i].assume_init() };
+                let mut ce_opt = self.tt.probe(hashes[i]);
                 if let Some(ce) = ce_opt {
                     let same_player = G::current_player(&nxt) == cur_player;
                     let usable = ce.certainty == Certainty::Exact
-                        || (ce.depth >= req_child_d && ce.selectivity >= cur_sel);
+                        || (cur_sel != SEL_EXACT && ce.depth >= req_child_d && ce.selectivity >= cur_sel);
                     if usable {
                         if !same_player {
                             if ce.upper < SCORE_INF && -ce.upper >= beta {
@@ -1862,8 +1976,12 @@ impl<G: Game> AlphaBetaEngine<G> {
                 return (0, false);
             }
             let sc0 = sign0 * s0;
-            best_score = sc0;
-            best_action = tm;
+            // ETC may already have bounded siblings above this fail-low.
+            // The parent upper is the maximum across *all* moves, pruned and searched.
+            if sc0 > best_score {
+                best_score = sc0;
+                best_action = tm;
+            }
             if sc0 >= beta {
                 if ply < MAX_PLY && self.killers[ply][0] != Some(tm) {
                     self.killers[ply][1] = self.killers[ply][0];
@@ -2091,7 +2209,7 @@ impl<G: Game> AlphaBetaEngine<G> {
             if let Some(ce) = probe_ce {
                 let same_player = G::current_player(&nxt) == cur_player;
                 let usable = ce.certainty == Certainty::Exact
-                    || (ce.depth >= req_child_d && ce.selectivity >= cur_sel);
+                    || (cur_sel != SEL_EXACT && ce.depth >= req_child_d && ce.selectivity >= cur_sel);
                 if !pre_etc && usable {
                     if !same_player {
                         if ce.upper < SCORE_INF && -ce.upper >= beta {
@@ -2262,8 +2380,12 @@ impl<G: Game> AlphaBetaEngine<G> {
                 return (0, false);
             }
             let sc0 = sign0 * s0;
-            best_score = sc0;
-            best_action = action0;
+            // ETC may already have bounded siblings above this fail-low.
+            // The parent upper is the maximum across *all* moves, pruned and searched.
+            if sc0 > best_score {
+                best_score = sc0;
+                best_action = action0;
+            }
             if sc0 >= beta {
                 if ply < MAX_PLY && self.killers[ply][0] != Some(action0) {
                     self.killers[ply][1] = self.killers[ply][0];
@@ -2324,7 +2446,9 @@ impl<G: Game> AlphaBetaEngine<G> {
                 false,
                 eval,
             );
-            if self.any_stopped() {
+            // A node-budget abort is local to the search, not a global/external stop.
+            // Nothing below may publish a bound from an incomplete sibling set.
+            if self.aborted || self.any_stopped() {
                 self.aborted = true;
                 return (0, false);
             }
@@ -2603,6 +2727,97 @@ mod ybwc_tests {
             }
             None
         }
+    }
+
+    fn witness_split(n: usize, player: usize, alpha: Score, beta: Score) -> Arc<SplitPoint<ToyGame>> {
+        Arc::new(SplitPoint::new(
+            (0..n).map(|i| {
+                let a = (i + 1) as u8;
+                (a, ToyState { branch: a, ply: 1 })
+            }).collect(),
+            player, 13, 0, false, None, 0, true, false, alpha, beta, true, true, vec![],
+        ))
+    }
+
+    #[test]
+    fn split_terminating_bounds_do_not_steal_a_witness() {
+        for score in [-700, 700] {
+            let point = SplitValue::from_window(score, true, score - 2, score + 2);
+            let upper = SplitValue::from_window(score, true, score, score + 1);
+            let lower = SplitValue::from_window(score, true, score - 1, score);
+            // A window ending at the returned score proves a lower bound, not a point;
+            // a window starting there proves only an upper bound.
+            assert_eq!((point.bound, upper.bound, lower.bound), (Bound::Exact, Bound::Upper, Bound::Lower));
+            for witness in [point, lower] {
+                for upper_first in [false, true] {
+                    let split = witness_split(3, 0, score - 50, 1000);
+                    let mut arrivals = [(1, witness), (2, upper)];
+                    if upper_first { arrivals.reverse(); }
+                    for (a, v) in arrivals { split.finish_move(a, Some(v)); }
+                    split.finish_move(3, Some(point)); // a genuinely attained tie
+                    let result = split.best_mutex.lock().unwrap();
+                    assert_eq!(result.1.map(|a| (result.0, a)), Some((score, 1)));
+                    assert!(result.3.contains(&(2, score, false)));
+                    assert!(result.3.contains(&(1, score, witness.bound == Bound::Exact)));
+                    assert_eq!(split.alpha.load(Ordering::Acquire), score);
+                    assert_eq!(split.pending.load(Ordering::Acquire), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_bound_orientation_for_alternating_and_same_player_edges() {
+        // Clamp to the search window: the losing sibling returns the *same number*
+        // as the winner, while its true value differs. Both results are terminal-backed.
+        struct ClippedLeaf;
+        impl Evaluator<ToyGame> for ClippedLeaf {
+            fn evaluate(&self, _: &ToyState) -> Score { unreachable!() }
+            fn fast_exact_leaf(
+                &self, s: &ToyState, _: u8, a: Score, b: Score,
+                _: &TranspositionTable<ToyGame>, _: bool, _: &mut u64, _: &mut bool,
+                _: &mut dyn FnMut(u64) -> bool,
+            ) -> Option<Score> {
+                let value_to_move: Score = if s.branch == 1 { -700 } else { -400 };
+                Some(value_to_move.clamp(a, b))
+            }
+        }
+        // Both child states have player 1 to move; the split parent is 0 or 1.
+        for (parent, first, value) in [(0, 0, 700), (1, 1, -400)] {
+            let split = witness_split(2, parent, -1000, 1000);
+            let mut engine = AlphaBetaEngine::<ToyGame>::new(1);
+            engine.execute_split_move(&split, first, &ClippedLeaf);
+            engine.execute_split_move(&split, 1 - first, &ClippedLeaf);
+            let result = split.best_mutex.lock().unwrap();
+            assert_eq!(result.1.map(|a| (result.0, a)), Some((value, (first + 1) as u8)));
+            assert_eq!(result.3, vec![((first + 1) as u8, value, true), ((2 - first) as u8, value, false)]);
+        }
+    }
+
+    #[test]
+    fn split_fail_low_fallback_abort_and_cutoff() {
+        let split = witness_split(3, 0, 300, 600);
+        for (a, val) in [(1, 150), (2, 250)] {
+            split.finish_move(a, Some(SplitValue::from_window(val, true, 300, 301)));
+        }
+        split.finish_move(3, None);
+        let r = split.best_mutex.lock().unwrap();
+        assert_eq!(r.1.map(|a| (r.0, r.4, a)), Some((250, Bound::Upper, 2)));
+        assert_eq!(split.alpha.load(Ordering::Acquire), 300);
+        assert!(split.had_abort.load(Ordering::Acquire));
+        assert!(!split.all_exact.load(Ordering::Acquire));
+        assert!(!split.cutoff.load(Ordering::Acquire));
+        assert_eq!(split.pending.load(Ordering::Acquire), 0);
+
+        let split = witness_split(2, 0, 300, 600);
+        split.finish_move(1, Some(SplitValue::from_window(600, true, 599, 600)));
+        assert!(split.cutoff.load(Ordering::Acquire));
+        split.finish_move(2, None); // cancelled sibling is not a global abort
+        let r = split.best_mutex.lock().unwrap();
+        assert_eq!(r.1.map(|a| (r.0, r.4, a)), Some((600, Bound::Lower, 1)));
+        assert!(!split.had_abort.load(Ordering::Acquire));
+        assert!(split.all_exact.load(Ordering::Acquire));
+        assert_eq!(split.pending.load(Ordering::Acquire), 0);
     }
 
     #[test]

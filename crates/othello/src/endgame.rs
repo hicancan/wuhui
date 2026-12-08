@@ -1,20 +1,22 @@
-//! High-speed bitboard exact endgame micro-solver (`empties <= 10`).
+//! High-speed bitboard exact endgame micro-solver (`empties <= 15`).
 //!
-//! Architecture:
-//! - Exact centi-disc <-> even disc-difference window reduction (proves NWS equivalence
-//!   whenever `ceil(beta/100) <= floor(alpha/100) + 2` on even bounds).
-//! - Unrolled 1..4-empty kernels with 14-cycle `count_last_flip` + lazy pass-skip.
-//! - Zero-hash parity-ordered shallow solver for 5..6 empties (corner-to-X presorted mask).
-//! - Thread-local L2-resident 4096-entry hash table + fastest-first weighted-mobility /
-//!   potential-mobility / corner-stability lazy selection sort for 7..10 empties
-//!   (zero atomic contention across parallel workers).
+//! Memory-hierarchy stratified exact solver:
+//! - `0..4` empties: unrolled zero-hash kernels with 14-cycle `count_last_flip`, legal pre-mask,
+//!   and lazy pass-skip.
+//! - `5..6` empties: zero-hash `legal_moves_bb`-masked odd-quadrant-first corner-to-X solver.
+//! - `7..8` empties: L2-resident 2-way `1 MiB` thread-local hash table (zero atomics, ~4ns probe).
+//! - `9..15` empties: zero-allocation bitboard solver directly sharing the lock-free 4-way
+//!   `TranspositionTable<Othello>` with `AlphaBetaEngine` (inherits midgame/MPC `move0/move1`,
+//!   eliminates `LocalTt` capacity thrashing, and shares exact bounds across all YBWC threads!).
 
 use crate::board::{
-    count_last_flip, final_score_centi, flips_bb, legal_moves_bb, odd_quadrant_mask,
-    stable_discs_mask,
+    Move, Othello, Side, count_last_flip, final_score_centi, flips_bb, hash_planes,
+    legal_moves_bb, odd_quadrant_mask, stable_discs_mask,
 };
-use gamecore::Score;
+use gamecore::{Bound, Certainty, SCORE_INF, SEL_EXACT, Score, TranspositionTable};
 use std::cell::RefCell;
+
+const GLOBAL_TT_MIN_E: u32 = 10;
 
 const CORNERS: u64 = 0x8100_0000_0000_0081;
 const NOT_A: u64 = 0xfefe_fefe_fefe_fefe;
@@ -336,7 +338,7 @@ fn solve_3_nws(
     best
 }
 
-/// 4-empty NWS solver with stability cutoff & quadrant-parity ordering (`beta = alpha + 1`).
+/// 4-empty NWS solver with stability cutoff & explicit 1+1+2 quadrant-hole ordering (`beta = alpha + 1`).
 #[inline(always)]
 fn solve_4_nws(
     me: u64,
@@ -349,37 +351,49 @@ fn solve_4_nws(
     if let Some(sc) = sc_cutoff_nws(me, opp, 4, alpha) {
         return sc;
     }
-    let odd = empty & odd_quadrant_mask(empty);
-    let even = empty & !odd;
-    let mut sqs = [0u8; 4];
-    let mut n = 0usize;
-    let mut m = odd;
-    while m != 0 {
-        sqs[n] = m.trailing_zeros() as u8;
-        m &= m - 1;
-        n += 1;
-    }
-    let mut m = even;
-    while m != 0 {
-        sqs[n] = m.trailing_zeros() as u8;
-        m &= m - 1;
-        n += 1;
-    }
-    let parity = QUAD_BIT[sqs[0] as usize]
-        ^ QUAD_BIT[sqs[1] as usize]
-        ^ QUAD_BIT[sqs[2] as usize]
-        ^ QUAD_BIT[sqs[3] as usize];
 
-    let [s0, s1, s2, s3] = sqs;
+    let s0 = empty.trailing_zeros() as u8;
+    let m1 = empty & (empty - 1);
+    let s1 = m1.trailing_zeros() as u8;
+    let m2 = m1 & (m1 - 1);
+    let s2 = m2.trailing_zeros() as u8;
+    let s3 = (m2 & (m2 - 1)).trailing_zeros() as u8;
+
+    let p0 = QUAD_BIT[s0 as usize];
+    let p1 = QUAD_BIT[s1 as usize];
+    let p2 = QUAD_BIT[s2 as usize];
+    let p3 = QUAD_BIT[s3 as usize];
+    let parity = p0 ^ p1 ^ p2 ^ p3;
+
+    let mut sqs = [s0, s1, s2, s3];
+    if parity != 0 && parity != 0x0f {
+        let o0 = (parity & p0) != 0;
+        let o1 = (parity & p1) != 0;
+        let o2 = (parity & p2) != 0;
+        let o3 = (parity & p3) != 0;
+        if !(o0 && o1 && o2 && o3) {
+            let mut n = 0usize;
+            if o0 { sqs[n] = s0; n += 1; }
+            if o1 { sqs[n] = s1; n += 1; }
+            if o2 { sqs[n] = s2; n += 1; }
+            if o3 { sqs[n] = s3; n += 1; }
+            if !o0 { sqs[n] = s0; n += 1; }
+            if !o1 { sqs[n] = s1; n += 1; }
+            if !o2 { sqs[n] = s2; n += 1; }
+            if !o3 { sqs[n] = s3; }
+        }
+    }
+
+    let [q0, q1, q2, q3] = sqs;
     let beta = alpha + 1;
     let mut best = -65;
     let mut had = false;
 
     for (sq, r0, r1, r2) in [
-        (s0, s1, s2, s3),
-        (s1, s0, s2, s3),
-        (s2, s0, s1, s3),
-        (s3, s0, s1, s2),
+        (q0, q1, q2, q3),
+        (q1, q0, q2, q3),
+        (q2, q0, q1, q3),
+        (q3, q0, q1, q2),
     ] {
         let f = flips_bb(me, opp, sq);
         if f != 0 {
@@ -416,8 +430,8 @@ fn solve_4_nws(
     best
 }
 
-/// 0..6 empty zero-hash NWS solver: direct unrolled 1..4 kernels + odd-quadrant-first
-/// corner-to-X presorted buckets for 5..6 empties.
+/// 0..6 empty zero-hash NWS solver: direct unrolled 1..4 kernels + `legal_moves_bb`-masked
+/// odd-quadrant-first corner-to-X presorted buckets for 5..6 empties.
 fn solve_shallow_nws(
     me: u64,
     opp: u64,
@@ -450,12 +464,38 @@ fn solve_shallow_nws(
         return sc;
     }
 
-    let odd_mask = odd_quadrant_mask(empty);
-    let odd = empty & odd_mask;
-    let even = empty & !odd;
     let beta = alpha + 1;
+    let moves = legal_moves_bb(me, opp);
+    if moves == 0 {
+        if passed {
+            return final_score_disc(me, opp);
+        }
+        *nodes += 1;
+        return -solve_shallow_nws(opp, me, empty, empties, -beta, true, nodes);
+    }
+
+    // Single legal move fast path: skip parity/bucket masks completely!
+    if (moves & (moves - 1)) == 0 {
+        let sq = moves.trailing_zeros() as u8;
+        let f = flips_bb(me, opp, sq);
+        if f == opp {
+            return 64;
+        }
+        *nodes += 1;
+        let next_me = opp ^ f;
+        let next_opp = me | (1u64 << sq) | f;
+        let next_empty = empty ^ (1u64 << sq);
+        return if empties == 5 {
+            -solve_4_nws(next_me, next_opp, next_empty, -beta, false, nodes)
+        } else {
+            -solve_shallow_nws(next_me, next_opp, next_empty, empties - 1, -beta, false, nodes)
+        };
+    }
+
+    let odd_mask = odd_quadrant_mask(empty);
+    let odd = moves & odd_mask;
+    let even = moves & !odd;
     let mut best = -65;
-    let mut had = false;
 
     for region in [odd, even] {
         if region == 0 {
@@ -467,10 +507,6 @@ fn solve_shallow_nws(
                 let sq = rem.trailing_zeros() as u8;
                 rem &= rem - 1;
                 let f = flips_bb(me, opp, sq);
-                if f == 0 {
-                    continue;
-                }
-                had = true;
                 if f == opp {
                     return 64;
                 }
@@ -491,14 +527,6 @@ fn solve_shallow_nws(
                 }
             }
         }
-    }
-
-    if !had {
-        if passed {
-            return final_score_disc(me, opp);
-        }
-        *nodes += 1;
-        return -solve_shallow_nws(opp, me, empty, empties, -beta, true, nodes);
     }
     best
 }
@@ -751,7 +779,20 @@ fn solve_local_nws(
                 continue;
             }
         }
-        let opp_mob = weighted_mobility(n_me, n_opp);
+        let opp_moves = legal_moves_bb(n_me, n_opp);
+        if opp_moves == 0 && legal_moves_bb(n_opp, n_me) == 0 {
+            let sc = -final_score_disc(n_me, n_opp);
+            if sc >= beta {
+                tt.store(me, opp, empties as u8, sc, beta, sq);
+                return sc;
+            }
+            if sc > best {
+                best = sc;
+                best_sq = sq;
+            }
+            continue;
+        }
+        let opp_mob = (opp_moves.count_ones() + (opp_moves & CORNERS).count_ones()) as i32;
         let pot_mob = potential_mobility(n_me, n_opp);
         let c_stab = corner_stability(n_opp);
         let par = if ((odd_mask >> sq) & 1) != 0 { 8 } else { 0 };
@@ -993,7 +1034,706 @@ fn solve_local_pvs(
     best
 }
 
-/// Public entry point for fast exact endgame solving (`empties <= 10`).
+/// Zero-allocation bitboard exact NWS solver (`empties >= GLOBAL_TT_MIN_E`) directly backed by the
+/// shared 4-way lock-free `TranspositionTable<Othello>`.
+///
+/// Bridges midgame/MPC TT hints (`move0/move1`), child ETC + proven-loser pruning, instant terminal
+/// recognition, and cross-thread YBWC exact-bound sharing at full bitboard speed!
+#[allow(clippy::too_many_arguments)]
+fn solve_global_nws(
+    me: u64,
+    opp: u64,
+    empty: u64,
+    empties: u32,
+    turn: Side,
+    alpha: i32,
+    passed: bool,
+    nodes: &mut u64,
+    aborted: &mut bool,
+    should_stop: &mut dyn FnMut(u64) -> bool,
+    local_tt: &mut LocalTt,
+    global_tt: &TranspositionTable<Othello>,
+) -> i32 {
+    if empties < GLOBAL_TT_MIN_E {
+        return solve_local_nws(me, opp, empty, empties, alpha, passed, nodes, local_tt);
+    }
+    if empties >= 11 && should_stop(*nodes) {
+        *aborted = true;
+        return 0;
+    }
+    if let Some(sc) = sc_cutoff_nws(me, opp, empties as usize, alpha) {
+        return sc;
+    }
+
+    let moves_bb = legal_moves_bb(me, opp);
+    let beta = alpha + 1;
+
+    if moves_bb == 0 {
+        if passed {
+            return final_score_disc(me, opp);
+        }
+        *nodes += 1;
+        return -solve_global_nws(
+            opp,
+            me,
+            empty,
+            empties,
+            turn.opp(),
+            -beta,
+            true,
+            nodes,
+            aborted,
+            should_stop,
+            local_tt,
+            global_tt,
+        );
+    }
+
+    // Single legal move: skip TT & ordering completely!
+    if (moves_bb & (moves_bb - 1)) == 0 {
+        let sq = moves_bb.trailing_zeros() as u8;
+        let f = flips_bb(me, opp, sq);
+        if f == opp {
+            return 64;
+        }
+        *nodes += 1;
+        return -solve_global_nws(
+            opp ^ f,
+            me | (1u64 << sq) | f,
+            empty ^ (1u64 << sq),
+            empties - 1,
+            turn.opp(),
+            -beta,
+            false,
+            nodes,
+            aborted,
+            should_stop,
+            local_tt,
+            global_tt,
+        );
+    }
+
+    let start_nodes = *nodes;
+    let key = hash_planes(me, opp, turn);
+    let alpha_c = alpha * 100;
+    let beta_c = beta * 100;
+    let mut tt_m0 = 255u8;
+    let mut tt_m1 = 255u8;
+
+    if let Some(e) = global_tt.probe(key) {
+        if e.certainty == Certainty::Exact {
+            if e.lower >= beta_c {
+                return e.lower.div_euclid(100).min(64);
+            }
+            if e.upper <= alpha_c {
+                return (e.upper + 99).div_euclid(100).max(-64);
+            }
+        }
+        if e.has_move0 && e.move0.0 < 64 {
+            tt_m0 = e.move0.0;
+        }
+        if e.has_move1 && e.move1.0 < 64 {
+            tt_m1 = e.move1.0;
+        }
+    }
+
+    let mut best = -65;
+    let mut best_sq = 255u8;
+    let mut rem = moves_bb;
+
+    // Fast path (`e <= 12`): try `tt_m0` BEFORE probing/scoring siblings to skip ~75% of ETC probes!
+    let pre_etc = empties >= 13;
+    if !pre_etc && tt_m0 < 64 && ((moves_bb >> tt_m0) & 1) != 0 {
+        let f = flips_bb(me, opp, tt_m0);
+        if f == opp {
+            global_tt.store(
+                key,
+                Some(Move(tt_m0)),
+                6400,
+                empties as u8,
+                Bound::Exact,
+                Certainty::Exact,
+                SEL_EXACT,
+                0,
+            );
+            return 64;
+        }
+        *nodes += 1;
+        let sc = -solve_global_nws(
+            opp ^ f,
+            me | (1u64 << tt_m0) | f,
+            empty ^ (1u64 << tt_m0),
+            empties - 1,
+            turn.opp(),
+            -beta,
+            false,
+            nodes,
+            aborted,
+            should_stop,
+            local_tt,
+            global_tt,
+        );
+        if *aborted {
+            return 0;
+        }
+        if sc >= beta {
+            let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
+            global_tt.store(
+                key,
+                Some(Move(tt_m0)),
+                sc * 100,
+                empties as u8,
+                Bound::Lower,
+                Certainty::Exact,
+                SEL_EXACT,
+                cost,
+            );
+            return sc;
+        }
+        best = sc;
+        best_sq = tt_m0;
+        rem &= !(1u64 << tt_m0);
+    }
+
+    // Child ETC (`e >= 12`) + MLP batch prefetch + proven-loser skipping + instant terminal + fastest-first ordering
+    let odd_mask = odd_quadrant_mask(empty);
+    let do_etc = empties >= 12;
+    let n_turn = turn.opp();
+
+    #[derive(Clone, Copy)]
+    struct RawChild {
+        sq: u8,
+        flipped: u64,
+        n_me: u64,
+        n_opp: u64,
+        key: u64,
+    }
+    let mut raw = [std::mem::MaybeUninit::<RawChild>::uninit(); 32];
+    let mut n_raw = 0usize;
+    while rem != 0 {
+        let sq = rem.trailing_zeros() as u8;
+        rem &= rem - 1;
+        let f = flips_bb(me, opp, sq);
+        if f == opp {
+            global_tt.store(
+                key,
+                Some(Move(sq)),
+                6400,
+                empties as u8,
+                Bound::Exact,
+                Certainty::Exact,
+                SEL_EXACT,
+                0,
+            );
+            return 64;
+        }
+        let n_me = opp ^ f;
+        let n_opp = me | (1u64 << sq) | f;
+        let ckey = if do_etc {
+            let k = hash_planes(n_me, n_opp, n_turn);
+            global_tt.prefetch(k);
+            k
+        } else {
+            0
+        };
+        raw[n_raw].write(RawChild {
+            sq,
+            flipped: f,
+            n_me,
+            n_opp,
+            key: ckey,
+        });
+        n_raw += 1;
+    }
+
+    let mut list = [std::mem::MaybeUninit::<ScoredEndMove>::uninit(); 32];
+    let mut n_moves = 0usize;
+
+    for idx in 0..n_raw {
+        let c = unsafe { raw[idx].assume_init() };
+        let sq = c.sq;
+        let f = c.flipped;
+        let n_me = c.n_me;
+        let n_opp = c.n_opp;
+        let mut child_tt_bonus: i32 = 0;
+
+        if do_etc && let Some(ce) = global_tt.probe(c.key) {
+            if ce.certainty == Certainty::Exact {
+                if ce.upper < SCORE_INF && -ce.upper >= beta_c {
+                    let ret = (-ce.upper).div_euclid(100).min(64);
+                    let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
+                    global_tt.store(
+                        key,
+                        Some(Move(sq)),
+                        ret * 100,
+                        empties as u8,
+                        Bound::Lower,
+                        Certainty::Exact,
+                        SEL_EXACT,
+                        cost,
+                    );
+                    return ret;
+                }
+                if ce.lower > -SCORE_INF && -ce.lower <= alpha_c {
+                    let ub = (-ce.lower + 99).div_euclid(100).max(-64);
+                    if ub > best {
+                        best = ub;
+                        best_sq = sq;
+                    }
+                    continue;
+                }
+            }
+            // Proof-tree `p_i / c_i` ordering bonus from child TT bounds (cheaper predicted cuts first)
+            let pred_cut = ce.upper < SCORE_INF && -ce.upper >= beta_c;
+            let pred_fail_low = ce.lower > -SCORE_INF && -ce.lower < beta_c;
+            if pred_cut {
+                child_tt_bonus = 2_000_000 + (32 - ce.cost.min(32) as i32) * 8192;
+            } else if pred_fail_low {
+                child_tt_bonus = -1_500_000;
+            }
+        }
+
+        let opp_moves = legal_moves_bb(n_me, n_opp);
+        if opp_moves == 0 && legal_moves_bb(n_opp, n_me) == 0 {
+            let sc = -final_score_disc(n_me, n_opp);
+            if sc >= beta {
+                let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
+                global_tt.store(
+                    key,
+                    Some(Move(sq)),
+                    sc * 100,
+                    empties as u8,
+                    Bound::Lower,
+                    Certainty::Exact,
+                    SEL_EXACT,
+                    cost,
+                );
+                return sc;
+            }
+            if sc > best {
+                best = sc;
+                best_sq = sq;
+            }
+            continue;
+        }
+
+        let sc = if sq == tt_m0 {
+            1 << 29
+        } else if sq == tt_m1 {
+            1 << 28
+        } else {
+            let opp_mob = (opp_moves.count_ones() + (opp_moves & CORNERS).count_ones()) as i32;
+            let pot_mob = potential_mobility(n_me, n_opp);
+            let c_stab = corner_stability(n_opp);
+            let par = if ((odd_mask >> sq) & 1) != 0 { 16 } else { 0 };
+            child_tt_bonus
+                + (36 - opp_mob) * 32768
+                + c_stab * 2048
+                + (36 - pot_mob) * 32
+                + par
+                + SQ_PRIORITY[sq as usize]
+        };
+        list[n_moves].write(ScoredEndMove {
+            sq,
+            flipped: f,
+            score: sc,
+        });
+        n_moves += 1;
+    }
+
+    for i in 0..n_moves {
+        let mut bi = i;
+        let mut bs = unsafe { list[i].assume_init_ref().score };
+        for j in (i + 1)..n_moves {
+            let js = unsafe { list[j].assume_init_ref().score };
+            if js > bs {
+                bs = js;
+                bi = j;
+            }
+        }
+        if bi != i {
+            list.swap(i, bi);
+        }
+        let mv = unsafe { list[i].assume_init() };
+        *nodes += 1;
+        let sc = -solve_global_nws(
+            opp ^ mv.flipped,
+            me | (1u64 << mv.sq) | mv.flipped,
+            empty ^ (1u64 << mv.sq),
+            empties - 1,
+            n_turn,
+            -beta,
+            false,
+            nodes,
+            aborted,
+            should_stop,
+            local_tt,
+            global_tt,
+        );
+        if *aborted {
+            return 0;
+        }
+        if sc > best {
+            best = sc;
+            best_sq = mv.sq;
+            if best >= beta {
+                break;
+            }
+        }
+    }
+
+    let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
+    if best >= beta {
+        global_tt.store(
+            key,
+            if best_sq < 64 { Some(Move(best_sq)) } else { None },
+            best * 100,
+            empties as u8,
+            Bound::Lower,
+            Certainty::Exact,
+            SEL_EXACT,
+            cost,
+        );
+    } else {
+        global_tt.store(
+            key,
+            None,
+            best * 100,
+            empties as u8,
+            Bound::Upper,
+            Certainty::Exact,
+            SEL_EXACT,
+            cost,
+        );
+    }
+    best
+}
+
+/// Wide-window PVS wrapper over `solve_global_nws` backed by `TranspositionTable<Othello>`.
+#[allow(clippy::too_many_arguments)]
+fn solve_global_pvs(
+    me: u64,
+    opp: u64,
+    empty: u64,
+    empties: u32,
+    turn: Side,
+    mut alpha: i32,
+    mut beta: i32,
+    passed: bool,
+    nodes: &mut u64,
+    aborted: &mut bool,
+    should_stop: &mut dyn FnMut(u64) -> bool,
+    local_tt: &mut LocalTt,
+    global_tt: &TranspositionTable<Othello>,
+) -> i32 {
+    if beta <= alpha + 1 || (beta == alpha + 2 && (alpha & 1) == 0) {
+        return solve_global_nws(
+            me, opp, empty, empties, turn, alpha, passed, nodes, aborted, should_stop, local_tt,
+            global_tt,
+        );
+    }
+    if empties < GLOBAL_TT_MIN_E {
+        return solve_local_pvs(me, opp, empty, empties, alpha, beta, passed, nodes, local_tt);
+    }
+    if empties >= 11 && should_stop(*nodes) {
+        *aborted = true;
+        return 0;
+    }
+
+    let thr = SC_THRESHOLD[empties as usize];
+    let occ = me | opp;
+    if alpha >= thr && may_have_stable(opp, occ) {
+        let ub = 64 - 2 * (stable_discs_mask(opp, occ).count_ones() as i32);
+        if ub <= alpha {
+            return ub;
+        }
+        if ub < beta {
+            beta = ub;
+        }
+    }
+    if beta <= -thr && may_have_stable(me, occ) {
+        let lb = 2 * (stable_discs_mask(me, occ).count_ones() as i32) - 64;
+        if lb >= beta {
+            return lb;
+        }
+        if lb > alpha {
+            alpha = lb;
+        }
+    }
+    if beta <= alpha + 1 || (beta == alpha + 2 && (alpha & 1) == 0) {
+        return solve_global_nws(
+            me, opp, empty, empties, turn, alpha, passed, nodes, aborted, should_stop, local_tt,
+            global_tt,
+        );
+    }
+
+    let moves_bb = legal_moves_bb(me, opp);
+    if moves_bb == 0 {
+        if passed {
+            return final_score_disc(me, opp);
+        }
+        *nodes += 1;
+        return -solve_global_pvs(
+            opp,
+            me,
+            empty,
+            empties,
+            turn.opp(),
+            -beta,
+            -alpha,
+            true,
+            nodes,
+            aborted,
+            should_stop,
+            local_tt,
+            global_tt,
+        );
+    }
+
+    let start_nodes = *nodes;
+    let key = hash_planes(me, opp, turn);
+    let mut tt_m0 = 255u8;
+    let mut tt_m1 = 255u8;
+    if let Some(e) = global_tt.probe(key) {
+        if e.certainty == Certainty::Exact {
+            let lo = e.lower.div_euclid(100).max(-64);
+            let hi = (e.upper + 99).div_euclid(100).min(64);
+            if e.lower >= beta * 100 {
+                return lo;
+            }
+            if e.upper <= alpha * 100 {
+                return hi;
+            }
+            if e.lower == e.upper {
+                return (e.lower / 100).clamp(-64, 64);
+            }
+            if e.lower > -SCORE_INF && lo > alpha {
+                alpha = lo;
+            }
+            if e.upper < SCORE_INF && hi < beta {
+                beta = hi;
+            }
+            if alpha >= beta {
+                return alpha;
+            }
+        }
+        if e.has_move0 && e.move0.0 < 64 {
+            tt_m0 = e.move0.0;
+        }
+        if e.has_move1 && e.move1.0 < 64 {
+            tt_m1 = e.move1.0;
+        }
+    }
+
+    // Record `orig_alpha` STRICTLY AFTER TT/stability bound tightening!
+    let orig_alpha = alpha;
+
+    let odd_mask = odd_quadrant_mask(empty);
+    let mut list = [ScoredEndMove::default(); 32];
+    let mut n_moves = 0usize;
+    let mut rem = moves_bb;
+    while rem != 0 {
+        let sq = rem.trailing_zeros() as u8;
+        rem &= rem - 1;
+        let f = flips_bb(me, opp, sq);
+        if f == opp {
+            global_tt.store(
+                key,
+                Some(Move(sq)),
+                6400,
+                empties as u8,
+                Bound::Exact,
+                Certainty::Exact,
+                SEL_EXACT,
+                0,
+            );
+            return 64;
+        }
+        let sc = if sq == tt_m0 {
+            1 << 29
+        } else if sq == tt_m1 {
+            1 << 28
+        } else {
+            let n_me = opp ^ f;
+            let n_opp = me | (1u64 << sq) | f;
+            let opp_mob = weighted_mobility(n_me, n_opp);
+            let par = if ((odd_mask >> sq) & 1) != 0 { 16 } else { 0 };
+            (36 - opp_mob) * 1024 + par + SQ_PRIORITY[sq as usize]
+        };
+        list[n_moves] = ScoredEndMove {
+            sq,
+            flipped: f,
+            score: sc,
+        };
+        n_moves += 1;
+    }
+
+    let n_turn = turn.opp();
+    let mut best = -65;
+    let mut best_sq = list[0].sq;
+    for i in 0..n_moves {
+        let mut bi = i;
+        let mut bs = list[i].score;
+        for j in (i + 1)..n_moves {
+            if list[j].score > bs {
+                bs = list[j].score;
+                bi = j;
+            }
+        }
+        if bi != i {
+            list.swap(i, bi);
+        }
+        let mv = list[i];
+        *nodes += 1;
+        let n_me = opp ^ mv.flipped;
+        let n_opp = me | (1u64 << mv.sq) | mv.flipped;
+        let n_emp = empty ^ (1u64 << mv.sq);
+        let sc = if i == 0 {
+            -solve_global_pvs(
+                n_me, n_opp, n_emp, empties - 1, n_turn, -beta, -alpha, false, nodes, aborted,
+                should_stop, local_tt, global_tt,
+            )
+        } else {
+            let ps = -solve_global_nws(
+                n_me, n_opp, n_emp, empties - 1, n_turn, -alpha - 1, false, nodes, aborted,
+                should_stop, local_tt, global_tt,
+            );
+            if !*aborted && ps > alpha && ps < beta {
+                -solve_global_pvs(
+                    n_me, n_opp, n_emp, empties - 1, n_turn, -beta, -alpha, false, nodes, aborted,
+                    should_stop, local_tt, global_tt,
+                )
+            } else {
+                ps
+            }
+        };
+        if *aborted {
+            return 0;
+        }
+        if sc > best {
+            best = sc;
+            best_sq = mv.sq;
+            if best >= beta {
+                let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
+                global_tt.store(
+                    key,
+                    Some(Move(best_sq)),
+                    best * 100,
+                    empties as u8,
+                    Bound::Lower,
+                    Certainty::Exact,
+                    SEL_EXACT,
+                    cost,
+                );
+                return best;
+            }
+            if best > alpha {
+                alpha = best;
+            }
+        }
+    }
+
+    let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
+    if best > orig_alpha {
+        global_tt.store(
+            key,
+            Some(Move(best_sq)),
+            best * 100,
+            empties as u8,
+            Bound::Exact,
+            Certainty::Exact,
+            SEL_EXACT,
+            cost,
+        );
+    } else {
+        global_tt.store(
+            key,
+            None,
+            best * 100,
+            empties as u8,
+            Bound::Upper,
+            Certainty::Exact,
+            SEL_EXACT,
+            cost,
+        );
+    }
+    best
+}
+
+/// Public entry point for fast exact endgame solving backed by the shared Global TT (`empties <= 15`).
+/// Returns mathematically exact (or sound fail-low/fail-high) score in centi-discs (`[-6400, +6400]`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn solve_endgame_exact_tt(
+    me: u64,
+    opp: u64,
+    turn: Side,
+    alpha_centi: Score,
+    beta_centi: Score,
+    global_tt: &TranspositionTable<Othello>,
+    nodes: &mut u64,
+    aborted: &mut bool,
+    should_stop: &mut dyn FnMut(u64) -> bool,
+) -> Score {
+    let empty = !(me | opp);
+    let empties = empty.count_ones();
+    if empties == 0 {
+        return final_score_centi(me, opp);
+    }
+
+    let a_d = alpha_centi.div_euclid(100).clamp(-65, 64);
+    let b_d = (beta_centi + 99).div_euclid(100).clamp(-64, 65);
+    let is_nws = b_d <= a_d + 1 || (b_d == a_d + 2 && (a_d & 1) == 0);
+
+    let sc = if is_nws && empties <= 6 {
+        solve_shallow_nws(me, opp, empty, empties, a_d, false, nodes)
+    } else {
+        LOCAL_TT.with(|cell| {
+            let mut local_tt = cell.borrow_mut();
+            if is_nws {
+                if empties >= GLOBAL_TT_MIN_E {
+                    solve_global_nws(
+                        me,
+                        opp,
+                        empty,
+                        empties,
+                        turn,
+                        a_d,
+                        false,
+                        nodes,
+                        aborted,
+                        should_stop,
+                        &mut local_tt,
+                        global_tt,
+                    )
+                } else {
+                    solve_local_nws(me, opp, empty, empties, a_d, false, nodes, &mut local_tt)
+                }
+            } else if empties >= GLOBAL_TT_MIN_E {
+                solve_global_pvs(
+                    me,
+                    opp,
+                    empty,
+                    empties,
+                    turn,
+                    a_d,
+                    b_d,
+                    false,
+                    nodes,
+                    aborted,
+                    should_stop,
+                    &mut local_tt,
+                    global_tt,
+                )
+            } else {
+                solve_local_pvs(me, opp, empty, empties, a_d, b_d, false, nodes, &mut local_tt)
+            }
+        })
+    };
+    sc * 100
+}
+
+/// Standalone fast exact endgame solving (`empties <= 12`, local TT only).
 /// Returns mathematically exact (or sound fail-low/fail-high) score in centi-discs (`[-6400, +6400]`).
 #[inline]
 pub fn solve_endgame_exact(
@@ -1090,5 +1830,257 @@ mod tests {
             }
         }
         assert!(tested >= 40, "expected >= 40 random endgame positions");
+    }
+
+    #[test]
+    fn global_tt_endgame_solver_matches_reference_and_respects_abort() {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1402);
+        let tt = TranspositionTable::<Othello>::with_capacity(65_536);
+        let mut tested = 0usize;
+        for _ in 0..400 {
+            let mut me = (1u64 << 28) | (1u64 << 35);
+            let mut opp = (1u64 << 27) | (1u64 << 36);
+            let mut turn = Side::Black;
+            let target_empties = rng.gen_range(9..=11);
+            while (!(me | opp)).count_ones() > target_empties {
+                let m = legal_moves_bb(me, opp);
+                if m == 0 {
+                    if legal_moves_bb(opp, me) == 0 {
+                        break;
+                    }
+                    core::mem::swap(&mut me, &mut opp);
+                    turn = turn.opp();
+                    continue;
+                }
+                let cnt = m.count_ones();
+                let pick = rng.gen_range(0..cnt);
+                let mut rem = m;
+                for _ in 0..pick {
+                    rem &= rem - 1;
+                }
+                let sq = rem.trailing_zeros() as u8;
+                let f = flips_bb(me, opp, sq);
+                let nme = opp ^ f;
+                let nopp = me | (1u64 << sq) | f;
+                me = nme;
+                opp = nopp;
+                turn = turn.opp();
+            }
+            let e = (!(me | opp)).count_ones();
+            if !(9..=11).contains(&e) {
+                continue;
+            }
+            let mut n_ref = 0u64;
+            let ref_sc = solve_endgame_exact(me, opp, -6400, 6400, &mut n_ref);
+
+            let mut n_g = 0u64;
+            let mut aborted = false;
+            let mut never_stop = |_: u64| false;
+            let got_sc = solve_endgame_exact_tt(
+                me, opp, turn, -6400, 6400, &tt, &mut n_g, &mut aborted, &mut never_stop,
+            );
+            assert!(!aborted);
+            assert_eq!(got_sc, ref_sc, "Global-TT full-window mismatch on e={e}");
+
+            // NWS fail-high & fail-low soundness against Global TT (warm!)
+            let mut n_hi = 0u64;
+            let mut ab_hi = false;
+            let hi_sc = solve_endgame_exact_tt(
+                me, opp, turn, ref_sc - 1, ref_sc, &tt, &mut n_hi, &mut ab_hi, &mut never_stop,
+            );
+            assert!(!ab_hi && hi_sc >= ref_sc, "Global-TT NWS fail-high violated: {hi_sc} < {ref_sc}");
+
+            let mut n_lo = 0u64;
+            let mut ab_lo = false;
+            let lo_sc = solve_endgame_exact_tt(
+                me, opp, turn, ref_sc, ref_sc + 1, &tt, &mut n_lo, &mut ab_lo, &mut never_stop,
+            );
+            assert!(!ab_lo && lo_sc <= ref_sc, "Global-TT NWS fail-low violated: {lo_sc} > {ref_sc}");
+
+            // Abort safety on e == 11: immediate abort must set `aborted = true` and not poison TT!
+            if e == 11 {
+                let tt_fresh = TranspositionTable::<Othello>::with_capacity(4096);
+                let mut n_ab = 0u64;
+                let mut ab = false;
+                let mut stop_now = |_: u64| true;
+                let _ = solve_endgame_exact_tt(
+                    me, opp, turn, -6400, 6400, &tt_fresh, &mut n_ab, &mut ab, &mut stop_now,
+                );
+                assert!(ab, "expected immediate abort at e=11");
+                assert!(
+                    tt_fresh.probe(hash_planes(me, opp, turn)).is_none(),
+                    "aborted Global-TT leaf must never store partial bounds"
+                );
+            }
+
+            tested += 1;
+            if tested >= 30 {
+                break;
+            }
+        }
+        assert!(tested >= 20, "expected >= 20 Global-TT random endgame tests");
+    }
+
+    #[test]
+    fn ybwc_warm_interrupt_and_etc_envelope_regressions() {
+        use crate::board::{Othello, OthelloState, Side};
+        use crate::format::decode_pattern;
+        use gamecore::{AlphaBetaEngine, Certainty, Game, SearchBudget};
+
+        let wpath = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../weights/pattern.bin");
+        if !wpath.exists() {
+            return;
+        }
+        let eval = decode_pattern(&std::fs::read(&wpath).unwrap()).unwrap();
+        let parse_pos = |s: &str, turn: Side| -> OthelloState {
+            let mut black = 0u64;
+            let mut white = 0u64;
+            for (i, ch) in s.chars().enumerate() {
+                match ch {
+                    'X' => black |= 1u64 << i,
+                    'O' => white |= 1u64 << i,
+                    _ => {}
+                }
+            }
+            OthelloState { black, white, turn }
+        };
+
+        // 1. Warm + 500-node interrupt + cached follow-up on both 14-empty witness/abort cases
+        let cases: [(&str, Score, &[&str]); 2] = [
+            (
+                "---OOX--O-OOO---OOOXOXX-OXXXOOXXOXXXXOO-OXXXOOOOOXXXXOX-OXOOOO--",
+                0,
+                &["f2", "h5"],
+            ),
+            (
+                "--OOOOO-X-OOOO--XXXXOOOOXXXOXOXX-XOXXOO-OXXXXOOO-XXOOO---XOOOO--",
+                -200,
+                &["h5"],
+            ),
+        ];
+        for (board_str, exp_score, opt_moves) in cases {
+            let pos = parse_pos(board_str, Side::Black);
+            for threads in [1usize, 4, 8] {
+                for _ in 0..4 {
+                    let mut ab = AlphaBetaEngine::<Othello>::new(8).with_mpc(false);
+                    let _ = ab.search_parallel(&pos, SearchBudget::depth(4), &eval, threads);
+                    let _ = ab.search_parallel(&pos, SearchBudget::depth(7), &eval, threads);
+                    let _ = ab.search_parallel(
+                        &pos,
+                        SearchBudget {
+                            max_depth: Some(14),
+                            max_nodes: Some(500),
+                            ..SearchBudget::depth(14)
+                        },
+                        &eval,
+                        threads,
+                    );
+                    let full = ab.search_parallel(&pos, SearchBudget::depth(14), &eval, threads);
+                    assert_eq!(full.certainty, Certainty::Exact, "full not Exact ({threads}T)");
+                    assert_eq!(full.score, exp_score, "full score wrong ({threads}T)");
+                    assert!(
+                        opt_moves.contains(&full.best_action.to_algebraic().as_str()),
+                        "full witness wrong ({threads}T): got {}",
+                        full.best_action
+                    );
+                    let cached = ab.search_parallel(&pos, SearchBudget::depth(2), &eval, threads);
+                    assert_eq!(cached.certainty, Certainty::Exact, "cached not Exact ({threads}T)");
+                    assert_eq!(cached.score, exp_score, "cached score wrong ({threads}T)");
+                    assert!(
+                        opt_moves.contains(&cached.best_action.to_algebraic().as_str()),
+                        "cached witness wrong ({threads}T): got {}",
+                        cached.best_action
+                    );
+                }
+            }
+        }
+
+        // 2. ETC upper-bound envelope preservation on 14-empty board (exact +24, unique a8)
+        let pos90 = parse_pos(
+            "-XX-OO--O-XX-OOOOOOXXXXXOOOOXX---OXXOXO-XOOXOOXOO-OOXXXX-XXXXX--",
+            Side::Black,
+        );
+        let child_a8 = Othello::apply(&pos90, Move::parse("a8").unwrap());
+        let mut ab_child = AlphaBetaEngine::<Othello>::new(16).with_mpc(false);
+        let rc = ab_child.search_parallel(&child_a8, SearchBudget::depth(13), &eval, 4);
+        assert_eq!((rc.certainty, rc.score, rc.best_action.to_algebraic().as_str()), (Certainty::Exact, -2400, "d1"));
+        for threads in [4usize, 8] {
+            for _ in 0..20 {
+                let mut ab = AlphaBetaEngine::<Othello>::new(16).with_mpc(false);
+                let r = ab.search_parallel(&pos90, SearchBudget::depth(14), &eval, threads);
+                assert_eq!(r.certainty, Certainty::Exact);
+                assert_eq!(r.score, 2400, "board90 score wrong ({threads}T)");
+                assert_eq!(r.best_action.to_algebraic(), "a8");
+            }
+        }
+    }
+
+    #[test]
+    fn ybwc_14e_exact_audit_matches_1t_oracle() {
+        use crate::board::Othello;
+        use crate::format::decode_pattern;
+        use crate::xot::generate_xot_openings;
+        use gamecore::{ActionBuf, AlphaBetaEngine, Certainty, Game, SearchBudget};
+
+        let wpath = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../weights/pattern.bin");
+        if !wpath.exists() {
+            return;
+        }
+        let bytes = std::fs::read(&wpath).expect("read weights");
+        let eval = decode_pattern(&bytes).expect("decode pattern");
+
+        let openings = generate_xot_openings(96, 2026);
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x14E0_2026);
+        let mut buf = ActionBuf::new();
+        let mut boards = Vec::new();
+        for op in openings {
+            let mut s = op;
+            while s.empty_count() > 14 && Othello::terminal(&s).is_none() {
+                Othello::legal_actions(&s, &mut buf);
+                let acts = buf.as_slice();
+                if acts.is_empty() {
+                    break;
+                }
+                let mv = acts[rng.gen_range(0..acts.len())];
+                s = Othello::apply(&s, mv);
+            }
+            if s.empty_count() == 14 && Othello::terminal(&s).is_none() {
+                boards.push(s);
+            }
+        }
+        assert!(boards.len() >= 40);
+
+        for (i, &pos) in boards.iter().enumerate() {
+            let mut ab1 = AlphaBetaEngine::<Othello>::new(16).with_mpc(true);
+            let r1 = ab1.search(&pos, SearchBudget::depth(14), &eval);
+            assert_eq!(r1.certainty, Certainty::Exact, "1T not exact on #{i}");
+
+            for threads in [4usize, 8usize] {
+                for mpc in [true, false] {
+                    let mut abp = AlphaBetaEngine::<Othello>::new(16).with_mpc(mpc);
+                    let rp = abp.search_parallel(&pos, SearchBudget::depth(14), &eval, threads);
+                    assert_eq!(rp.certainty, Certainty::Exact, "{threads}T mpc={mpc} not exact on #{i}");
+                    if rp.score != r1.score {
+                        panic!(
+                            "SCORE MISMATCH #{i} ({threads}T mpc={mpc}): 1T={} ({}) vs {threads}T={} ({}) board={}",
+                            r1.score, r1.best_action, rp.score, rp.best_action, pos.to_edax_string()
+                        );
+                    }
+                    let nxt = Othello::apply(&pos, rp.best_action);
+                    let sign = if nxt.turn == pos.turn { 1 } else { -1 };
+                    let mut n_chk = 0u64;
+                    let (nme, nopp) = nxt.me_opp();
+                    let child_true = sign * solve_endgame_exact(nme, nopp, -6400, 6400, &mut n_chk);
+                    if child_true != r1.score {
+                        panic!(
+                            "WITNESS MISMATCH #{i} ({threads}T mpc={mpc}): score={} but chosen {} has true={child_true} (1T={} {}) board={}",
+                            rp.score, rp.best_action, r1.score, r1.best_action, pos.to_edax_string()
+                        );
+                    }
+                }
+            }
+        }
     }
 }

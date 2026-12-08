@@ -1,6 +1,6 @@
 use crate::board::{Move, Othello, OthelloState, legal_moves_bb, solve_tiny_empties};
 use crate::heuristic::HeuristicEval;
-use gamecore::{Evaluator, Score};
+use gamecore::{Evaluator, Score, TranspositionTable};
 
 /// Pure-Rust compact SE-ResNet (Policy + Value heads), zero external ML runtime deps.
 ///
@@ -264,7 +264,11 @@ impl Evaluator<Othello> for ResNetEval {
         _depth: u8,
         alpha: Score,
         beta: Score,
+        _tt: &TranspositionTable<Othello>,
+        _can_split: bool,
         nodes: &mut u64,
+        _aborted: &mut bool,
+        _should_stop: &mut dyn FnMut(u64) -> bool,
     ) -> Option<Score> {
         if state.empty_count() <= 4 {
             let (me, opp) = state.me_opp();

@@ -3,11 +3,11 @@ use crate::board::{
     odd_quadrant_mask, transform_sq, transpose,
 };
 use crate::endgame::{
-    corner_stability, potential_mobility, solve_endgame_exact, stability_bounds_windowed,
+    corner_stability, potential_mobility, solve_endgame_exact_tt, stability_bounds_windowed,
     weighted_mobility,
 };
 use crate::heuristic::HeuristicEval;
-use gamecore::{Evaluator, MpcParams, Score};
+use gamecore::{Evaluator, MpcParams, Score, TranspositionTable};
 use std::sync::OnceLock;
 
 /// Parity-stratified 30-stage manifold (`stage = 2*(ply/4) + (ply%2)`):
@@ -1906,47 +1906,21 @@ impl PatternEval {
         }
         (best, all_exact)
     }
-    /// Ultra-fast pure-linear leaf evaluation directly from incremental `f` (zero NNUE gathers,
-    /// used strictly for shallow move-ordering probes to keep L3/L2 cache hot for exact endgame!).
+    /// Differential pure-linear depth-1 shallow move-ordering kernel: updates ONLY the ~15 changed
+    /// pattern linear weights per leaf via `diff_lin_only` (3.3x fewer L3 lookups than full scan,
+    /// zero NNUE gathers, bit-for-bit identical linear scores!).
     #[inline(always)]
-    fn eval_0_bt_linear(
+    #[allow(clippy::too_many_arguments)]
+    fn eval_1_bt_linear_cached(
         &self,
         me: u64,
         opp: u64,
         is_black: bool,
         ply: u16,
         f: &BtVec,
-        bt: &BtTables,
-    ) -> (Score, bool) {
-        let my_m = legal_moves_bb(me, opp);
-        let opp_m = legal_moves_bb(opp, me);
-        if my_m == 0 && opp_m == 0 {
-            return (final_score_centi(me, opp), true);
-        }
-        let stage = self.stage_for_ply(ply);
-        let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
-        let tail = &self.stage_tails[stage];
-        let v = if is_black { *f } else { bt_swap_color(f, bt) };
-        let offs = &bt.inst_offsets;
-        let mm = (my_m.count_ones() as usize).min(MOB_BINS - 1);
-        let om = (opp_m.count_ones() as usize).min(MOB_BINS - 1);
-        let mut acc: i32 = tail[0] as i32
-            + tail[1 + mm] as i32
-            + tail[1 + MOB_BINS + om] as i32;
-        for i in 0..NUM_INSTANCES {
-            acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
-        }
-        (quantize_leaf_disc(acc), false)
-    }
-
-    #[inline]
-    fn eval_1_bt_linear(
-        &self,
-        me: u64,
-        opp: u64,
-        is_black: bool,
-        ply: u16,
-        f: &BtVec,
+        base_v: &BtVec,
+        base_lin: i32,
+        leaf_stage: usize,
         alpha: Score,
         beta: Score,
         nodes: &mut u64,
@@ -1961,6 +1935,11 @@ impl PatternEval {
             let (s, ex) = self.eval_1_bt_linear(opp, me, !is_black, ply, f, -beta, -alpha, nodes, bt);
             return (-s, ex);
         }
+        let child_is_black = !is_black;
+        let w = &self.weights_bt[leaf_stage * PATTERN_TABLE_STRIDE..(leaf_stage + 1) * PATTERN_TABLE_STRIDE];
+        let tail = &self.stage_tails[leaf_stage];
+        let base_bias = tail[0] as i32;
+
         const CORNERS: u64 = 0x8100_0000_0000_0081;
         let mut best = -6500;
         let mut all_exact = true;
@@ -1974,14 +1953,27 @@ impl PatternEval {
                 }
                 let f_child = bt_apply_move(f, is_black, sq, fl, bt);
                 *nodes += 1;
-                let (s, ex) = self.eval_0_bt_linear(
-                    opp ^ fl,
-                    me | (1u64 << sq) | fl,
-                    !is_black,
-                    ply + 1,
-                    &f_child,
-                    bt,
-                );
+                let c_me = opp ^ fl;
+                let c_opp = me | (1u64 << sq) | fl;
+                let my_m = legal_moves_bb(c_me, c_opp);
+                let opp_m = legal_moves_bb(c_opp, c_me);
+                let (s, ex) = if my_m == 0 && opp_m == 0 {
+                    (final_score_centi(c_me, c_opp), true)
+                } else {
+                    let v_child = if child_is_black {
+                        f_child
+                    } else {
+                        bt_swap_color(&f_child, bt)
+                    };
+                    let mm = (my_m.count_ones() as usize).min(MOB_BINS - 1);
+                    let om = (opp_m.count_ones() as usize).min(MOB_BINS - 1);
+                    let c_lin = NnueResidual::diff_lin_only(base_lin, base_v, &v_child, w, bt);
+                    let lin_total = base_bias
+                        + c_lin
+                        + tail[1 + mm] as i32
+                        + tail[1 + MOB_BINS + om] as i32;
+                    (quantize_leaf_disc(lin_total), false)
+                };
                 let sc = -s;
                 if sc >= beta {
                     return (sc, ex);
@@ -1997,6 +1989,29 @@ impl PatternEval {
         (best, all_exact)
     }
 
+    #[inline]
+    fn eval_1_bt_linear(
+        &self,
+        me: u64,
+        opp: u64,
+        is_black: bool,
+        ply: u16,
+        f: &BtVec,
+        alpha: Score,
+        beta: Score,
+        nodes: &mut u64,
+        bt: &BtTables,
+    ) -> (Score, bool) {
+        let child_is_black = !is_black;
+        let base_v = if child_is_black { *f } else { bt_swap_color(f, bt) };
+        let leaf_stage = self.stage_for_ply(ply + 1);
+        let base_lin = self.accumulate_lin_bt(leaf_stage, &base_v, bt);
+        self.eval_1_bt_linear_cached(
+            me, opp, is_black, ply, f, &base_v, base_lin, leaf_stage, alpha, beta, nodes, bt,
+        )
+    }
+
+    /// Differential 2-ply pure-linear move-ordering kernel (`lin0 -> lin1 -> lin2`, 3.3x fewer L3 lookups!).
     #[inline]
     fn eval_2_bt_linear(
         &self,
@@ -2019,6 +2034,11 @@ impl PatternEval {
             let (s, ex) = self.eval_2_bt_linear(opp, me, !is_black, ply, f, -beta, -alpha, nodes, bt);
             return (-s, ex);
         }
+        let leaf_stage = self.stage_for_ply(ply + 2);
+        let w = &self.weights_bt[leaf_stage * PATTERN_TABLE_STRIDE..(leaf_stage + 1) * PATTERN_TABLE_STRIDE];
+        let v0 = if is_black { *f } else { bt_swap_color(f, bt) };
+        let lin0 = self.accumulate_lin_bt(leaf_stage, &v0, bt);
+
         const CORNERS: u64 = 0x8100_0000_0000_0081;
         let mut best = -6500;
         let mut all_exact = true;
@@ -2030,14 +2050,19 @@ impl PatternEval {
                 if fl == opp {
                     return (6400, true);
                 }
-                let f_child = bt_apply_move(f, is_black, sq, fl, bt);
+                let f1 = bt_apply_move(f, is_black, sq, fl, bt);
+                let v1 = if is_black { f1 } else { bt_swap_color(&f1, bt) };
+                let lin1 = NnueResidual::diff_lin_only(lin0, &v0, &v1, w, bt);
                 *nodes += 1;
-                let (s, ex) = self.eval_1_bt_linear(
+                let (s, ex) = self.eval_1_bt_linear_cached(
                     opp ^ fl,
                     me | (1u64 << sq) | fl,
                     !is_black,
                     ply + 1,
-                    &f_child,
+                    &f1,
+                    &v1,
+                    lin1,
+                    leaf_stage,
                     -beta,
                     -alpha,
                     nodes,
@@ -2226,12 +2251,28 @@ impl Evaluator<Othello> for PatternEval {
         depth: u8,
         alpha: Score,
         beta: Score,
+        tt: &TranspositionTable<Othello>,
+        can_split: bool,
         nodes: &mut u64,
+        aborted: &mut bool,
+        should_stop: &mut dyn FnMut(u64) -> bool,
     ) -> Option<Score> {
         let e = state.empty_count();
-        if e <= 6 || (e <= 12 && (depth as u32) >= e) {
+        let is_nws = beta - alpha <= 100 || (beta - alpha <= 200 && (alpha.div_euclid(100) & 1) == 0);
+        let max_e = if !is_nws || can_split { 12 } else { 15 };
+        if e <= 6 || (e <= max_e && (depth as u32) >= e) {
             let (me, opp) = state.me_opp();
-            Some(solve_endgame_exact(me, opp, alpha, beta, nodes))
+            Some(solve_endgame_exact_tt(
+                me,
+                opp,
+                state.turn,
+                alpha,
+                beta,
+                tt,
+                nodes,
+                aborted,
+                should_stop,
+            ))
         } else {
             None
         }

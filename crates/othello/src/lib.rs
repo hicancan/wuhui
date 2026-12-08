@@ -13,8 +13,8 @@ pub use board::{
     stable_discs_mask, transform_bb, transform_sq, transpose,
 };
 pub use endgame::{
-    corner_stability, potential_mobility, solve_endgame_exact, stability_bounds_windowed,
-    weighted_mobility,
+    corner_stability, potential_mobility, solve_endgame_exact, solve_endgame_exact_tt,
+    stability_bounds_windowed, weighted_mobility,
 };
 pub use format::{
     FORMAT_VERSION, FormatError, KIND_PATTERN_NNUE_V3, KIND_PATTERN_NNUE_V4, KIND_PATTERN_V2,

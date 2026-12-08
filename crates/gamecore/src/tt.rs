@@ -276,8 +276,20 @@ impl<G: Game> TranspositionTable<G> {
             Bound::Lower | Bound::None => SCORE_INF,
         };
 
-        let mut victim_idx = 0usize;
-        let mut victim_prio = i32::MAX;
+        let new_prio = if new_exact { 1024 } else { 0 }
+            + (depth as i32) * 16
+            + (eff_sel as i32) * 4
+            + (cost as i32)
+            + if new_lo == new_hi { 2 } else { 0 };
+
+        // 3+1 Hybrid 4-way replacement within one 64-byte cache line:
+        // - Slots 0..3: depth/cost-protected 3-way associative cache (immune to shallow flood)
+        // - Slot 3: always-replace recency slot (captures shallow transpositions + demoted victims)
+        let mut prot_victim_idx = 0usize;
+        let mut prot_victim_prio = i32::MAX;
+        let mut prot_victim_tm = 0u64;
+        let mut prot_victim_d = 0u64;
+        let mut slot3_prio = i32::MIN;
 
         for (i, slot) in bucket.slots.iter().enumerate() {
             let old_tm = slot.tag_meta.load(Ordering::Relaxed);
@@ -407,17 +419,34 @@ impl<G: Game> TranspositionTable<G> {
                 + (old_sel as i32) * 4
                 + (old_cost as i32)
                 + if old_lo == old_hi { 2 } else { 0 };
-            if prio < victim_prio {
-                victim_prio = prio;
-                victim_idx = i;
+            if i < 3 {
+                if prio < prot_victim_prio {
+                    prot_victim_prio = prio;
+                    prot_victim_idx = i;
+                    prot_victim_tm = old_tm;
+                    prot_victim_d = old_d;
+                }
+            } else {
+                slot3_prio = prio;
             }
         }
 
-        let target = &bucket.slots[victim_idx];
         let d = Self::pack_data(new_lo, new_hi, new_m, NO_MOVE_U8, key);
         let m32 = Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost);
-        target.data.store(d, Ordering::Relaxed);
-        target.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
+        let tm = Self::pack_tag_meta(key, d, m32);
+        if new_prio >= prot_victim_prio {
+            if prot_victim_prio > slot3_prio {
+                bucket.slots[3].data.store(prot_victim_d, Ordering::Relaxed);
+                bucket.slots[3].tag_meta.store(prot_victim_tm, Ordering::Relaxed);
+            }
+            let target = &bucket.slots[prot_victim_idx];
+            target.data.store(d, Ordering::Relaxed);
+            target.tag_meta.store(tm, Ordering::Relaxed);
+        } else {
+            let target = &bucket.slots[3];
+            target.data.store(d, Ordering::Relaxed);
+            target.tag_meta.store(tm, Ordering::Relaxed);
+        }
     }
 }
 
@@ -488,5 +517,30 @@ mod tests {
         assert_eq!(e5.upper, 0);
         assert_eq!(e5.move0, 14, "weaker lower bound must never hijack m0 witness");
         assert!(e5.has_move1 && e5.move1 == 5);
+
+        // 3. 3+1 Hybrid replacement: shallow flood in the same bucket MUST NEVER evict 3 deep exact proofs!
+        let base_bucket = 0x42u64;
+        let k_deep = [
+            base_bucket | (1u64 << 20),
+            base_bucket | (2u64 << 20),
+            base_bucket | (3u64 << 20),
+        ];
+        for (idx, &kd) in k_deep.iter().enumerate() {
+            tt.store(kd, Some(idx as u8), 200, 20, Bound::Exact, Certainty::Exact, SEL_EXACT, 15);
+        }
+        for s in 10u64..40u64 {
+            let ks = base_bucket | (s << 20);
+            tt.store(ks, Some(1), 0, 10, Bound::Lower, Certainty::Exact, SEL_EXACT, 2);
+        }
+        for &kd in &k_deep {
+            assert!(
+                tt.probe(kd).is_some(),
+                "3+1 TT replacement must protect deep exact entries from shallow eviction"
+            );
+        }
+        assert!(
+            tt.probe(base_bucket | (39u64 << 20)).is_some(),
+            "slot 3 recency slot must retain the most recent shallow entry"
+        );
     }
 }

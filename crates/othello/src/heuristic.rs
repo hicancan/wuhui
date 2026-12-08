@@ -1,6 +1,6 @@
 use crate::board::{Move, Othello, OthelloState, legal_moves_bb};
-use crate::endgame::{solve_endgame_exact, stability_bounds_windowed};
-use gamecore::{Evaluator, Score};
+use crate::endgame::{solve_endgame_exact_tt, stability_bounds_windowed};
+use gamecore::{Evaluator, Score, TranspositionTable};
 
 const CORNERS: u64 = 0x8100_0000_0000_0081;
 
@@ -128,12 +128,28 @@ impl Evaluator<Othello> for HeuristicEval {
         depth: u8,
         alpha: Score,
         beta: Score,
+        tt: &TranspositionTable<Othello>,
+        can_split: bool,
         nodes: &mut u64,
+        aborted: &mut bool,
+        should_stop: &mut dyn FnMut(u64) -> bool,
     ) -> Option<Score> {
         let e = state.empty_count();
-        if e <= 6 || (e <= 10 && (depth as u32) >= e) {
+        let is_nws = beta - alpha <= 100 || (beta - alpha <= 200 && (alpha.div_euclid(100) & 1) == 0);
+        let max_e = if !is_nws || can_split { 12 } else { 15 };
+        if e <= 6 || (e <= max_e && (depth as u32) >= e) {
             let (me, opp) = state.me_opp();
-            Some(solve_endgame_exact(me, opp, alpha, beta, nodes))
+            Some(solve_endgame_exact_tt(
+                me,
+                opp,
+                state.turn,
+                alpha,
+                beta,
+                tt,
+                nodes,
+                aborted,
+                should_stop,
+            ))
         } else {
             None
         }
