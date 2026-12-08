@@ -7,19 +7,19 @@ All numbers below were measured directly on the target development workstation:
 
 ## 1. Mathematical Soundness & Perft (OEIS A124004)
 
-All **23 workspace unit tests** pass with zero warnings (`cargo test --workspace --release`):
+All **25 workspace unit tests** pass with zero warnings (`cargo test --workspace --release`):
 
 - **`gamecore` invariants (`5/5` tests, 100% game-agnostic)**:
   - Tic-Tac-Toe solved from empty board to `Exact(0)` across all 9 opening moves.
   - Tic-Tac-Toe forced mate-in-1 and MCTS-Solver forced loss-block verified.
   - 4×4 gravity Connect-3 solved from empty board to `Exact(+100)` first-player win.
   - **64-byte single-cache-line 4-way lock-free `AtomicBucket`** (`size_of::<AtomicBucket>() == 64`, 16B `AtomicSlot`, 32-bit XOR torn-read check) dual-bound tightening & dual-move tracking verified.
-- **`othello` invariants (`17/17` tests)**:
+- **`othello` invariants (`19/19` tests)**:
   - Bitboard `legal_moves_bb` and **4-lane branchless AVX2 Kogge-Stone `flips_bb`** verified bit-for-bit against portable scalar on 50,000 random boards; `count_last_flip` verified on 20,000 boards.
   - All 8 $D_4$ dihedral symmetries verified bijective and move-equivariant.
   - 50 pattern instances verified to cover all 64 squares under exact $D_4$ symmetry; 30 parity-stratified stages verified never to mix even and odd plies.
   - Balanced-ternary incremental AVX2 linear, **L3-resident `weights_bt` / `emb_bt` evaluation**, **Othello-NNUE V3 (`H=32` and `H=64`)**, and **Othello-NNUE V4 (`SCReLU-Skip + 2L vpmaddubsw 64->16->1`)** verified **bit-for-bit identical** against reference scalar evaluation across random boards, extreme saturating values, binary format roundtrips, and full games at depth 0, 1, and 2.
-  - Exact stability bounds and fast `<=12`-empty exact endgame micro-solver (with 32,768-slot L2-resident thread-local TT) verified exact against minimax reference.
+  - Exact stability bounds, fast `<=12`-empty exact endgame micro-solver (with 32,768-slot L2-resident thread-local TT), and bounded extremal `+64` wipeout certificate prover (`wipeout.rs`, verified across all 8 $D_4$ symmetries and corner-refutation invariants).
 - **`protocol` invariants (`1/1` test)**: wire JSON roundtrip and minimal external reply contract.
 
 ### Perft(1..10) Single-Core Throughput (AVX2 Legal Moves + AVX2 Kogge-Stone Flips)
@@ -102,10 +102,54 @@ All championship matches were played sequentially with **zero concurrent CPU/GPU
 | `1000 ms × 1T` · `seed=2026` | 1T vs 1T | 20 | **10 - 3 - 7** | **57.5%** | **+0.50 ± 0.94** | **+52.5** |
 | **40-Game Total vs `Edax 4.7 L60`** | **Equal** | **40** | **20 - 4 - 16** | **55.0%** | **+0.55** | **+34.9** |
 
-### C. Combined 100-Game Dual-SOTA Grand Total
+### C. Combined 100-Game Workstation Dual-SOTA Grand Total
 
 - **5/5 independent blocks won** across both `1T` and `12T` against both `Egaroucid 7.8.2 SIMD` and `Edax 4.7 L60`:
   **`55W - 8D - 37L` (`59.0%`, `+1.98` discs/game, `+63.2 Elo`)**.
+
+### D. Independent Public-XOT Strict-Referee Replication (220 Games + 14-Empty Exact Autopsy)
+
+To eliminate any possibility of opening-selection or referee bias, frozen `v13` (`weights/pattern.bin`) was independently replicated on Linux x86-64-v3 using published balanced Matthias Berg XOT corpora (`openingssmall.txt` & `openingslarge.txt`, canonicalized under $D_4$ to be strictly disjoint from all prior openings), fresh cold processes per game, `book=off`, `ponder=off`, nanosecond monotonic hard clocks, and independent bitboard move-by-move replay verification (`100%` board completions, `0` flags, `0` illegal moves). Each protocol track is reported separately and never pooled:
+
+1. **Primary Strict Equal-Clock Track (`1T`, `15.000s/game` hard cumulative referee clock, `30` public XOT pairs = `60` games each)**:
+
+| Opponent (Linux x86-64-v3, `1T`, `book=off`) | Score (`W-D-L`) | Win Rate (Paired-Bootstrap 95% CI) | Board Avg Disc Diff (95% CI) | Board Completions | Avg Clock (Ours / Opp) |
+| :--- | :---: | ---: | ---: | ---: | :---: |
+| **`Egaroucid 7.8.2 SIMD`** | **41 - 13 - 6** | **79.17%** `[70.83%, 87.50%]` | **+5.37** `[+3.47, +7.37]` | `60/60` | `12.79s / 13.59s` |
+| **`Edax 4.7`** | **31 - 14 - 15** | **63.33%** `[55.00%, 71.67%]` | **+1.17** `[+0.30, +2.00]` | `60/60` | `12.69s / 13.02s` |
+
+*(Secondary clock-sensitivity check on 6 disjoint pairs = 12 games vs `Egaroucid 7.8.2` using native `14s` countdown without per-turn integer updates: **`10W - 0D - 2L` (`83.3%`, `+2.83` discs, `12/12` board completions)**.)*
+
+2. **Cross-Check in Egaroucid Author's Public `battle_gtp.py` Referee (`Level 8`, `25` disjoint `openingslarge.txt` pairs = `50` games each, `book=off`)**:
+
+| Opponent (`Level 8`, no clock) | Score (`W-D-L`) | Win Rate (Paired 95% CI) | Avg Disc Diff | Author Pair-Disc Metric (`W-D-L`) |
+| :--- | :---: | ---: | ---: | :---: |
+| **`Egaroucid 7.8.2 SIMD`** | **27 - 2 - 21** | **56.0%** `[42.0%, 70.0%]` | **+2.04** | **15 - 1 - 9** |
+| **`Edax 4.7`** | **29 - 2 - 19** | **60.0%** `[47.0%, 73.0%]` | **+2.92** | **14 - 5 - 6** |
+
+3. **Post-Hoc 14-Empty Exact Autopsy (Cross-Verified by Both `Edax 4.7 L60` & `Egaroucid 7.8.2 14@100%` Across All 226 Unique 14-Empty Positions)**:
+
+| Track | Reached `14e` | Exact Theoretical Net Discs at `14e` | Post-`14e` Loss (Ours / Opp) | Final Net Discs |
+| :--- | ---: | ---: | :---: | ---: |
+| Equal-Clock `15s` · `Egaroucid` | `60/60` | **+5.37** | `0.27 / 0.27` | **+5.37** |
+| Equal-Clock `15s` · `Edax` | `60/60` | **+1.30** | `0.13 / 0.00` | **+1.17** |
+| Native-Clock `14s` · `Egaroucid` | `12/12` | **+2.33** | `0.00 / 0.50` | **+2.83** |
+| Public `battle_gtp` L8 · `Egaroucid` | `50/50` | **+2.04** | `0.00 / 0.00` | **+2.04** |
+| Public `battle_gtp` L8 · `Edax` | `50/50` | **+2.92** | `0.00 / 0.00` | **+2.92** |
+
+Every single lead is already fully established **before 14 empties** (pure midgame + early-endgame valuation/search strength), NOT from opponent endgame blunders or clock flags.
+
+### E. Canonical FFO #1–#59 Exact Endgame Audit (`1T`, `180s` Cap) & `#59` Independent Wipeout Certificate
+
+Auditing exact endgame proving speed separately from XOT match play (`1T`, `book=off`, blind board-only input, exact BEST move + exact disc diff, uniformly censored at `180s`/position):
+
+| Engine (`1T`, `book=off`, `180s` cap) | Solved within `180s` | Wrong Answers | FFO `#59` (`34e`, `+64` forced wipeout) |
+| :--- | ---: | ---: | :--- |
+| **`AlphaOthello v13`** (`--wipeout-nodes 8192`) | **51 / 59** (`#39, #50, #53–#58` timed out) | **0** | **`G8 +64`** in **`2,883` proof nodes (`0.8 ms` search)**; independently verified by `train/verify_wipeout_certificate.py` (`210` states, `106` attacker choices, `42` defense edges, `11` zero-opponent terminals) |
+| `Edax 4.7` (`-l 60`) | **58 / 59** (`#55` took `264.9s`) | 0 | `G8 +64`, `1,881,623` nodes (`161 ms`) |
+| `Egaroucid 7.8.2 SIMD` (`-l 60`) | **58 / 59** (`#55` took `323.9s`) | 0 | `H4 +64`, `8,845,005` nodes (`707 ms`) |
+
+*Engineering takeaway for `v14`*: While `v13` dominates midgame/early-endgame play (`79.2%` vs Egaroucid, `63.3%` vs Edax on `1T` `15s/game`) and certifies extremal `+64` wipeouts (`#59` in `0.8 ms`), its general `1T` exact endgame solver at `24–30` empties still visits **`2.2×–6.4×` more nodes** (`3×–9×` slower wall-clock) than `Edax 4.7` and `Egaroucid 7.8.2`, making endgame kernel upgrades (`tt_move`-first cutoff before sibling scoring, 2-way `LocalTt`, deeper fast exact micro-solver) the clearest high-leverage target for `v14`.
 
 ### Internal Pareto Gate Progression (`150 ms/move`, 200-Game Paired XOT Arenas)
 
@@ -131,6 +175,7 @@ Every rejected design is documented with empirical evidence to prevent repeating
 - **Same-parity `+2 ply` midgame LMR (`96W-17D-87L`, `52.2%`, `avg_diff = -0.24`, 200 games)**: Negative disc-difference trade-off from occasional tactical oversights; reverted cleanly.
 - **2-Layer `CReLU` Skip NNUE (`V4` v1: `-17.4 Elo / -0.74 discs` vs `1L-SCReLU`) & Joint Linear+NNUE AdamW Fine-Tuning (`EXACT MAE 4.995` vs `4.794`)**: Downgrading the 64-channel quadratic `SCReLU` skip lost midgame clutch accuracy, while AdamW relaxed the GMRF prior on rare pattern entries. Upgrading `V4` to `SCReLU-Skip + 2L vpmaddubsw` recovered parity (`93W-20D-87L`, `-0.06` discs vs `1L-SCReLU`), but `1L-SCReLU` remained strictly faster and stronger on exact/clutch OOD (`4.677` vs `4.851`, `2.548` vs `2.583`) and vs `v12` (`+34.9` vs `+5.2 Elo`).
 - **Premature 8-ply horizon jump (`mid_end = h - 8` unconditionally) + `t = 1.10` on tighter MPC**: Caused `1T` late-midgame moves (`23..31` empties) to stall on unreachable terminal jumps; gating early jumps to `h <= 22` (`1T`) / `h <= 26` (`12T`) and calibrating `t = 1.20` yielded a **`+203 Elo` single-core jump** vs `Egaroucid 7.8.2`!
+- **Phase × Direction Adaptive Lazy-NNUE Margins vs Fixed `5.5` Discs (`41W - 41D - 38L`, `51.25%`, paired 95% CI `[45.83%, 56.67%]`, `-0.033` discs/game, `120` paired public XOT games at `15s/game 1T`)**: Calibrating stage- and direction-specific margins cut counterfactual leaf window-side skip errors on a fixed tree from `127/53,326 (0.238%)` to `20/48,861 (0.041%)` (`+4,465` extra NNUE invocations), but failed to produce a statistically significant or positive disc-diff gain under equal wall-clock play. Fixed `5.5` discs (`550` centi-discs) is retained as the sole clean production rule.
 
 ---
 

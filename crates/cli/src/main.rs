@@ -134,6 +134,40 @@ enum Cmd {
         #[arg(long, default_value_t = 1)]
         threads: usize,
     },
+    /// Standard Go Text Protocol (GTP v2) stdin/stdout engine mode for third-party referees.
+    Gtp {
+        #[arg(long, default_value = "pattern")]
+        engine: String,
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        #[arg(short = 't', long, default_value_t = 1)]
+        threads: usize,
+        #[arg(short = 'l', long)]
+        level: Option<u8>,
+        #[arg(long)]
+        time_ms: Option<u64>,
+        #[arg(long)]
+        game_time_sec: Option<f64>,
+        #[arg(long, default_value_t = 128)]
+        tt_mb: usize,
+    },
+    /// Solve a canonical `.obf` endgame benchmark suite (e.g. FFO #1-#59) with 100% exact verification.
+    SolveObf {
+        /// Optional node cap for the generic exact forced-wipeout (`+64`) certificate probe (0 disables).
+        #[arg(long, default_value_t = 0)]
+        wipeout_nodes: u64,
+        /// Optional output directory for independently replayable `+64` wipeout certificates.
+        #[arg(long)]
+        certificate_dir: Option<PathBuf>,
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        weights: PathBuf,
+        #[arg(short = 't', long, default_value_t = 12)]
+        threads: usize,
+        #[arg(long, default_value_t = 256)]
+        tt_mb: usize,
+    },
 }
 
 fn load_eval(kind: &str, weights: Option<&PathBuf>) -> Result<LoadedEval, String> {
@@ -762,6 +796,563 @@ fn cmd_edax_match(
     );
 }
 
+fn parse_gtp_color(tok: &str) -> Option<Side> {
+    match tok.to_ascii_lowercase().as_str() {
+        "b" | "black" | "x" => Some(Side::Black),
+        "w" | "white" | "o" => Some(Side::White),
+        _ => None,
+    }
+}
+
+fn allocate_gtp_budget_ms(rem_ms: f64, empties: u32, n_legal: usize, solved_exact: bool) -> u64 {
+    if n_legal <= 1 {
+        return 15;
+    }
+    let avail = (rem_ms - 120.0).max(25.0);
+    if solved_exact {
+        return (avail * 0.25).min(400.0).max(25.0) as u64;
+    }
+    if (21..=27).contains(&empties) {
+        return (avail * 0.46).min(3400.0).max(30.0) as u64;
+    }
+    let rem_my_moves = ((empties as f64 - 21.0).max(0.0) / 2.0 + 1.5).max(2.2);
+    (avail / rem_my_moves).min(avail * 0.30).max(25.0) as u64
+}
+
+fn level_search_spec(level: u8, empties: u32) -> (bool, SearchBudget) {
+    if level == 0 {
+        return (false, SearchBudget::depth(1));
+    }
+    if level <= 10 {
+        let d = if empties <= 2 * (level as u32) {
+            empties as u8
+        } else {
+            level
+        };
+        return (false, SearchBudget::depth(d));
+    }
+    if level >= 60 {
+        return (true, SearchBudget::depth((empties as u8).saturating_add(2)));
+    }
+    let exact_e: u32 = if level <= 18 {
+        21
+    } else if level <= 24 {
+        24
+    } else if level <= 29 {
+        27
+    } else if level <= 35 {
+        30
+    } else {
+        (level as u32).saturating_sub(3).min(60)
+    };
+    if empties <= exact_e {
+        (true, SearchBudget::depth(empties as u8))
+    } else if empties <= exact_e + 3 {
+        (
+            true,
+            SearchBudget::depth(empties as u8).with_max_selectivity_t(2.60),
+        )
+    } else if level >= 13 && empties <= exact_e + 6 {
+        (
+            true,
+            SearchBudget::depth(empties as u8).with_max_selectivity_t(1.60),
+        )
+    } else {
+        (true, SearchBudget::depth(level))
+    }
+}
+
+fn run_gtp_search(
+    ab: &mut AlphaBetaEngine<Othello>,
+    eval: &LoadedEval,
+    state: &OthelloState,
+    budget: SearchBudget,
+    threads: usize,
+) -> gamecore::SearchResult<Move> {
+    match eval {
+        LoadedEval::Pattern(p) => ab.search_parallel(state, budget, p.as_ref(), threads),
+        LoadedEval::Heuristic(h) => ab.search_parallel(state, budget, h, threads),
+        LoadedEval::ResNet(r) => ab.search(state, budget, r.as_ref()),
+    }
+}
+
+fn cmd_gtp(
+    engine: &str,
+    weights: Option<&PathBuf>,
+    threads: usize,
+    level: Option<u8>,
+    time_ms: Option<u64>,
+    game_time_sec: Option<f64>,
+    tt_mb: usize,
+) {
+    let default_weights = PathBuf::from("weights/pattern.bin");
+    let resolved_weights = weights.or_else(|| {
+        if engine == "pattern" && default_weights.exists() {
+            Some(&default_weights)
+        } else {
+            None
+        }
+    });
+    let eval = load_eval(engine, resolved_weights).expect("load gtp eval");
+    let mut ab = AlphaBetaEngine::<Othello>::new(tt_mb);
+    let mut state = OthelloState::INITIAL;
+    let mut history: Vec<OthelloState> = Vec::with_capacity(64);
+    let mut buf = ActionBuf::new();
+
+    let mut clock_active = game_time_sec.is_some();
+    let mut init_game_ms = game_time_sec.unwrap_or(0.0) * 1000.0;
+    let mut per_move_ms = time_ms;
+    let mut rem_ms = [init_game_ms, init_game_ms];
+    let mut solved_exact = [false, false];
+    let fixed_level = level.unwrap_or(21);
+
+    const COMMANDS: &[&str] = &[
+        "protocol_version",
+        "name",
+        "version",
+        "known_command",
+        "list_commands",
+        "boardsize",
+        "clear_board",
+        "komi",
+        "play",
+        "genmove",
+        "reg_genmove",
+        "undo",
+        "time_settings",
+        "time_left",
+        "final_score",
+        "showboard",
+        "quit",
+    ];
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+
+    let write_ok = |out: &mut BufWriter<std::io::StdoutLock<'_>>, id: &str, body: &str| {
+        if body.is_empty() {
+            let _ = write!(out, "={id}\n\n");
+        } else {
+            let _ = write!(out, "={id} {body}\n\n");
+        }
+        let _ = out.flush();
+    };
+    let write_err = |out: &mut BufWriter<std::io::StdoutLock<'_>>, id: &str, msg: &str| {
+        let _ = write!(out, "?{id} {msg}\n\n");
+        let _ = out.flush();
+    };
+
+    for raw in stdin.lock().lines().map_while(Result::ok) {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let first = match parts.next() {
+            Some(t) => t,
+            None => continue,
+        };
+        let (id, cmd) = if first.chars().all(|c| c.is_ascii_digit()) {
+            match parts.next() {
+                Some(c) => (first, c.to_ascii_lowercase()),
+                None => continue,
+            }
+        } else {
+            ("", first.to_ascii_lowercase())
+        };
+        let args: Vec<&str> = parts.collect();
+
+        match cmd.as_str() {
+            "protocol_version" => write_ok(&mut out, id, "2"),
+            "name" => write_ok(&mut out, id, "AlphaOthello"),
+            "version" => write_ok(&mut out, id, env!("CARGO_PKG_VERSION")),
+            "list_commands" => write_ok(&mut out, id, &COMMANDS.join("\n")),
+            "known_command" => {
+                let known = args
+                    .first()
+                    .is_some_and(|c| COMMANDS.contains(&c.to_ascii_lowercase().as_str()));
+                write_ok(&mut out, id, if known { "true" } else { "false" });
+            }
+            "boardsize" => {
+                if args.first().and_then(|s| s.parse::<u32>().ok()) == Some(8) {
+                    state = OthelloState::INITIAL;
+                    history.clear();
+                    ab.clear_tt();
+                    rem_ms = [init_game_ms, init_game_ms];
+                    solved_exact = [false, false];
+                    write_ok(&mut out, id, "");
+                } else {
+                    write_err(&mut out, id, "unacceptable size");
+                }
+            }
+            "komi" => write_ok(&mut out, id, ""),
+            "clear_board" => {
+                state = OthelloState::INITIAL;
+                history.clear();
+                ab.clear_tt();
+                rem_ms = [init_game_ms, init_game_ms];
+                solved_exact = [false, false];
+                write_ok(&mut out, id, "");
+            }
+            "undo" => {
+                if let Some(prev) = history.pop() {
+                    state = prev;
+                    write_ok(&mut out, id, "");
+                } else {
+                    write_err(&mut out, id, "cannot undo");
+                }
+            }
+            "time_settings" => {
+                if args.len() >= 3
+                    && let (Ok(main_s), Ok(byo_s), Ok(stones)) = (
+                        args[0].parse::<f64>(),
+                        args[1].parse::<f64>(),
+                        args[2].parse::<u32>(),
+                    )
+                {
+                    if main_s > 0.0 && byo_s == 0.0 {
+                        clock_active = true;
+                        init_game_ms = main_s * 1000.0;
+                        rem_ms = [init_game_ms, init_game_ms];
+                        solved_exact = [false, false];
+                        per_move_ms = None;
+                    } else if main_s == 0.0 && byo_s > 0.0 {
+                        clock_active = false;
+                        per_move_ms = Some(((byo_s * 1000.0) / (stones.max(1) as f64)).max(10.0) as u64);
+                    }
+                    write_ok(&mut out, id, "");
+                } else {
+                    write_err(&mut out, id, "invalid time_settings");
+                }
+            }
+            "time_left" => {
+                if args.len() >= 2
+                    && let (Some(side), Ok(sec)) = (parse_gtp_color(args[0]), args[1].parse::<f64>())
+                {
+                    let idx = usize::from(side == Side::White);
+                    clock_active = true;
+                    rem_ms[idx] = (sec * 1000.0).max(20.0);
+                    write_ok(&mut out, id, "");
+                } else {
+                    write_err(&mut out, id, "invalid time_left");
+                }
+            }
+            "play" => {
+                if args.len() < 2 {
+                    write_err(&mut out, id, "missing arguments");
+                    continue;
+                }
+                let Some(side) = parse_gtp_color(args[0]) else {
+                    write_err(&mut out, id, "invalid color");
+                    continue;
+                };
+                let mv_tok = args[1].to_ascii_lowercase();
+                let mv = if mv_tok == "pass" || mv_tok == "ps" {
+                    Move::PASS
+                } else if let Some(m) = Move::parse(&mv_tok) {
+                    m
+                } else {
+                    write_err(&mut out, id, "invalid move");
+                    continue;
+                };
+                if state.turn != side && state.legal_mask() == 0 && !state.is_terminal() {
+                    history.push(state);
+                    state = Othello::apply(&state, Move::PASS);
+                }
+                if mv.is_pass() {
+                    if state.turn == side && state.legal_mask() == 0 && !state.is_terminal() {
+                        history.push(state);
+                        state = Othello::apply(&state, Move::PASS);
+                    }
+                    write_ok(&mut out, id, "");
+                } else if state.turn == side && state.is_legal(mv) {
+                    history.push(state);
+                    state = Othello::apply(&state, mv);
+                    write_ok(&mut out, id, "");
+                } else {
+                    write_err(&mut out, id, "illegal move");
+                }
+            }
+            "genmove" | "reg_genmove" => {
+                let commit = cmd == "genmove";
+                let side = match args.first().and_then(|t| parse_gtp_color(t)) {
+                    Some(s) => s,
+                    None => state.turn,
+                };
+                if state.turn != side && state.legal_mask() == 0 && !state.is_terminal() {
+                    if commit {
+                        history.push(state);
+                    }
+                    state = Othello::apply(&state, Move::PASS);
+                }
+                if state.is_terminal() || state.legal_mask() == 0 {
+                    if commit && !state.is_terminal() {
+                        history.push(state);
+                        state = Othello::apply(&state, Move::PASS);
+                    }
+                    write_ok(&mut out, id, "pass");
+                    continue;
+                }
+                Othello::legal_actions(&state, &mut buf);
+                let acts = buf.as_slice();
+                let side_idx = usize::from(side == Side::White);
+                let empties = state.empty_count();
+
+                let chosen = if clock_active && acts.len() == 1 {
+                    acts[0]
+                } else if clock_active {
+                    let ms = allocate_gtp_budget_ms(
+                        rem_ms[side_idx],
+                        empties,
+                        acts.len(),
+                        solved_exact[side_idx],
+                    );
+                    ab.set_mpc(true);
+                    let sw = Stopwatch::start_new();
+                    let res = run_gtp_search(
+                        &mut ab,
+                        &eval,
+                        &state,
+                        SearchBudget::time_ms(ms),
+                        threads,
+                    );
+                    rem_ms[side_idx] = (rem_ms[side_idx] - sw.elapsed_ms()).max(20.0);
+                    if res.certainty == Certainty::Exact {
+                        solved_exact[side_idx] = true;
+                    }
+                    res.best_action
+                } else if let Some(ms) = per_move_ms {
+                    ab.set_mpc(true);
+                    run_gtp_search(&mut ab, &eval, &state, SearchBudget::time_ms(ms), threads)
+                        .best_action
+                } else {
+                    let (use_mpc, budget) = level_search_spec(fixed_level, empties);
+                    ab.set_mpc(use_mpc);
+                    run_gtp_search(&mut ab, &eval, &state, budget, threads).best_action
+                };
+
+                if commit {
+                    history.push(state);
+                    state = Othello::apply(&state, chosen);
+                }
+                let mv_str = chosen.to_algebraic().to_ascii_lowercase();
+                write_ok(&mut out, id, &mv_str);
+            }
+            "final_score" => {
+                let (bc, wc) = state.disc_counts();
+                let empty = 64 - bc - wc;
+                let diff = if bc > wc {
+                    (bc - wc + empty) as i32
+                } else if wc > bc {
+                    -((wc - bc + empty) as i32)
+                } else {
+                    0
+                };
+                let s = if diff > 0 {
+                    format!("B+{diff}")
+                } else if diff < 0 {
+                    format!("W+{}", -diff)
+                } else {
+                    "0".to_string()
+                };
+                write_ok(&mut out, id, &s);
+            }
+            "showboard" => {
+                write_ok(&mut out, id, &state.to_edax_string());
+            }
+            "quit" => {
+                write_ok(&mut out, id, "");
+                break;
+            }
+            _ => write_err(&mut out, id, "unknown command"),
+        }
+    }
+}
+
+fn parse_obf_line(line: &str) -> Option<(OthelloState, Option<(i32, Vec<Move>)>)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('%') || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut segs = trimmed.split(';');
+    let board_part = segs.next()?.trim();
+    let mut btoks = board_part.split_whitespace();
+    let cells = btoks.next()?;
+    let turn_tok = btoks.next()?;
+    if cells.len() != 64 {
+        return None;
+    }
+    let mut black = 0u64;
+    let mut white = 0u64;
+    for (sq, ch) in cells.bytes().enumerate() {
+        match ch {
+            b'X' | b'x' | b'*' | b'B' | b'b' => black |= 1u64 << sq,
+            b'O' | b'o' | b'W' | b'w' => white |= 1u64 << sq,
+            b'-' | b'.' => {}
+            _ => return None,
+        }
+    }
+    let turn = match turn_tok.bytes().next()? {
+        b'X' | b'x' | b'*' | b'B' | b'b' => Side::Black,
+        b'O' | b'o' | b'W' | b'w' => Side::White,
+        _ => return None,
+    };
+    let state = OthelloState { black, white, turn };
+
+    let mut best_sc: Option<i32> = None;
+    let mut opt_moves: Vec<Move> = Vec::new();
+    for seg in segs {
+        let s = seg.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some((m_str, sc_str)) = s.split_once(':')
+            && let Ok(sc) = sc_str.trim().parse::<i32>()
+        {
+            let m_clean = m_str.trim().to_ascii_lowercase();
+            let mv = if m_clean == "pass" || m_clean == "ps" {
+                Move::PASS
+            } else if let Some(m) = Move::parse(&m_clean) {
+                m
+            } else {
+                continue;
+            };
+            match best_sc {
+                None => {
+                    best_sc = Some(sc);
+                    opt_moves.clear();
+                    opt_moves.push(mv);
+                }
+                Some(b) if sc > b => {
+                    best_sc = Some(sc);
+                    opt_moves.clear();
+                    opt_moves.push(mv);
+                }
+                Some(b) if sc == b => opt_moves.push(mv),
+                _ => {}
+            }
+        }
+    }
+    Some((state, best_sc.map(|s| (s, opt_moves))))
+}
+
+fn cmd_solve_obf(
+    file: &PathBuf,
+    weights: &PathBuf,
+    threads: usize,
+    tt_mb: usize,
+    wipeout_nodes: u64,
+    certificate_dir: Option<PathBuf>,
+) {
+    let bytes = fs::read(weights).expect("read weights");
+    let eval = decode_pattern(&bytes).expect("decode pattern");
+    let content = fs::read_to_string(file).expect("read obf file");
+    let mut ab = AlphaBetaEngine::<Othello>::new(tt_mb).with_mpc(true);
+
+    let mut total_nodes = 0u64;
+    let mut total_ms = 0.0f64;
+    let mut passed = 0usize;
+    let mut total = 0usize;
+
+    for raw in content.lines() {
+        let Some((state, expected)) = parse_obf_line(raw) else {
+            continue;
+        };
+        total += 1;
+        let empties = state.empty_count();
+        ab.clear_tt();
+
+        let probe_start = std::time::Instant::now();
+        let (proof, probe_nodes) = if wipeout_nodes != 0 {
+            othello::wipeout::prove(&state, &eval, wipeout_nodes)
+        } else {
+            (None, 0)
+        };
+        let probe_ms = if wipeout_nodes != 0 {
+            probe_start.elapsed().as_secs_f64() * 1000.0
+        } else {
+            0.0
+        };
+
+        let (best_move, score, certainty, nodes, elapsed_ms) = match proof {
+            Some(p) => {
+                if let Some(dir) = certificate_dir.as_ref() {
+                    fs::create_dir_all(dir).expect("create certificate directory");
+                    fs::write(dir.join(format!("{total:03}.cert")), p.transcript())
+                        .expect("write wipeout proof certificate");
+                }
+                (p.best, 6400, Certainty::Exact, probe_nodes, probe_ms)
+            }
+            None => {
+                let res = ab.search_parallel(
+                    &state,
+                    SearchBudget::depth((empties as u8).saturating_add(2)),
+                    &eval,
+                    threads,
+                );
+                (
+                    res.best_action,
+                    res.score,
+                    res.certainty,
+                    probe_nodes + res.nodes,
+                    probe_ms + res.elapsed_ms,
+                )
+            }
+        };
+
+        let got_sc = score / 100;
+        let ok = certainty == Certainty::Exact
+            && match &expected {
+                Some((exp_sc, opt_moves)) => {
+                    got_sc == *exp_sc && opt_moves.contains(&best_move)
+                }
+                None => true,
+            };
+        if ok {
+            passed += 1;
+        }
+        total_nodes += nodes;
+        total_ms += elapsed_ms;
+        let mnps = if elapsed_ms > 0.0 {
+            nodes as f64 / (elapsed_ms * 1000.0)
+        } else {
+            0.0
+        };
+        let exp_str = match &expected {
+            Some((s, _)) => format!("{s:+3}"),
+            None => "  -".to_string(),
+        };
+        println!(
+            "#{:02} (e={:2}): move={} score={:+3} (exp={}) nodes={:11} ms={:8.1} ({:6.2} MNPS) [{}]",
+            total,
+            empties,
+            best_move,
+            got_sc,
+            exp_str,
+            nodes,
+            elapsed_ms,
+            mnps,
+            if ok { "OK" } else { "FAIL" }
+        );
+    }
+
+    let tot_sec = total_ms / 1000.0;
+    let tot_mnps = if total_ms > 0.0 {
+        total_nodes as f64 / (total_ms * 1000.0)
+    } else {
+        0.0
+    };
+    println!(
+        "\nOBF Summary ({}, {threads}T, 100% exact): {passed}/{total} passed | total_time={tot_sec:.3}s | total_nodes={total_nodes} | {tot_mnps:.2} MNPS",
+        file.display()
+    );
+    if passed != total {
+        eprintln!("OBF EXACT VERIFICATION FAILED: {passed}/{total}");
+        std::process::exit(1);
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -834,5 +1425,30 @@ async fn main() {
                 .await
                 .expect("ws server error");
         }
+        Cmd::Gtp {
+            engine,
+            weights,
+            threads,
+            level,
+            time_ms,
+            game_time_sec,
+            tt_mb,
+        } => cmd_gtp(
+            &engine,
+            weights.as_ref(),
+            threads,
+            level,
+            time_ms,
+            game_time_sec,
+            tt_mb,
+        ),
+        Cmd::SolveObf {
+            wipeout_nodes,
+            certificate_dir,
+            file,
+            weights,
+            threads,
+            tt_mb,
+        } => cmd_solve_obf(&file, &weights, threads, tt_mb, wipeout_nodes, certificate_dir),
     }
 }

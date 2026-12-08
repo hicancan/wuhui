@@ -27,6 +27,7 @@ impl From<&WireBudget> for SearchBudget {
             max_nodes: b.max_nodes,
             max_depth: b.max_depth,
             analyze_all_moves: b.analyze_all_moves,
+            max_selectivity_t: None,
         }
     }
 }

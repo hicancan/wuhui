@@ -4,6 +4,7 @@ pub mod format;
 pub mod heuristic;
 pub mod pattern;
 pub mod resnet;
+pub mod wipeout;
 pub mod xot;
 
 pub use board::{

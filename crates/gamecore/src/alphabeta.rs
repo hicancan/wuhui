@@ -324,6 +324,10 @@ impl<G: Game> AlphaBetaEngine<G> {
         self
     }
 
+    pub fn set_mpc(&mut self, enabled: bool) {
+        self.use_mpc = enabled;
+    }
+
     pub fn clear_tt(&self) {
         self.tt.clear();
     }
@@ -842,7 +846,21 @@ impl<G: Game> AlphaBetaEngine<G> {
                         }
                     }
                     // Selectivity-stratified endgame solve ladder (`sel = 0 -> 1 -> 2 -> 3 -> Exact`)
-                    if !saved_use_mpc || h <= 16 {
+                    if let Some(t_cap) = budget.max_selectivity_t
+                        && saved_use_mpc
+                    {
+                        for &t in &[1.20f32, 1.60, 2.20, 2.90] {
+                            if t <= t_cap + 1e-4 {
+                                schedule.push((h, true, Some(t)));
+                            }
+                        }
+                        if schedule
+                            .last()
+                            .is_none_or(|&(d, m, t)| d != h || !m || t.unwrap_or(0.0) + 0.05 < t_cap)
+                        {
+                            schedule.push((h, true, Some(t_cap)));
+                        }
+                    } else if !saved_use_mpc || h <= 16 {
                         schedule.push((h, false, None));
                     } else if h <= 20 {
                         schedule.push((h, true, Some(1.20)));

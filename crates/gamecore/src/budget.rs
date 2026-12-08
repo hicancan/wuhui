@@ -11,6 +11,10 @@ pub struct SearchBudget {
     pub max_depth: Option<u8>,
     /// When true, also compute accurate scores for every legal root action.
     pub analyze_all_moves: bool,
+    /// Optional upper cap on MPC selectivity `t_sigma` for fixed-level selective endgame solving
+    /// (when `Some(t)`, the endgame ladder stops at `t` instead of appending a full-width exact pass).
+    #[serde(default)]
+    pub max_selectivity_t: Option<f32>,
 }
 
 impl Default for SearchBudget {
@@ -20,6 +24,7 @@ impl Default for SearchBudget {
             max_nodes: None,
             max_depth: None,
             analyze_all_moves: true,
+            max_selectivity_t: None,
         }
     }
 }
@@ -31,6 +36,7 @@ impl SearchBudget {
             max_nodes: None,
             max_depth: None,
             analyze_all_moves: false,
+            max_selectivity_t: None,
         }
     }
 
@@ -40,6 +46,7 @@ impl SearchBudget {
             max_nodes: Some(n),
             max_depth: None,
             analyze_all_moves: false,
+            max_selectivity_t: None,
         }
     }
 
@@ -49,11 +56,17 @@ impl SearchBudget {
             max_nodes: None,
             max_depth: Some(d),
             analyze_all_moves: false,
+            max_selectivity_t: None,
         }
     }
 
     pub fn with_analysis(mut self) -> Self {
         self.analyze_all_moves = true;
+        self
+    }
+
+    pub fn with_max_selectivity_t(mut self, t: f32) -> Self {
+        self.max_selectivity_t = Some(t);
         self
     }
 }
