@@ -194,6 +194,9 @@ pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u6
     if mask == 0 {
         return (None, 0);
     }
+    // A solved root refutation stays false across slices, including early returns
+    // that intentionally never populate the recursive memo. Unknown is not false.
+    let mut pending = mask;
     let mut order = Vec::new();
     while mask != 0 {
         let mv = Move(mask.trailing_zeros() as u8);
@@ -212,8 +215,15 @@ pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u6
             if solver.nodes >= cap {
                 break;
             }
+            let bit = 1u64 << mv.square();
+            if pending & bit == 0 {
+                continue;
+            }
             solver.slice_limit = solver.nodes.saturating_add(budget).min(cap);
-            if solver.solve(nxt) == Outcome::Yes {
+            let result = solver.solve(nxt);
+            if result == Outcome::No {
+                pending &= !bit;
+            } else if result == Outcome::Yes {
                 solver.table.insert(*s, (true, mv));
                 let mut proof = Proof {
                     best: mv,
@@ -223,11 +233,7 @@ pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u6
                 return (Some(proof), solver.nodes);
             }
         }
-        if before == solver.nodes
-            || order
-                .iter()
-                .all(|(_, _, n)| solver.table.get(n).is_some_and(|t| !t.0))
-        {
+        if before == solver.nodes || pending == 0 {
             break;
         }
         budget = budget.saturating_mul(4).min(cap);
@@ -327,6 +333,41 @@ mod tests {
         let (proof, nodes) = prove(&s, &ev, 4096);
         assert!(proof.is_none());
         assert_eq!(nodes, 0);
+    }
+
+    #[test]
+    fn root_does_not_revisit_decisive_refutations_without_memo_entries() {
+        // Reachable histories: a single final non-wipeout and six distinct gifts of a corner.
+        let histories: &[&[u8]] = &[
+            &[26, 20, 21, 34, 42, 43, 19, 13, 37, 45, 44, 18, 17, 9, 54, 11, 10, 41,
+              33, 63, 40, 32, 53, 38, 46, 14, 1, 48, 6, 51, 55, 12, 31, 30, 15, 7, 29,
+              22, 25, 39, 23, 62, 61, 52, 50, 59, 57, 49, 58, 0, 24, 47, 5, 3, 2, 56, 4, 8, 16],
+            &[44, 43, 18, 29, 51, 34, 30, 22, 26, 38, 33, 50, 37, 32, 40, 59, 24, 53,
+              45, 19, 31, 10, 52, 20, 46, 61, 25, 17, 12, 39, 41, 21, 47, 54, 42],
+        ];
+        let ev = dummy_eval();
+        for &history in histories {
+            let mut s = OthelloState::INITIAL;
+            for &sq in history {
+                assert!(s.is_legal(Move(sq)));
+                s = s.apply_move(Move(sq));
+            }
+            let mut mask = s.legal_mask();
+            let roots = u64::from(mask.count_ones());
+            assert!(roots > 0 && s.me_opp().1 & CORNERS == 0);
+            while mask != 0 {
+                let mv = Move(mask.trailing_zeros() as u8);
+                mask &= mask - 1;
+                let child = s.apply_move(mv);
+                assert!(child.me_opp().0 != 0);
+                assert!(child.is_terminal() || child.legal_mask() & CORNERS != 0);
+            }
+            for cap in [0, 1, roots - 1, roots, roots + 1, 8192, 32768] {
+                let (proof, nodes) = prove(&s, &ev, cap);
+                assert!(proof.is_none());
+                assert_eq!(nodes, roots.min(cap));
+            }
+        }
     }
 
     #[test]
