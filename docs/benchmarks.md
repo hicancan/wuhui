@@ -161,6 +161,21 @@ Auditing exact endgame proving speed separately from XOT match play (`1T`, `book
 
 ---
 
+### Joint review of v14 at `9da7251`
+
+The public FFO census used one fresh Linux process per board, one search thread, a 64 MiB transposition table, the stock pattern weights and a disabled wipeout probe. A pass required both the published exact disc differential and an optimal legal move. The uniform 25-second run completed **52/59**, with zero completed wrong answers. Positions 50 and 53–58 timed out. A separately frozen 120-second follow-up on those seven positions solved 50, 53, 56 and 58. Positions 54, 55 and 57 remained censored. The longer run covered only seven positions.
+
+The external-engine pilot produced eight completed games from two paired openings. The formal match contributed **zero scored games**. The Linux control exceeded its 25 ms sampling limit, reaching 82.6 ms. The proposed Windows referee could misclassify abnormal process exits. Neither protocol was signed off. Independent review of 24 game-derived endings identified eight decisions by AlphaOthello, five proven to preserve win/draw/loss and three unresolved.
+
+| Experimental source | Observation | Disposition |
+| --- | --- | --- |
+| Attacker-only wipeout ordering, `537f869d44f6d37f3fdda500068309b6a4d55fb3` | Certified all eight symmetries of public #59 and retained the 536-node proof on N17. Of 24 independent blind roots, 23 ruled out a forced wipeout and one remained unresolved. Neither version produced a certificate on that panel. | Keep as a candidate until a separately recruited, previously unseen proof-positive panel can distinguish policies. |
+| Seven-file endgame snapshot, `ab7e23d912ca9365e7c906d4aa48b50227b603da` | 39 tests passed. On six public FFO positions, both weight configurations returned a correct exact score and optimal move in all 12 runs (1T, TT128, probe disabled). EO16 reduced nodes on #34 and increased them on #8, #39 and #59. | Keep the snapshot reproducible. A gain across ordinary endgames has yet to be demonstrated. |
+
+For #55, the pending experiment separates finding a drawing witness from proving that every legal move scores at most a draw. Neither half has a measured result from this protocol.
+
+The local evidence directory is `alpha-othello-joint-research/joint-20261208T175623Z` under the research scratch root. The original 25-second ledger is `A/w6/ffo/final-ledger-ffo-01.tar.gz` (SHA-256 `ec379d95c95dfd1df4997b515e125537a4e9a2f64ee74045f36ef43c2d425ae5`). The seven follow-ups are recorded in `A/w6/ffo-ext120/summary.json`. The handoff archive `A/coord-001/patches-and-custody.tar.gz` contains eight distinct worktree diffs (archive SHA-256 `f39c9f022dc9b2f9cfd039ec4c785ea0a8f08af45c8f7c91e06aab3be2ab88a8`). Those diffs include diagnostic and test variants. Blind inputs, answers and raw transcripts stay outside Git.
+
 ## 5. Refuted & Non-Pareto Hypotheses Archive (Measured & Rejected)
 
 Every rejected design is documented with empirical evidence to prevent repeating dead ends:
