@@ -146,6 +146,7 @@ impl Evaluator<Othello> for HeuristicEval {
                 alpha,
                 beta,
                 tt,
+                None,
                 nodes,
                 aborted,
                 should_stop,

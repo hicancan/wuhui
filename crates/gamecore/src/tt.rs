@@ -263,7 +263,11 @@ impl<G: Game> TranspositionTable<G> {
         let cur_gen = self.generation.load(Ordering::Relaxed);
         let bucket = unsafe { self.buckets.get_unchecked((key as usize) & self.mask) };
         let new_exact = certainty == Certainty::Exact;
-        let eff_sel = if new_exact { SEL_EXACT } else { selectivity & 7 };
+        let eff_sel = if new_exact {
+            SEL_EXACT
+        } else {
+            (selectivity & 7).min(SEL_FULL_WIDTH)
+        };
         let new_m = Self::encode_m(best_move);
         let good_move = new_m != NO_MOVE_U8 && bound != Bound::Upper;
 
