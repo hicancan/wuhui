@@ -45,6 +45,15 @@
       ]
     },
     {
+      "source": "/protocol/",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache"
+        }
+      ]
+    },
+    {
       "source": "/*.html",
       "headers": [
         {
@@ -55,6 +64,15 @@
     },
     {
       "source": "/download/*.html",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-cache"
+        }
+      ]
+    },
+    {
+      "source": "/protocol/*.html",
       "headers": [
         {
           "key": "Cache-Control",
@@ -89,6 +107,11 @@
     {
       "source": "/download",
       "destination": "/download/",
+      "statusCode": 301
+    },
+    {
+      "source": "/protocol",
+      "destination": "/protocol/",
       "statusCode": 301
     }
   ]

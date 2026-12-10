@@ -1,10 +1,10 @@
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
-import { downloadPage } from './download/page';
+import { staticPages } from './site';
 
 export default defineConfig({
-  plugins: [react(), downloadPage()],
-  build: { rollupOptions: { input: ['index.html', 'download/index.html'] } },
+  plugins: [react(), staticPages()],
+  build: { rollupOptions: { input: ['index.html', 'download/index.html', 'protocol/index.html'] } },
   worker: {
     format: 'es',
   },

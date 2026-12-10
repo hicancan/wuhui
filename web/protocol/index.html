@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="{{light}}">
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="{{dark}}">
+    <title>{{settings.integration}} · {{app.latin}}</title>
+    <link rel="canonical" href="{{canonical}}">
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <style>{{style}}</style>
+  </head>
+  <body>
+    {{definitions}}
+    <header>
+      <a class="brand" href="/" aria-label="{{title}}">{{mark}}<span>{{app.latin}}</span></a>
+      <a class="button plain" href="/download/">{{download.get_apps}}</a>
+    </header>
+    <main class="reference">
+      <nav lang="en" aria-label="{{settings.integration}}">{{contents}}</nav>
+      <article lang="en" aria-labelledby="heading">
+        <h1 lang="zh-CN" id="heading">{{settings.integration}}</h1>
+        {{reference}}
+      </article>
+    </main>
+    <footer>{{footer}}</footer>
+  </body>
+</html>
