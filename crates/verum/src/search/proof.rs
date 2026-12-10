@@ -5,14 +5,14 @@
 //! opt-in OR/AND proof probe that emits an independently replayable strategy certificate.
 //! The evaluator is used solely for move ordering and never supplies a score bound.
 
-use crate::board::{Move, OthelloState, Side, odd_quadrant_mask};
-use crate::model::pattern::{PatternEval, static_order_hint};
-use crate::search::eval::Evaluator;
-use crate::search::exact::{corner_stability, potential_mobility, weighted_mobility};
+use super::order::{
+    CORNERS, corner_stability, odd_quadrant_mask, order_move_score, potential_mobility,
+    static_order_hint, weighted_mobility,
+};
+use crate::board::{Move, OthelloState, Side};
+use crate::model::PatternEval;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
-
-const CORNERS: u64 = 0x8100_0000_0000_0081;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Outcome {
@@ -55,8 +55,7 @@ fn ranked_attacker_children(
         } else {
             0
         };
-        let key = -32768 * weighted_mobility(reply, mover)
-            + 2048 * corner_stability(mover)
+        let key = -32768 * weighted_mobility(reply, mover) + 2048 * corner_stability(mover)
             - 32 * potential_mobility(reply, mover)
             + 128 * ((odd >> mv.square()) & 1) as i32
             + pattern
@@ -110,9 +109,7 @@ impl Solver<'_> {
                 let mv = Move(mask.trailing_zeros() as u8);
                 mask &= mask - 1;
                 let nxt = s.apply_move(mv);
-                let key = self
-                    .eval
-                    .order_move_score(&s, mv, &nxt, s.empty_count() as u8);
+                let key = order_move_score(self.eval, &s, mv, &nxt, s.empty_count() as u8);
                 moves.push((-key, mv, nxt));
             }
             moves.sort_by_key(|x| x.0);
@@ -245,7 +242,7 @@ pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u6
         let mv = Move(mask.trailing_zeros() as u8);
         mask &= mask - 1;
         let nxt = s.apply_move(mv);
-        order.push((-ev.order_move_score(s, mv, &nxt, 5), mv, nxt));
+        order.push((-order_move_score(ev, s, mv, &nxt, 5), mv, nxt));
     }
     order.sort_by_key(|x| x.0);
 
@@ -288,10 +285,15 @@ pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u6
 mod tests {
     use super::*;
     use crate::board::transform_sq;
-    use crate::model::pattern::{NnueResidual, STAGE_STRIDE};
+    use crate::model::features::STAGE_STRIDE;
+    use crate::model::nnue::NnueResidual;
 
     fn dummy_eval() -> PatternEval {
-        PatternEval::new(vec![0i16; 2 * STAGE_STRIDE], vec![], NnueResidual::zero(32, 2))
+        PatternEval::new(
+            vec![0i16; 2 * STAGE_STRIDE],
+            vec![],
+            NnueResidual::zero(32, 2),
+        )
     }
 
     fn verify_proof_independent(root: OthelloState, proof: &Proof) {
@@ -308,7 +310,11 @@ mod tests {
                 other => panic!("unexpected side {other}"),
             };
             let mv = Move(parts[3].parse::<u8>().unwrap());
-            assert!(choices.insert(OthelloState { black, white, turn }, mv).is_none());
+            assert!(
+                choices
+                    .insert(OthelloState { black, white, turn }, mv)
+                    .is_none()
+            );
         }
         let mut seen = HashSet::new();
         fn dfs(
@@ -326,7 +332,10 @@ mod tests {
             }
             let mut m = s.legal_mask();
             if m == 0 {
-                assert!(!s.is_terminal(), "terminal with enemy discs cannot prove +64");
+                assert!(
+                    !s.is_terminal(),
+                    "terminal with enemy discs cannot prove +64"
+                );
                 dfs(s.apply_move(Move::PASS), att, choices, seen);
                 return;
             }
@@ -368,11 +377,26 @@ mod tests {
     #[test]
     fn attacker_only_order_replays_two_disclosed_cap_controls() {
         // Public FFO #59 and historical reachable N17. These are regressions, not a blind cohort.
-        let weights = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../weights/pattern.bin");
+        let weights =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../weights/pattern.bin");
         let ev = crate::model::weights::decode_pattern(&std::fs::read(weights).unwrap()).unwrap();
         for (s, cap) in [
-            (OthelloState { black: 0x8ccc_f080_0000_0000, white: 0x2030_0f7c_7c80_0000, turn: Side::Black }, 8192),
-            (OthelloState { black: 0x0000_1020_4000_0000, white: 0x2032_241c_38f8_0800, turn: Side::White }, 536),
+            (
+                OthelloState {
+                    black: 0x8ccc_f080_0000_0000,
+                    white: 0x2030_0f7c_7c80_0000,
+                    turn: Side::Black,
+                },
+                8192,
+            ),
+            (
+                OthelloState {
+                    black: 0x0000_1020_4000_0000,
+                    white: 0x2032_241c_38f8_0800,
+                    turn: Side::White,
+                },
+                536,
+            ),
         ] {
             let (p, visits) = prove(&s, &ev, cap);
             assert!((1..=cap).contains(&visits));
@@ -397,11 +421,15 @@ mod tests {
     fn root_does_not_revisit_decisive_refutations_without_memo_entries() {
         // Reachable histories: a single final non-wipeout and six distinct gifts of a corner.
         let histories: &[&[u8]] = &[
-            &[26, 20, 21, 34, 42, 43, 19, 13, 37, 45, 44, 18, 17, 9, 54, 11, 10, 41,
-              33, 63, 40, 32, 53, 38, 46, 14, 1, 48, 6, 51, 55, 12, 31, 30, 15, 7, 29,
-              22, 25, 39, 23, 62, 61, 52, 50, 59, 57, 49, 58, 0, 24, 47, 5, 3, 2, 56, 4, 8, 16],
-            &[44, 43, 18, 29, 51, 34, 30, 22, 26, 38, 33, 50, 37, 32, 40, 59, 24, 53,
-              45, 19, 31, 10, 52, 20, 46, 61, 25, 17, 12, 39, 41, 21, 47, 54, 42],
+            &[
+                26, 20, 21, 34, 42, 43, 19, 13, 37, 45, 44, 18, 17, 9, 54, 11, 10, 41, 33, 63, 40,
+                32, 53, 38, 46, 14, 1, 48, 6, 51, 55, 12, 31, 30, 15, 7, 29, 22, 25, 39, 23, 62,
+                61, 52, 50, 59, 57, 49, 58, 0, 24, 47, 5, 3, 2, 56, 4, 8, 16,
+            ],
+            &[
+                44, 43, 18, 29, 51, 34, 30, 22, 26, 38, 33, 50, 37, 32, 40, 59, 24, 53, 45, 19, 31,
+                10, 52, 20, 46, 61, 25, 17, 12, 39, 41, 21, 47, 54, 42,
+            ],
         ];
         let ev = dummy_eval();
         for &history in histories {
