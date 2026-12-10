@@ -327,6 +327,13 @@ impl<G: Game> YbwcPool<G> {
     }
 }
 
+/// Move-only outcome. On interruption neither a score nor an exact verdict is returned.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum BudgetMove<A> {
+    Finished(A),
+    Interrupted { last_completed_here: Option<A> },
+}
+
 /// Budget-driven Iterative Deepening PVS Alpha-Beta engine with:
 /// - Selectivity-stratified 4-way 64B cache-line-aligned Lock-Free Atomic Transposition Table
 /// - Direct Midgame->Endgame Horizon Jump + Multi-Stage Selectivity Widening Ladder
@@ -538,7 +545,7 @@ impl<G: Game> AlphaBetaEngine<G> {
 
             self.external_stop = Some(Arc::clone(&stop));
             self.ybwc = Some(Arc::clone(&pool));
-            let r = self.search_inner(root, budget, eval, false);
+            let r = self.search_inner(root, budget, eval, false, None);
             stop.store(true, Ordering::Release);
             pool.cv.notify_all();
             self.ybwc = None;
@@ -745,7 +752,27 @@ impl<G: Game> AlphaBetaEngine<G> {
         budget: SearchBudget,
         eval: &E,
     ) -> SearchResult<G::Action> {
-        self.search_inner(root, budget, eval, true)
+        self.search_inner(root, budget, eval, true, None)
+    }
+
+    /// Opt-in single-coordinator, move-only path. The snapshot lives on this call's
+    /// stack, not in the engine or the warm TT. No joined iteration means no
+    /// fallback, even if a previous call on this very same board returned a move.
+    /// Ordinary forced/TT-exact completions still use the engine's normal result.
+    pub fn search_budget_move<E: Evaluator<G>>(
+        &mut self, root: &G::State, mut budget: SearchBudget, eval: &E,
+    ) -> (BudgetMove<G::Action>, u64) {
+        // Multi-PV analysis may clear self.aborted for its per-move slices.
+        // This API is for choosing a single move, not for UI analysis.
+        budget.analyze_all_moves = false;
+        let mut completed_here = None;
+        let result = self.search_inner(root, budget, eval, true, Some(&mut completed_here));
+        let outcome = if self.aborted {
+            BudgetMove::Interrupted { last_completed_here: completed_here }
+        } else {
+            BudgetMove::Finished(result.best_action)
+        };
+        (outcome, result.nodes)
     }
 
     fn search_inner<E: Evaluator<G>>(
@@ -754,6 +781,7 @@ impl<G: Game> AlphaBetaEngine<G> {
         budget: SearchBudget,
         eval: &E,
         bump_gen: bool,
+        mut completed_here: Option<&mut Option<G::Action>>,
     ) -> SearchResult<G::Action> {
         if bump_gen {
             self.tt.new_generation();
@@ -1369,6 +1397,13 @@ impl<G: Game> AlphaBetaEngine<G> {
                 break;
             }
 
+            // Sole publication point: coordinator finished this root iteration;
+            // neither the abort branch, warm start nor aspiration retry publishes.
+            if let Some(slot) = completed_here.as_deref_mut()
+                && root_actions.contains(&iter_best)
+            {
+                *slot = Some(iter_best);
+            }
             best_action = iter_best;
             best_score = iter_score;
             completed_depth = if let Some(h) = horizon {
