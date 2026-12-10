@@ -1,0 +1,61 @@
+{
+  "utc": "2026-12-09T07:59:28.983905+00:00",
+  "exec": {
+    "archive": "edax-4.7-windows.7z",
+    "size": 419103,
+    "sha256": "8f8be5480cb03c1dd681d8610ce759bf43684a26c4a23d97f471f54d69783629",
+    "members": [
+      {
+        "path": "wEdax-x86-64.exe",
+        "size": 689152,
+        "sha256": "f225cba9917a8486cc544eb0f382bfbfdcdb8923bdc4b8c541d790f1a82d8cb7"
+      },
+      {
+        "path": "wEdax-x86-64-v2.exe",
+        "size": 665600,
+        "sha256": "e2e3db19b70bf1a6a10e03c35a7b25ca6dd8a784413a99c408bcd16b80d2768b"
+      },
+      {
+        "path": "wEdax-x86-64-v3.exe",
+        "size": 678912,
+        "sha256": "4fed41049af795126acdaa1c99b1d6b03e11de546db12273449ee4739637ca41"
+      }
+    ],
+    "selected": "wEdax-x86-64-v3.exe"
+  },
+  "eval": {
+    "archive": "eval.7z",
+    "size": 7341275,
+    "sha256": "31a9fede7ae9a62bd3a78b2ba457d276d2421b15d3d85b6f8b9a9ba7beddf395",
+    "members": [
+      {
+        "path": "data/eval.dat",
+        "size": 13952436,
+        "sha256": "f8b2299612d9fa4414157e70e932636e33111c2602d0c2fc382a7d90ef21b792"
+      }
+    ],
+    "selected": "data/eval.dat"
+  },
+  "source_weight_blob": "2a2eafedd6623a222157f813f13d3be2309add38",
+  "source_weight_sha256": "f8b2299612d9fa4414157e70e932636e33111c2602d0c2fc382a7d90ef21b792",
+  "pe_static": {
+    "coff_machine": "0x8664 (AMD64)",
+    "optional_magic": "0x020b (PE32+)",
+    "import_table": {
+      "rva_or_file_offset": 642424,
+      "size": 40
+    },
+    "imported_dlls_direct": [
+      "KERNEL32.dll"
+    ],
+    "delay_import_directory": {
+      "rva_or_file_offset": 0,
+      "size": 0
+    },
+    "security_directory": {
+      "rva_or_file_offset": 0,
+      "size": 0
+    },
+    "native_runtime_test": false
+  }
+}

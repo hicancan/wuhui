@@ -1,0 +1,12 @@
+{
+  "source_tag": "v4.7",
+  "source_commit": "6c6991bee9a3d31d04f87934b04a7fd23c279f2b",
+  "tree_endpoint_revision": "6c6991bee9a3d31d04f87934b04a7fd23c279f2b",
+  "github_tree_snapshot_sha256": "aebbb7e586463e015e8392db6d5c9788884e1f0dc65125c89b48be91c9a4de71",
+  "verified_src_blob_count": 97,
+  "stock_search.c_git_blob": "9f87afd6b686af3344964db718e40b53cc1993fe",
+  "candidate_search.c_git_blob": "e38e800eebebeedaf4751e07c86f531e3e64a633",
+  "only_changed_source": "src/search.c",
+  "only_two_changes": "printf(stdout implicitly) to fprintf(stderr) on the complete two status format strings, same conditions and same state sample, no search logic touched",
+  "patch_sha256": "88db96508d1fbbcc9b2f2b501882312048102f41b906dc925b313f3a228bd2a3"
+}

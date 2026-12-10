@@ -1,0 +1,97 @@
+diff --git a/tools/goal1_referee/alpha_adapter.py b/tools/goal1_referee/alpha_adapter.py
+--- a/tools/goal1_referee/alpha_adapter.py
++++ b/tools/goal1_referee/alpha_adapter.py
+@@ -317,7 +317,7 @@
+             if fault is not None:
+                 report(fault,seq=s)
+                 return  # clean adapter process exit; native cleanup still owned below
+-            applied.append(token);board=updated;seq_prev=s;budget_prev=budget
++            applied.append(token);board=updated;seq_prev=s;budget_prev=budget+(1_000_000_000 if len(requested.legal_moves())>=2 else 0)
+             wire(encode_reply(game,s,token));phase="idle"
+     except NativeFault as fault:
+         if phase not in ("setup","idle"):raise
+diff --git a/tools/goal1_referee/edax_adapter.py b/tools/goal1_referee/edax_adapter.py
+--- a/tools/goal1_referee/edax_adapter.py
++++ b/tools/goal1_referee/edax_adapter.py
+@@ -20,7 +20,7 @@
+ # Hash the release member, not its filename. Only the v3 stock binary is qualified
+ # by each entry; no compilation, transparent CPU fallback or model substitution.
+ STOCK = {
+-    "linux": "0e15669070553eae3bdb7e785e4408419ee7bd3227416e47dc94813cec64da1c",
++    "linux": "12a951d31c1a842d915d484f3ecc365bac610fd850736179168b3b9766b83853",
+     "win32": "4fed41049af795126acdaa1c99b1d6b03e11de546db12273449ee4739637ca41",
+ }
+ EVAL = "f8b2299612d9fa4414157e70e932636e33111c2602d0c2fc382a7d90ef21b792"
+@@ -114,7 +114,7 @@
+         (self.cwd / "empty.dat").write_bytes(EMPTY_BOOK)
+         # Upstream default hash table; disclose explicitly. -h is log2 entries,
+         # not MiB. No artificial weak depth, increment, book, pondering or GPU.
+-        argv = [str(binary), "-gtp", "-n-tasks", str(threads), "-l", "60", "-ponder", "off",
++        argv = [str(binary), "-gtp", "-n-tasks", str(threads), "-ponder", "off",
+                 "-book-usage", "off", "-auto-store", "off", "-eval-file", str(weights),
+                 "-book-file", "empty.dat"]
+         self.event("launch", argv=argv, cwd=str(self.cwd), empty_book_sha256=sha(self.cwd / "empty.dat"))
+@@ -422,7 +422,7 @@
+             if (gid != game or seq <= prior_seq or board.side != side or bank > prior_bank):
+                 raise ValueError("game, sequence, seat or bank mismatch")
+             waiting_for_deadline = not timed_reply(driver, send, game, seq, board, history, bank, received)
+-            prior_bank, prior_seq = bank, seq
++            prior_bank, prior_seq = bank + (1_000_000_000 if len(board.legal_moves())>=2 and not waiting_for_deadline else 0), seq
+     except Exception as e:
+         # Timed faults have already been emitted with seq by timed_reply. No new
+         # fault after a committed final; activity in cleanup is diagnostics.
+diff --git a/tools/goal1_referee/referee.py b/tools/goal1_referee/referee.py
+--- a/tools/goal1_referee/referee.py
++++ b/tools/goal1_referee/referee.py
+@@ -61,7 +61,7 @@
+ def validate(cfg):
+     if not isinstance(cfg, dict) or not {"black", "white", "clock_ms"} <= set(cfg):
+         raise ValueError("need black/white argv and clock_ms")
+-    if set(cfg) - {"black","white","clock_ms","setup_ms","cleanup_ms","threads","opening","observer_lag_ms"}:
++    if set(cfg) - {"black","white","clock_ms","setup_ms","cleanup_ms","threads","opening","observer_lag_ms","fischer_nonforced_ms"}:
+         raise ValueError("unknown config key")
+     for c in COLORS:
+         if not isinstance(cfg[c],list) or not cfg[c] or not all(type(x) is str and x and "\x00" not in x for x in cfg[c]):
+@@ -71,6 +71,8 @@
+         cfg.setdefault(k,default)
+         if type(cfg[k]) is not int or not 1 <= cfg[k] <= maximum:
+             raise ValueError(f"bad {k}")
++    if cfg["clock_ms"] != 4000 or type(cfg.get("fischer_nonforced_ms")) is not int or cfg["fischer_nonforced_ms"] != 1000:
++        raise ValueError("A020 research preset requires 4000 + 1000 ms post-legal-choice")
+     cfg.setdefault("threads",1)
+     if type(cfg["threads"]) is not int or cfg["threads"] not in (1,4):
+         raise ValueError("threads must be 1 or 4")
+@@ -378,7 +380,8 @@
+             self.ready.add(c)
+         while not board.natural_terminal():
+             c="black" if board.side=="X" else "white"
+-            if not board.legal_moves():
++            legal = board.legal_moves()
++            if not legal:
+                 # An individual forced pass is not a terminal board, nor a W/D/L.
+                 mv="pass"
+                 self.record("forced_pass",color=c,ply=len(self.history),board=board.obf())
+@@ -399,7 +402,13 @@
+                 self.replies+=1
+             try: updated=board.play(mv)
+             except (ValueError,TypeError) as e: raise Fault("illegal_move",str(e),c,move=mv) from e
+-            self.record("move",color=c,ply=len(self.history),move=mv,before=board.obf(),after=updated.obf())
++            # Research-only Fischer credit: only after timely legal validation, prior to advancing.
++            # range(>=2) is voluntary; forced pass and sole placement both earn zero.
++            credit = self.cfg["fischer_nonforced_ms"] * 1_000_000 if len(legal) >= 2 else 0
++            postcharge = self.banks[c]
++            self.banks[c] += credit
++            self.record("move",color=c,ply=len(self.history),move=mv,before=board.obf(),after=updated.obf(),
++                        legal_placements=len(legal),postcharge_ns=postcharge,credit_ns=credit,after_credit_ns=self.banks[c])
+             self.history.append(mv);board=updated
+         self.freeze(board)
+         return board
+@@ -481,7 +490,7 @@
+             try:seat.kill_tree()
+             except OSError:pass
+     result.update(utc_end=utc(),banks_ns=game.banks,history=game.history,engine_replies=game.replies,
+-                  cleanup_observations=issues,clock=game.clock,clock_note="Separate wall banks. Non-timeout failed exchanges have no completed charge; see exchange_fault.")
++                  cleanup_observations=issues,clock=game.clock,clock_note="Separate 4s wall banks; 1s posted after each accepted legal placement with at least two legal choices. Non-timeout failed exchanges have no completed charge; see exchange_fault.")
+     game.record("result",status=result["status"],wdl=result["wdl"])
+     game.log.close()
+     result["artifacts"]={str(p.relative_to(root)):{"bytes":p.stat().st_size,"sha256":digest(p)}
