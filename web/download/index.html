@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <title>{{title}}</title>
+    <meta name="description" content="{{download.lead}}">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="{{light}}">
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="{{dark}}">
+    <link rel="canonical" href="{{canonical}}">
+    <meta property="og:type" content="website">
+    <meta property="og:locale" content="zh_CN">
+    <meta property="og:title" content="{{title}}">
+    <meta property="og:description" content="{{download.lead}}">
+    <meta property="og:url" content="{{canonical}}">
+    <meta property="og:image" content="{{image}}">
+    <meta property="og:image:alt" content="{{download.subtitle}}">
+    <meta property="og:image:width" content="1200">
+    <meta property="og:image:height" content="630">
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+    <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
+    <style>{{style}}</style>
+  </head>
+  <body>
+    {{definitions}}
+    <header>
+      <a class="brand" href="/" aria-label="{{title}}">{{mark}}<span>{{app.latin}}</span></a>
+      <a class="button plain" href="/">{{download.play_web}}</a>
+    </header>
+    <main>
+      <section class="hero" aria-labelledby="identity">
+        <h1 id="identity"><span class="sr">{{download.title}}</span>{{mark}}</h1>
+        <p class="subtitle">{{download.subtitle}}</p>
+        <p class="lead">{{download.lead}}</p>
+        <div class="actions">
+          <a class="button primary" href="/">{{download.play_web}}</a>
+          <a class="button" href="#clients">{{download.get_apps}}</a>
+        </div>
+        <div class="table" aria-hidden="true">{{board}}</div>
+      </section>
+      <section class="clients" id="clients" aria-label="{{download.get_apps}}">{{platforms}}</section>
+    </main>
+    <footer>
+      <span>{{footer}}</span>
+      <span>© {{year}}</span>
+      <a href="{{repository}}">{{repoName}} ↗</a>
+    </footer>
+  </body>
+</html>
