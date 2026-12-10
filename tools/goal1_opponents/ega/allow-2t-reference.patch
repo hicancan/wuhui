@@ -1,0 +1,11 @@
+--- a/clock_driver.cpp
++++ b/clock_driver.cpp
+@@ -8,7 +8,7 @@
+ int main(int argc, char** argv) {
+     // Never accept arbitrary strength settings on a rated configuration.
+     if (argc != 3 || std::string(argv[1]) != "-thread" ||
+-            (std::string(argv[2]) != "1" && std::string(argv[2]) != "4")) return 64;
++            (std::string(argv[2]) != "1" && std::string(argv[2]) != "2" && std::string(argv[2]) != "4")) return 64;
+     const auto bin = get_binary_path();
+     auto opts = get_options(get_commandline_options(argc, argv), bin);
+     opts.nobook = true;
