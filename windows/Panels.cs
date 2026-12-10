@@ -43,10 +43,11 @@ internal sealed partial class TableWindow
             stats.Children.Add(Stone(side));stats.Children.Add(Text(Table.SideName(side),"label"));group.Children.Add(stats);group.Children.Add(Text(T("review.total_lost",("discs",(lost.Any(x=>!x.Exact)?"≈":"")+Discs(lost.Sum(x=>(long)x.Regret))),("count",lost.Length)),"label"));
             cards.Children.Add(new Border{Child=group,Background=Ink("surface"),CornerRadius=new(N("radius.control")),Padding=new(N("space.s"))});}
         host.Children.Add(cards);
-        var losses=table.Losses.OrderByDescending(l=>l.Regret).Take(3).ToArray();
+        var losses=table.Losses.OrderByDescending(l=>l.Regret).ToArray();var lossList=Stack(N("space.xs"));
         if(losses.Length==0 && table.Audited>=table.View.Plies.Length)host.Children.Add(Text(T("review.none"),"body","muted"));
         foreach(var l in losses){string title=T("review.position",("n",l.Ply+1),("move",Table.Square(l.Played)))+"   "+T("review.mistake",("discs",(l.Exact?"":"≈")+Discs(l.Regret)))+"\n"+T("review.better",("move",Table.Square(l.Best)));
-            var item=Button(title,()=>table.Inspect((int)l.Ply),"loss-"+l.Ply);var line=Stack(N("space.s"),true);line.Children.Add(Stone(l.Side));line.Children.Add(Text(title,"label","regret"));item.Content=line;host.Children.Add(item);}
+            var item=Button(title,()=>table.Inspect((int)l.Ply),"loss-"+l.Ply);var line=Stack(N("space.s"),true);line.Children.Add(Stone(l.Side));line.Children.Add(Text(title,"label","regret"));item.Content=line;lossList.Children.Add(item);}
+        if(losses.Length>0){var scroll=Scroll(lossList);scroll.MaxHeight=160;host.Children.Add(scroll);}
     }
     async Task FileIn(){
         var pick=new FileOpenPicker();WinRT.Interop.InitializeWithWindow.Initialize(pick,WinRT.Interop.WindowNative.GetWindowHandle(this));pick.FileTypeFilter.Add(".games");
@@ -58,7 +59,7 @@ internal sealed partial class TableWindow
     UIElement Settings(){
         var s=Stack(N("space.l"));s.Width=Math.Max(280,Math.Min(580,root.ActualWidth-2*N("space.xl")));s.Margin=new(N("space.xl"));s.HorizontalAlignment=HorizontalAlignment.Center;s.Children.Add(Text(T("nav.settings"),"title"));
         s.Children.Add(Text(T("settings.appearance"),"heading"));var themes=Stack(N("space.s"),true);foreach(var key in new[]{"system","light","dark"})themes.Children.Add(Button(T("settings.theme."+key),()=>Save(pref with{Theme=key}),"theme-"+key,pref.Theme==key));s.Children.Add(themes);
-        s.Children.Add(Text(T("settings.board"),"heading"));void Toggle(string key,bool on,Func<Preferences,bool,Preferences> change){var cb=new CheckBox{Content=T("settings."+key),IsChecked=on};cb.Click+=(_,_)=>Save(change(pref,cb.IsChecked==true));s.Children.Add(cb);}
+        s.Children.Add(Text(T("settings.board"),"heading"));void Toggle(string key,bool on,Func<Preferences,bool,Preferences> change){var cb=new CheckBox{Content=T("settings."+key),IsChecked=on};cb.Resources["CheckBoxCheckBackgroundFillChecked"]=Ink("action");cb.Resources["CheckBoxCheckBackgroundStrokeChecked"]=Ink("action");cb.Resources["CheckBoxCheckGlyphForegroundChecked"]=Ink("onAction");cb.Click+=(_,_)=>Save(change(pref,cb.IsChecked==true));s.Children.Add(cb);}
         Toggle("show_legal",pref.Legal,(p,x)=>p with{Legal=x});Toggle("show_suggestion",pref.Suggest,(p,x)=>p with{Suggest=x});Toggle("show_coords",pref.Coordinates,(p,x)=>p with{Coordinates=x});Toggle("show_details",pref.Details,(p,x)=>p with{Details=x});Toggle("sound",pref.Sound,(p,x)=>p with{Sound=x});
         s.Children.Add(Text(T("settings.engines"),"heading"));if(pref.Remotes is not {Length:>0})s.Children.Add(Text(T("settings.engines.none"),"body","muted"));else foreach(var u in pref.Remotes)s.Children.Add(Text(u,"label"));
         s.Children.Add(Text(T("settings.about"),"heading"));s.Children.Add(Text(T("settings.version",("version",Product.GetProperty("version").GetString()!)),"body","muted"));

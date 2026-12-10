@@ -70,6 +70,7 @@ internal sealed partial class TableWindow : Window
         if(header.Children.Count==2){var drag=new Grid{Background=new SolidColorBrush(Microsoft.UI.Colors.Transparent)};Grid.SetColumn(drag,2);header.Children.Add(drag);SetTitleBar(drag);}}
         body.Children.Clear();
         if(page=="settings"){body.Children.Add(Scroll(Settings()));return;}
+        if(page=="series" && table.Contest==null){var setup=Stack(N("space.l"));setup.Width=Math.Max(220,Math.Min(540,root.ActualWidth-2*N("space.xl")));setup.Margin=new(N("space.xl"));setup.HorizontalAlignment=HorizontalAlignment.Center;SeriesPanel(setup);body.Children.Add(Scroll(setup));return;}
         var wide=!Narrow;double space=N(wide?"space.xl":"space.m");
         double w=wide?Math.Min(N("size.boardMax"),Math.Min(Math.Max(252,root.ActualHeight-240),(root.ActualWidth-space*4)*.59)):Math.Max(220,root.ActualWidth-space*2-16);
         double iw=wide?Math.Max(240,Math.Min(N("size.inspector"),root.ActualWidth-w-space*4)):w;
@@ -90,7 +91,7 @@ internal sealed partial class TableWindow : Window
         else{tools.Children.Add(Button(T("action.undo"),table.Undo,"undo"));tools.Children.Add(Button(T("action.hint"),table.HintMode,"hint",table.Heat));tools.Children.Add(Button(T("action.new"),NewGame,"new",true));
             if(v.Black is not Seat.Human && v.White is not Seat.Human || table.Paused)tools.Children.Add(Button(T(table.Paused?"action.resume":"action.pause"),table.Pause,"pause"));}
         stage.Children.Add(tools);
-        if(table.Notice!=null && table.Preview==null){var notice=Card(table.Notice);notice.VerticalAlignment=VerticalAlignment.Top;area.Children.Add(notice);}
+        if(table.Notice!=null && table.Preview==null && v.Result==null){var notice=Card(table.Notice);notice.VerticalAlignment=VerticalAlignment.Top;area.Children.Add(notice);}
         if(v.Result!=null && table.Preview==null && !table.Reviewing){var over=Stack(N("space.m"));over.Children.Add(Text(Table.Result(v),"title"));over.Children.Add(Button(T("play.over.review"),()=>Go("review"),"over-review"));over.Children.Add(Button(T("play.over.again"),NewGame,"again"));area.Children.Add(Card(over));}
         if(page=="series")SeriesPanel(inspect);
         if(page=="review")ReviewPanel(inspect);
