@@ -4,6 +4,11 @@
   "app.latin": "Verum",
   "app.tagline": "Verum 黑白棋",
 
+  "action.back_to_game": "回到对局",
+  "action.pause": "暂停",
+  "action.resume": "继续",
+  "unit.seconds": "{n} 秒",
+
   "nav.play": "对局",
   "nav.series": "对抗赛",
   "nav.review": "复盘",
@@ -97,6 +102,8 @@
   "review.none": "没有明显失误",
   "review.analyzing": "正在分析这一局…",
   "review.position": "第 {n} 手 {move}",
+  "file.failed": "没能完成这个操作",
+  "move.pass": "停一手",
   "review.empty": "下完一局，或导入一份棋谱，就能在这里复盘。",
 
   "settings.appearance": "外观",
