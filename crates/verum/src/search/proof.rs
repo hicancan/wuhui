@@ -6,7 +6,7 @@
 //! The evaluator is used solely for move ordering and never supplies a score bound.
 
 use crate::board::{Move, OthelloState, Side, odd_quadrant_mask};
-use crate::model::pattern::{PatternEval, static_order_hint};
+use crate::model::{PatternEval, static_order_hint};
 use crate::search::eval::Evaluator;
 use crate::search::exact::{corner_stability, potential_mobility, weighted_mobility};
 use std::collections::{HashMap, HashSet};
@@ -288,7 +288,8 @@ pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u6
 mod tests {
     use super::*;
     use crate::board::transform_sq;
-    use crate::model::pattern::{NnueResidual, STAGE_STRIDE};
+    use crate::model::features::STAGE_STRIDE;
+    use crate::model::nnue::NnueResidual;
 
     fn dummy_eval() -> PatternEval {
         PatternEval::new(vec![0i16; 2 * STAGE_STRIDE], vec![], NnueResidual::zero(32, 2))

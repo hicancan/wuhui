@@ -1,6 +1,9 @@
-use crate::search::generic::{ActionBuf, Game, SCORE_INF, Score};
+use crate::search::generic::{ActionBuf, Game, SCORE_INF};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// Final-score scale: centi-discs in `[-6400, +6400]`, positive favours the side to move.
+pub type Score = i32;
 
 /// Side to move (`Black = 0` moves first, `White = 1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

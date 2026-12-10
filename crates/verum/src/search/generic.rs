@@ -2,9 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt::Debug;
 use std::hash::Hash;
 
-/// Unified fixed-point score scale (e.g. centi-discs in [-6400, +6400] for Othello).
-/// Positive favors `current_player(state)`; negative favors the opponent.
-pub type Score = i32;
+pub use crate::board::Score;
 
 pub const SCORE_INF: Score = 30_000;
 

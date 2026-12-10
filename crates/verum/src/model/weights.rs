@@ -1,7 +1,9 @@
-use crate::model::pattern::{
-    MAX_STAGES, MOB_BINS, MpcEntry, NnueResidual, OFF_BIAS, OFF_MY_MOB, OFF_OPP_MOB,
-    PATTERN_TABLE_STRIDE, PatternEval, bt_to_old_table, canonical_packing,
+use crate::model::features::{
+    MOB_BINS, OFF_BIAS, OFF_MY_MOB, OFF_OPP_MOB, PATTERN_TABLE_STRIDE, bt_to_old_table,
+    canonical_packing,
 };
+use crate::model::nnue::NnueResidual;
+use crate::model::{MAX_STAGES, MpcEntry, PatternEval};
 
 /// Normative binary weights contract (`weights.bin`).
 ///

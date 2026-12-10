@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use verum::{
-    ActionBuf, Certainty, Engine, Evaluator, Game, Move, Othello, OthelloState, PatternEval,
+    ActionBuf, Certainty, Engine, Game, Move, Othello, OthelloState, PatternEval,
     SearchBudget, Side, Stopwatch, decode_pattern,
 };
 use ws_server::run_ws_server;

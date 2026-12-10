@@ -1062,7 +1062,7 @@ fn solve_global_nws(
     should_stop: &mut dyn FnMut(u64) -> bool,
     local_tt: &mut LocalTt,
     global_tt: &TranspositionTable<Othello>,
-    order_eval: Option<&crate::model::pattern::PatternEval>,
+    order_eval: Option<&crate::model::PatternEval>,
 ) -> i32 {
     if empties < GLOBAL_TT_MIN_E {
         return solve_local_nws(me, opp, empty, empties, alpha, passed, nodes, local_tt);
@@ -1578,7 +1578,7 @@ fn solve_global_pvs(
     should_stop: &mut dyn FnMut(u64) -> bool,
     local_tt: &mut LocalTt,
     global_tt: &TranspositionTable<Othello>,
-    order_eval: Option<&crate::model::pattern::PatternEval>,
+    order_eval: Option<&crate::model::PatternEval>,
 ) -> i32 {
     if beta <= alpha + 1 || (beta == alpha + 2 && (alpha & 1) == 0) {
         return solve_global_nws(
@@ -1826,7 +1826,7 @@ pub fn solve_endgame_exact_tt(
     alpha_centi: Score,
     beta_centi: Score,
     global_tt: &TranspositionTable<Othello>,
-    order_eval: Option<&crate::model::pattern::PatternEval>,
+    order_eval: Option<&crate::model::PatternEval>,
     nodes: &mut u64,
     aborted: &mut bool,
     should_stop: &mut dyn FnMut(u64) -> bool,
