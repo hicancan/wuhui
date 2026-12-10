@@ -35,14 +35,22 @@ impl MoveAudit {
 
 /// Audit every move of `game` that had a choice (passes and forced moves cannot lose value).
 pub fn audit(engine: &mut Engine, game: &GameRecord, budget: SearchBudget) -> Vec<MoveAudit> {
-    let positions = game.positions();
-    game.plies
-        .iter()
-        .zip(&positions)
-        .enumerate()
-        .filter(|(_, (_, pos))| pos.legal_mask().count_ones() > 1)
-        .map(|(ply, (p, pos))| audit_move(engine, ply, pos, p.mv, budget))
+    (0..game.plies.len())
+        .filter_map(|ply| audit_ply(engine, game, ply, budget))
         .collect()
+}
+
+/// Audit ply `ply` of `game` alone, `None` when its mover had no choice: a host can audit a game
+/// one move at a time.
+pub fn audit_ply(
+    engine: &mut Engine,
+    game: &GameRecord,
+    ply: usize,
+    budget: SearchBudget,
+) -> Option<MoveAudit> {
+    let pos = game.positions()[ply];
+    (pos.legal_mask().count_ones() > 1)
+        .then(|| audit_move(engine, ply, &pos, game.plies[ply].mv, budget))
 }
 
 fn audit_move(
@@ -167,6 +175,10 @@ mod tests {
         assert!(a[0].exact);
         assert!(a[0].regret() > 0, "{:?}", a[0]);
         assert_eq!(a[0].best_value, audits[0].best_value);
+        assert_eq!(
+            audit_ply(&mut e, &blunder, 0, SearchBudget::depth(16)),
+            Some(a[0])
+        );
 
         let mut totals = Totals::default();
         totals.add(&a);

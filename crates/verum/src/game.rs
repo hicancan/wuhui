@@ -52,17 +52,20 @@ impl GameRecord {
     /// The game playing `moves` from `start`, or `None` if one of them is illegal.
     /// Passes are moves like any other and must appear explicitly.
     pub fn from_moves(start: OthelloState, moves: &[Move]) -> Option<Self> {
-        let mut state = start;
-        for &mv in moves {
-            if !state.is_legal(mv) {
-                return None;
-            }
-            state = state.apply_move(mv);
+        let mut game = Self::new(start);
+        moves
+            .iter()
+            .all(|&mv| game.push(Ply::bare(mv)))
+            .then_some(game)
+    }
+
+    /// Append `ply` when its move is legal after the last ply; `false` leaves the game unchanged.
+    pub fn push(&mut self, ply: Ply) -> bool {
+        let legal = self.last_position().is_legal(ply.mv);
+        if legal {
+            self.plies.push(ply);
         }
-        Some(Self {
-            start,
-            plies: moves.iter().map(|&mv| Ply::bare(mv)).collect(),
-        })
+        legal
     }
 
     /// The position before every ply, then the position after the last one.
@@ -520,6 +523,32 @@ mod tests {
         assert_eq!(out.record.plies[1].mv, Move::parse("c1").unwrap());
         assert_eq!(out.record.black_discs(), Some(64));
         assert_eq!(out.black_points(), 1.0);
+    }
+
+    #[test]
+    fn push_accepts_exactly_the_legal_moves() {
+        let mut game = GameRecord::new(OthelloState::INITIAL);
+        assert!(!game.push(Ply::bare(Move::parse("a1").unwrap())));
+        assert!(!game.push(Ply::bare(Move::PASS)));
+        assert!(game.plies.is_empty());
+        assert!(game.push(Ply::bare(Move::parse("f5").unwrap())));
+        assert!(!game.push(Ply::bare(Move::parse("f5").unwrap())));
+        assert_eq!(game.plies.len(), 1);
+
+        // A pass is legal only when forced, and nothing is legal once the game is over.
+        let start = OthelloState {
+            black: 1 << 0,
+            white: 1 << 1,
+            turn: Side::White,
+        };
+        let mut game = GameRecord::new(start);
+        assert!(!game.push(Ply::bare(Move::parse("c1").unwrap())));
+        assert!(game.push(Ply::bare(Move::PASS)));
+        assert!(!game.push(Ply::bare(Move::PASS)));
+        assert!(game.push(Ply::bare(Move::parse("c1").unwrap())));
+        assert!(game.last_position().is_terminal());
+        assert!(!game.push(Ply::bare(Move::PASS)));
+        assert_eq!(game.black_discs(), Some(64));
     }
 
     #[test]
