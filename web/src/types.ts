@@ -138,9 +138,16 @@ export type Turn =
   | { kind: 'remote'; position: string; url: string; request: string }
   | { kind: 'over'; result: GameResult };
 
+export interface SeriesView {
+  a:Seat; b:Seat; wins:number; draws:number; losses:number; disc_margin:number|null; current:number|null;
+  games:{ opening:string; a_black:boolean; score:{points:number;discs:number|null}|null }[];
+}
 /** Worker commands: payload and result. */
 export interface Commands {
   init: [undefined, View];
+  start_series:[{a:Seat;b:Seat;pairs:number;ms:number},View];
+  advance_series:[undefined,View];
+  series_view:[undefined,SeriesView|null];
   new_game: [{ start: { kind: 'initial' } | { kind: 'xot'; index: number } }, View];
   set_seat: [{ side: Side; seat: Seat }, View];
   next: [undefined, { turn: Turn; view: View }];

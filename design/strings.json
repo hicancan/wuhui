@@ -4,6 +4,11 @@
   "app.latin": "Verum",
   "app.tagline": "Verum 黑白棋",
 
+  "action.back_to_game": "回到对局",
+  "action.pause": "暂停",
+  "action.resume": "继续",
+  "unit.seconds": "{n} 秒",
+
   "nav.play": "对局",
   "nav.series": "对抗赛",
   "nav.review": "复盘",
@@ -134,5 +139,20 @@
   "download.windows.note": "大屏更舒展，思考也更快。",
   "download.windows.meta": "{version}，{size}，Windows 10 及以上",
   "download.windows.action": "下载安装包",
-  "download.footer": "无悔 Verum {version}"
+  "download.footer": "无悔 Verum {version}",
+
+  "move.pass": "停一手",
+  "play.over.margin_with_empty": "计入剩余空格，净胜 {discs} 子",
+  "action.retry": "重试",
+  "app.unavailable": "暂时无法继续，请重试",
+  "review.file_failed": "打不开这份棋谱",
+  "play.suggestion": "建议",
+  "review.start": "起始局面",
+  "action.prev": "上一步",
+  "action.next": "下一步",
+  "action.first": "回到开局",
+  "action.last": "最后一手",
+  "action.remove": "移除",
+  "play.empty_chart": "落子后显示局势",
+  "play.hint_pending": "正在看棋…"
 }

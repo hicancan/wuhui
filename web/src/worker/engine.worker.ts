@@ -14,6 +14,10 @@ const handlers: Handlers = {
     verum = new Verum();
     return JSON.parse(verum.view());
   },
+  start_series: ({ a, b, pairs, ms }) =>
+    JSON.parse(verum.start_series(JSON.stringify(a), JSON.stringify(b), pairs, ms)),
+  advance_series: () => JSON.parse(verum.advance_series()),
+  series_view: () => JSON.parse(verum.series_view()),
   new_game: ({ start }) => JSON.parse(verum.new_game(JSON.stringify(start))),
   set_seat: ({ side, seat }) => JSON.parse(verum.set_seat(side, JSON.stringify(seat))),
   next: () => JSON.parse(verum.next()),

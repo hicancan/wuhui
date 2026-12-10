@@ -1,27 +1,34 @@
-export async function pingRemoteEngine(url: string, timeoutMs = 2500): Promise<{ protocol: string; rttMs: number }> {
-  const t0 = performance.now();
-  const reply = JSON.parse(await exchange(url, JSON.stringify({ type: 'ping' }), timeoutMs, 'WebSocket 连接超时'));
-  if (reply.type !== 'pong') throw new Error(`未知响应: ${reply.type}`);
-  return { protocol: reply.protocol, rttMs: performance.now() - t0 };
-}
-
-/** Send one protocol request built by the kernel and return the engine's raw reply text. */
-export function exchange(url: string, request: string, timeoutMs: number, timeoutMsg = '外部 WebSocket 引擎思考超时'): Promise<string> {
+/** Transport only; the contract builds requests and interprets move replies. */
+export function exchange(
+  url: string,
+  request: string,
+  signal: AbortSignal,
+  timeout = 60000,
+): Promise<string> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
-    const timer = window.setTimeout(() => {
-      ws.close();
-      reject(new Error(timeoutMsg));
-    }, timeoutMs);
-    ws.onopen = () => ws.send(request);
-    ws.onmessage = (ev) => {
-      window.clearTimeout(timer);
-      ws.close();
-      resolve(String(ev.data));
+    if (signal.aborted) {
+      reject(new DOMException('', 'AbortError'));
+      return;
+    }
+    const socket = new WebSocket(url);
+    const finish = (value?: string) => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', abort);
+      socket.onclose = socket.onerror = socket.onmessage = socket.onopen = null;
+      if (socket.readyState < 2) socket.close();
+      value === undefined ? reject(new Error('connection closed')) : resolve(value);
     };
-    ws.onerror = () => {
-      window.clearTimeout(timer);
-      reject(new Error(`连接 ${url} 失败`));
-    };
+    const abort = () => finish();
+    const timer = setTimeout(abort, timeout);
+    signal.addEventListener('abort', abort, { once: true });
+    socket.onopen = () => socket.send(request);
+    socket.onmessage = (e) => finish(String(e.data));
+    socket.onerror = abort;
+    socket.onclose = abort;
   });
+}
+export async function ping(url: string, signal: AbortSignal) {
+  if (!/^wss?:$/.test(new URL(url).protocol)) throw new Error();
+  const r = JSON.parse(await exchange(url, JSON.stringify({ type: 'ping' }), signal, 3500));
+  if (r.type !== 'pong') throw new Error();
 }
