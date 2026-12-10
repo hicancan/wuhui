@@ -170,8 +170,13 @@ impl Verum {
 
     /// The protocol request asking a remote engine to move at position `at`.
     pub fn think_request(&self, at: u32, budget_json: &str) -> Result<String, JsValue> {
-        let state = self.position(at)?;
-        let request = make_think_request(format!("ply-{at}"), &state, parse_budget(budget_json)?);
+        self.position(at)?;
+        let game = GameRecord {
+            start: self.game.start,
+            plies: self.game.plies[..at as usize].to_vec(),
+        };
+        let request =
+            make_think_request(format!("ply-{at}"), &game, Some(parse_budget(budget_json)?));
         Ok(to_json(&request))
     }
 

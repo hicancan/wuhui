@@ -1,4 +1,7 @@
+//! The WebSocket JSON wire types (`docs/protocol.md`), shared by every client and server.
+
 use serde::{Deserialize, Serialize};
+use verum::game::{GameRecord, Reply};
 use verum::{Certainty, Move, OthelloState, Score, SearchBudget, SearchResult, Side};
 
 pub const PROTOCOL_VERSION: &str = "open-othello-ws/1";
@@ -43,6 +46,9 @@ pub enum ClientMessage {
         turn: Side,
         #[serde(default)]
         legal_moves: Vec<String>,
+        /// The moves from the initial position that led to `board`, when the game began there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moves: Option<Vec<String>>,
         #[serde(default)]
         budget: Option<WireBudget>,
     },
@@ -101,6 +107,28 @@ fn default_heuristic() -> Certainty {
 }
 
 impl EngineMessage {
+    /// A seat's reply: the move and whatever value it reported.
+    pub fn from_reply(id: String, reply: &Reply) -> Self {
+        let square = (!reply.mv.is_pass()).then_some(reply.mv);
+        EngineMessage::Move {
+            id,
+            mv: reply.mv.to_algebraic(),
+            row: square.map(Move::row),
+            col: square.map(Move::col),
+            score: reply.value,
+            certainty: if reply.exact {
+                Certainty::Exact
+            } else {
+                Certainty::Heuristic
+            },
+            depth: 0,
+            nodes: 0,
+            elapsed_ms: 0.0,
+            pv: Vec::new(),
+            move_evals: Vec::new(),
+        }
+    }
+
     pub fn from_search_result(id: String, res: &SearchResult<Move>) -> Self {
         let (row, col) = if res.best_action.is_pass() {
             (None, None)
@@ -147,18 +175,22 @@ pub fn legal_moves(state: &OthelloState) -> Vec<String> {
         .collect()
 }
 
-/// Build a canonical `ClientMessage::Think` directly from an `OthelloState`.
+/// The request for the move after the last ply of `game`, with the game's moves when it began
+/// at the initial position.
 pub fn make_think_request(
     id: impl Into<String>,
-    state: &OthelloState,
-    budget: WireBudget,
+    game: &GameRecord,
+    budget: Option<WireBudget>,
 ) -> ClientMessage {
+    let state = game.last_position();
     ClientMessage::Think {
         id: id.into(),
         board: state.to_grid(),
         turn: state.turn,
-        legal_moves: legal_moves(state),
-        budget: Some(budget),
+        legal_moves: legal_moves(&state),
+        moves: (game.start == OthelloState::INITIAL)
+            .then(|| game.plies.iter().map(|p| p.mv.to_algebraic()).collect()),
+        budget,
     }
 }
 
@@ -170,13 +202,13 @@ mod tests {
     fn wire_roundtrip_and_minimal_external_reply() {
         let req = make_think_request(
             "1",
-            &OthelloState::INITIAL,
-            WireBudget {
+            &GameRecord::new(OthelloState::INITIAL),
+            Some(WireBudget {
                 max_time_ms: Some(500),
                 max_nodes: None,
                 max_depth: None,
                 analyze_all_moves: true,
-            },
+            }),
         );
         let json = serde_json::to_string(&req).unwrap();
         let parsed: ClientMessage = serde_json::from_str(&json).unwrap();
@@ -185,10 +217,12 @@ mod tests {
                 board,
                 turn,
                 legal_moves,
+                moves,
                 ..
             } => {
                 assert_eq!(turn, Side::Black);
                 assert_eq!(legal_moves.len(), 4);
+                assert_eq!(moves, Some(Vec::new()));
                 let reconstructed = OthelloState::from_grid(&board, turn).unwrap();
                 assert_eq!(reconstructed, OthelloState::INITIAL);
             }

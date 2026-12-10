@@ -48,14 +48,13 @@ enum Cmd {
         #[arg(long, default_value_t = 128)]
         tt_mb: usize,
     },
-    /// Open Othello WebSocket JSON engine server.
+    /// Open Othello WebSocket JSON server: one seat per client, any seat spec of `match`
+    /// (`--seat "gtp:edax.exe -gtp"` serves Edax).
     Serve {
         #[arg(long, default_value = "127.0.0.1:9001")]
         bind: String,
-        #[arg(long, default_value_t = 64)]
-        tt_mb: usize,
-        #[arg(long, default_value_t = 1)]
-        threads: usize,
+        #[arg(long, default_value = "engine")]
+        seat: String,
     },
 }
 
@@ -71,12 +70,12 @@ async fn main() {
             game_time_sec,
             tt_mb,
         } => gtp::run(threads, level, time_ms, game_time_sec, tt_mb),
-        Cmd::Serve {
-            bind,
-            tt_mb,
-            threads,
-        } => serve::run(&bind, tt_mb, threads)
-            .await
-            .expect("ws server error"),
+        Cmd::Serve { bind, seat } => {
+            let spec = seat::SeatSpec::parse(&seat).unwrap_or_else(|e| {
+                eprintln!("serve: {e}");
+                std::process::exit(2);
+            });
+            serve::run(&bind, spec).await.expect("ws server error")
+        }
     }
 }

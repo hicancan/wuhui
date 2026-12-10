@@ -1,9 +1,11 @@
 # WebSocket protocol (`open-othello-ws/1`)
 
-JSON text messages over one WebSocket connection. The side asking for moves (the workbench, or
-any referee) is the client; the engine is the server. `verum serve --bind HOST:PORT` serves this
-protocol, and the workbench can seat any server that speaks it as `RemoteWs`. The Rust types are
-in [`crates/verum-protocol`](../crates/verum-protocol/src/lib.rs).
+JSON text messages over one WebSocket connection. The side asking for moves (a client's remote
+seat, or any referee) is the client; the engine is the server. `verum serve --bind HOST:PORT
+--seat SPEC` serves this protocol with any seat `verum match` accepts (`engine[...]` by default,
+`gtp:<command>` puts a GTP engine such as Edax behind it), and every client can seat any server
+that speaks it as a remote seat. The Rust types are in
+[`crates/verum-protocol`](../crates/verum-protocol/src/lib.rs).
 
 ## Health check
 
@@ -33,6 +35,7 @@ in [`crates/verum-protocol`](../crates/verum-protocol/src/lib.rs).
   ],
   "turn": "black",
   "legal_moves": ["d3", "c4", "f5", "e6"],
+  "moves": [],
   "budget": { "max_time_ms": 400, "analyze_all_moves": true }
 }
 ```
@@ -42,10 +45,13 @@ in [`crates/verum-protocol`](../crates/verum-protocol/src/lib.rs).
 - `turn`: `"black"` or `"white"`.
 - `legal_moves`: squares `"a1"`…`"h8"`, or `["pass"]` when the side to move must pass. Informative;
   the server derives legality from the board.
+- `moves` (optional): the moves from the initial position that led to `board`, present when the
+  game began there. Seats that keep their own game (a GTP process) need it; the engine reads the
+  board alone.
 - `budget` (optional): any of `max_time_ms`, `max_nodes`, `max_depth`; `analyze_all_moves`
-  (default `true`) asks for a score per legal move. Without a budget the server uses 800 ms.
-  The budget is the only control: there is no endgame switch, and a score becomes exact when
-  the search reaches every terminal.
+  (default `true`) asks for a score per legal move. Without a budget the server's seat plays at
+  its own pace (`engine` alone: level 21). The budget is the only control: there is no endgame
+  switch, and a score becomes exact when the search reaches every terminal.
 
 ## Reply
 
