@@ -83,7 +83,8 @@ export interface EngineMoveReply {
   move: string;
   row: number | null;
   col: number | null;
-  score: number;
+  /** Absent when a remote engine does not report a value. */
+  score?: number;
   certainty: Certainty;
   depth: number;
   nodes: number;

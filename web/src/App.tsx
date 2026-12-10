@@ -241,11 +241,12 @@ export const App: React.FC = () => {
   const activeSeat = pos?.turn === 'white' ? whiteSeat : blackSeat;
 
   // The displayed value, Black's view: the result, else the lens, else what the record holds.
-  const moverValue = lens
-    ? { value: lens.score, exact: lens.certainty === 'exact' }
-    : ply && ply.value !== null
-      ? { value: ply.value, exact: ply.exact }
-      : null;
+  const moverValue =
+    lens?.score !== undefined
+      ? { value: lens.score, exact: lens.certainty === 'exact' }
+      : ply && ply.value !== null
+        ? { value: ply.value, exact: ply.exact }
+        : null;
   const shown =
     pos?.terminal && view?.black_discs != null
       ? { black: view.black_discs * 100, exact: true }

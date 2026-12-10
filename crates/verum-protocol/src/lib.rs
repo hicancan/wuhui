@@ -72,8 +72,9 @@ pub enum EngineMessage {
         row: Option<u8>,
         #[serde(default)]
         col: Option<u8>,
-        #[serde(default)]
-        score: Score,
+        /// Value of the position, mover's view; absent when the engine does not report one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        score: Option<Score>,
         #[serde(default = "default_heuristic")]
         certainty: Certainty,
         #[serde(default)]
@@ -122,7 +123,7 @@ impl EngineMessage {
             mv: res.best_action.to_algebraic(),
             row,
             col,
-            score: res.score,
+            score: Some(res.score),
             certainty: res.certainty,
             depth: res.depth,
             nodes: res.nodes,
@@ -197,10 +198,19 @@ mod tests {
         let minimal = r#"{"type":"move","move":"d3"}"#;
         let reply: EngineMessage = serde_json::from_str(minimal).unwrap();
         match reply {
-            EngineMessage::Move { mv, .. } => {
-                assert_eq!(Move::parse(&mv), Some(Move::parse("d3").unwrap()))
+            EngineMessage::Move {
+                mv,
+                score,
+                certainty,
+                ..
+            } => {
+                assert_eq!(Move::parse(&mv), Some(Move::parse("d3").unwrap()));
+                assert_eq!(score, None);
+                assert_eq!(certainty, Certainty::Heuristic);
             }
             _ => panic!("expected Move"),
         }
+        let json = serde_json::to_string(&serde_json::from_str::<EngineMessage>(minimal).unwrap());
+        assert!(!json.unwrap().contains("score"));
     }
 }

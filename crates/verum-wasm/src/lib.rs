@@ -138,7 +138,8 @@ impl Verum {
             mv: parse_move(&input.mv)?,
             value: input.value,
             best: input.best.as_deref().map(parse_move).transpose()?,
-            exact: input.exact,
+            // Only a reported value can be exact.
+            exact: input.exact && input.value.is_some(),
             time_ms: input.time_ms,
         };
         let at = self.position(at).map(|_| at as usize)?;
