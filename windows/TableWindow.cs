@@ -20,9 +20,10 @@ internal sealed partial class TableWindow : Window
     Seat a=new Seat.Verum(Level.Novice),b=new Seat.Verum(Level.Casual);uint pairs=1;double seconds=2;
     int cursor=-1;Flyout? chooser;
     static Geometry Wordmark => (Geometry)Microsoft.UI.Xaml.Markup.XamlBindingHelper.ConvertValue(typeof(Geometry),System.Xml.Linq.XDocument.Load(System.IO.Path.Combine(AppContext.BaseDirectory,"Assets/Wordmark.svg")).Root!.Elements().First().Attribute("d")!.Value);
+    readonly Palette colors=new();
     bool Dark=>root.ActualTheme==ElementTheme.Dark;
     bool Narrow=>root.ActualWidth<N("breakpoint.medium");
-    SolidColorBrush Ink(string role)=>new(ColorOf("color."+(Dark?"dark":"light")+"."+role));
+    SolidColorBrush Ink(string role)=>colors.Brush("color.$."+role);
     static void Identify(DependencyObject e,string name)=>AutomationProperties.SetAutomationId(e,name);
     static StackPanel Stack(double gap=0,bool row=false)=>new(){Spacing=gap,Orientation=row?Orientation.Horizontal:Orientation.Vertical};
     TextBlock Text(string label,string style="body",string color="ink"){
@@ -34,11 +35,11 @@ internal sealed partial class TableWindow : Window
         if(id!="")Identify(b,id);if(click!=null)b.Click+=(_,_)=>click();return b;
     }
     public TableWindow(){
-        board=new(table);Title=T("app.name");SystemBackdrop=new MicaBackdrop();ExtendsContentIntoTitleBar=true;
+        board=new(table,colors);Title=T("app.name");SystemBackdrop=new MicaBackdrop();ExtendsContentIntoTitleBar=true;
         AppWindow.SetIcon(System.IO.Path.Combine(AppContext.BaseDirectory,"Assets/Verum.ico"));
         root.RowDefinitions.Add(new(){Height=new GridLength(N("size.header"))});root.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});
         root.Children.Add(header);root.Children.Add(body);Grid.SetRow(body,1);Content=root;SetTheme();table.Suggest=pref.Suggest;
-        root.Loaded+=(_,_)=>{loaded=true;table.Run();};root.SizeChanged+=(_,_)=>{if(loaded)Draw();};root.ActualThemeChanged+=(_,_)=>{if(loaded)Draw();};
+        root.Loaded+=(_,_)=>{loaded=true;ApplyTheme();table.Run();};root.SizeChanged+=(_,_)=>{if(loaded)Draw();};root.ActualThemeChanged+=(_,_)=>{if(loaded)ApplyTheme();};
         table.Changed+=()=>{if(loaded)Draw();};Closed+=(_,_)=>{loaded=false;table.Stop();};
         Key(VirtualKey.Z,VirtualKeyModifiers.Control,table.Undo);Key(VirtualKey.N,VirtualKeyModifiers.Control,NewGame);
         foreach(var k in new[]{VirtualKey.Left,VirtualKey.Right,VirtualKey.Up,VirtualKey.Down})Key(k,VirtualKeyModifiers.None,()=>Arrow(k));
@@ -47,6 +48,19 @@ internal sealed partial class TableWindow : Window
     void Key(VirtualKey k,VirtualKeyModifiers mods,Action call){var acc=new KeyboardAccelerator{Key=k,Modifiers=mods};acc.Invoked+=(_,e)=>{if(mods==VirtualKeyModifiers.None && (page!="play" || root.XamlRoot!=null && FocusManager.GetFocusedElement(root.XamlRoot) is TextBox))return;if(k==VirtualKey.Enter && (cursor<0 || FocusManager.GetFocusedElement(root.XamlRoot) is not Button focus || !AutomationProperties.GetAutomationId(focus).StartsWith("square-")))return;call();e.Handled=true;};root.KeyboardAccelerators.Add(acc);}
     void Arrow(VirtualKey k){if(table.Turn is not Turn.Human h || h.Legal.Length==0)return;var order=k is VirtualKey.Up or VirtualKey.Down?h.Legal.OrderBy(n=>n%8).ThenBy(n=>n/8).ToArray():h.Legal;var step=k is VirtualKey.Left or VirtualKey.Up?-1:1;cursor=order[(Array.IndexOf(order,(byte)cursor)+step+order.Length)%order.Length];var cell=FindBoardButton(board,"square-"+cursor);cell?.Focus(FocusState.Keyboard);}
     static Button? FindBoardButton(DependencyObject o,string id){if(o is Button b && AutomationProperties.GetAutomationId(b)==id)return b;for(int i=0;i<VisualTreeHelper.GetChildrenCount(o);i++){var found=FindBoardButton(VisualTreeHelper.GetChild(o,i),id);if(found!=null)return found;}return null;}
+    void ApplyTheme(){
+        colors.Use(Dark);body.Background=Ink("paper");header.Background=colors.Brush("title-wash");
+        root.Background=Microsoft.UI.Composition.SystemBackdrops.MicaController.IsSupported()?null:Ink("paper");
+        var chrome=AppWindow.TitleBar;
+        chrome.ButtonBackgroundColor=Microsoft.UI.Colors.Transparent;chrome.ButtonInactiveBackgroundColor=Microsoft.UI.Colors.Transparent;
+        chrome.ButtonForegroundColor=Ink("ink").Color;chrome.ButtonInactiveForegroundColor=Ink("muted").Color;
+        chrome.ButtonHoverBackgroundColor=Ink("surfaceRaised").Color;chrome.ButtonHoverForegroundColor=Ink("ink").Color;
+        chrome.ButtonPressedBackgroundColor=Ink("surfaceSunken").Color;chrome.ButtonPressedForegroundColor=Ink("ink").Color;
+        int darkCaption=Dark?1:0;
+        DwmSetWindowAttribute(WinRT.Interop.WindowNative.GetWindowHandle(this),20,ref darkCaption,sizeof(int));
+    }
+    [System.Runtime.InteropServices.LibraryImport("dwmapi.dll")]
+    private static partial int DwmSetWindowAttribute(nint handle,int attribute,ref int value,int size);
     void SetTheme()=>root.RequestedTheme=pref.Theme switch{"light"=>ElementTheme.Light,"dark"=>ElementTheme.Dark,_=>ElementTheme.Default};
     void Save(Preferences p){pref=p;pref.Save();SetTheme();if(table.Suggest!=pref.Suggest){table.Suggest=pref.Suggest;table.Live();}Draw();}
     void NewGame(){page="play";cursor=-1;table.New();}
@@ -58,7 +72,7 @@ internal sealed partial class TableWindow : Window
     readonly StackPanel brandSlot=Stack(8,true),navSlot=Stack(4,true),settingsSlot=Stack(0,true);
     static SolidColorBrush ClearBrush()=>new(Microsoft.UI.Colors.Transparent);
     void Header(){
-        var style=(Dark,Narrow,page);
+        var style=(Narrow,page);
         if(headerStyle==style)return;headerStyle=style;
         if(header.ColumnDefinitions.Count==0){
             foreach(var col in new[]{GridLength.Auto,GridLength.Auto,new GridLength(1,GridUnitType.Star),GridLength.Auto})header.ColumnDefinitions.Add(new(){Width=col});
@@ -68,9 +82,6 @@ internal sealed partial class TableWindow : Window
         }
         header.Padding=new(N("space.l"),0,Math.Max(N("space.m"),AppWindow.TitleBar.RightInset/(root.XamlRoot?.RasterizationScale??1)),0);
         header.BorderBrush=Ink("line");header.BorderThickness=new(0,0,0,1);
-        AppWindow.TitleBar.ButtonBackgroundColor=Microsoft.UI.Colors.Transparent;
-        AppWindow.TitleBar.ButtonInactiveBackgroundColor=Microsoft.UI.Colors.Transparent;
-        AppWindow.TitleBar.ButtonForegroundColor=ColorOf("color."+(Dark?"dark":"light")+".ink");
         brandSlot.Children.Clear();navSlot.Children.Clear();settingsSlot.Children.Clear();
         brandSlot.VerticalAlignment=VerticalAlignment.Center;brandSlot.Margin=new(0,0,N(Narrow?"space.xs":"space.xl"),0);
         var mark=new Microsoft.UI.Xaml.Shapes.Path{Data=Wordmark,Fill=Ink("ink"),Stretch=Stretch.Uniform,Width=36,Height=26};
@@ -96,7 +107,7 @@ internal sealed partial class TableWindow : Window
         row.Children.Add(icon);row.Children.Add(Text(T(key),"label",primary?"onAction":selected?"paper":"ink"));button.Content=row;AutomationProperties.SetName(button,T(key));return button;
     }
     bool restorePlotFocus;
-    bool paintingQueued; (bool dark,bool narrow,string page)? headerStyle;
+    bool paintingQueued; (bool narrow,string page)? headerStyle;
     void Draw(){if(paintingQueued || !loaded)return; paintingQueued=true;DispatcherQueue.TryEnqueue(()=>{paintingQueued=false;if(loaded)Paint();});}
     void Paint(){
         if(table.View==null || root.ActualWidth<1)return;
@@ -114,10 +125,10 @@ internal sealed partial class TableWindow : Window
         var v=table.View;if(pref.Sound && v.Plies.Length>sounded){ElementSoundPlayer.State=ElementSoundPlayerState.On;ElementSoundPlayer.Play(ElementSoundKind.Invoke);}sounded=v.Plies.Length;int i=table.Index;var p=v.Positions[i];
         stage.Children.Add(Seats(v,p));
         // A board instance belongs to a single host between renders.
-        board=new Board(table){Previous=board.Previous};
+        board=new Board(table,colors){Previous=board.Previous};
         var area=new Grid{Width=w,Height=w};area.Children.Add(board);stage.Children.Add(area);
         var hint=table.Preview==null && i==v.Plies.Length?table.Hint:null;
-        board.Draw(v,i,pref,Dark,hint,table.Heat);
+        board.Draw(v,i,pref,hint,table.Heat);
         var value=ReadScore(v,i,hint);var bar=new Grid{Height=N("board.valueBar.height"),Background=Ink("surfaceSunken"),Margin=new(N("space.l"),0,0,0)};
         var fill=new Border{Width=Math.Max(1,(w-N("space.l"))*(.5+.5*Math.Tanh((value?.score??0)/2000.0))),HorizontalAlignment=HorizontalAlignment.Left,Background=Ink("ink")};bar.Children.Add(fill);stage.Children.Add(bar);
         if(value is {} verdict){var lead=Text(Lead(verdict),"label");lead.Margin=new(N("space.l"),N("space.xs"),0,0);stage.Children.Add(lead);}
@@ -170,7 +181,7 @@ internal sealed partial class TableWindow : Window
         double X(int n)=>8+(width-16)*n/span;
         void Line(double x,double y,double xx,double yy,string col,double weight)=>c.Children.Add(new Line{X1=x,Y1=y,X2=xx,Y2=yy,Stroke=Ink(col),StrokeThickness=weight,IsHitTestVisible=false});
         var points=new List<Point>();for(int n=0;n<=v.Plies.Length;n++)if(ReadScore(v,n,null) is {} sample)points.Add(new Point(X(n),98-Math.Clamp(sample.score/max,-1,1)*65));
-        if(points.Count>1){var area=new Polygon{Fill=Ink("surfaceSunken"),Opacity=.46,IsHitTestVisible=false};
+        if(points.Count>1){var area=new Polygon{Fill=colors.Brush("plot-wash"),IsHitTestVisible=false};
             area.Points.Add(new Point(points[0].X,98));foreach(var pt in points)area.Points.Add(pt);area.Points.Add(new Point(points[^1].X,98));c.Children.Add(area);}
         Line(0,98,width,98,"line",.7);
         for(int n=1;n<points.Count;n++)Line(points[n-1].X,points[n-1].Y,points[n].X,points[n].Y,"ink",1.15);
@@ -193,7 +204,7 @@ internal sealed partial class TableWindow : Window
         for(int j=0;j<cols;j++)grid.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});
         for(int j=0;j<v.Plies.Length;j++){if(j%cols==0)grid.RowDefinitions.Add(new(){Height=GridLength.Auto});int n=j+1;bool current=n==index;string name=Table.Square(v.Plies[j].Mv);
             var b=Button(name,()=>table.Inspect(n),"move-"+n);Flat(b);b.Padding=new(4,1,4,1);b.MinHeight=28;b.CornerRadius=new(N("radius.tile"));b.HorizontalAlignment=HorizontalAlignment.Stretch;
-            if(current){b.Background=new SolidColorBrush(ColorOf("board.disc.black.mid"));if(Dark){b.BorderBrush=Ink("faint");b.BorderThickness=new(1);}}var row=Stack(N("space.xs"),true);
+            if(current){b.Background=new SolidColorBrush(ColorOf("board.disc.black.mid"));b.BorderBrush=Ink("faint");b.BorderThickness=new(1);}var row=Stack(N("space.xs"),true);
             var ord=Text(n.ToString(),"caption","muted");var coord=Text(name,"label");if(current){ord.Foreground=new SolidColorBrush(ColorOf("color.dark.muted"));coord.Foreground=new SolidColorBrush(ColorOf("color.dark.ink"));}
             row.Children.Add(ord);row.Children.Add(Stone(v.Positions[j].Turn,8));row.Children.Add(coord);b.Content=row;AutomationProperties.SetName(b,T("review.position",("n",n),("move",name)));
             Grid.SetRow(b,j/cols);Grid.SetColumn(b,j%cols);grid.Children.Add(b);}

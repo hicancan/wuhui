@@ -18,7 +18,7 @@ internal sealed partial class TableWindow
         var field=new TextBox{PlaceholderText=T("seat.remote.placeholder")};Identify(field,"remote-url");s.Children.Add(field);
         var add=Button(T("seat.remote.add"),()=>{if(Uri.TryCreate(field.Text,UriKind.Absolute,out var u) && u.Scheme is "ws" or "wss" && string.IsNullOrEmpty(u.UserInfo)){
             var url=u.AbsoluteUri;Save(pref with {Remotes=(pref.Remotes??[]).Append(url).Distinct().ToArray()});fly.Hide();apply(new Seat.Remote(url));}else field.Description=T("seat.remote.failed");},"remote-add");s.Children.Add(add);
-        fly.Content=Scroll(s);fly.ShowAt(anchor);
+        var options=Scroll(s);options.Background=Ink("surfaceRaised");fly.Content=options;fly.ShowAt(anchor);
     }
     void SeriesPanel(StackPanel host){
         host.Children.Add(Text(T("series.title"),"title"));if(table.Contest==null){
@@ -43,8 +43,8 @@ internal sealed partial class TableWindow
         if(v.Plies.Length==0){all.Children.Add(Text(T("review.empty"),"body","muted"));return all;}
         Chart(all,v,i,width);var columns=Stack(gap,!Narrow);all.Children.Add(columns);
         var play=Stack(N("space.s"));play.Width=Narrow?width:Math.Min(466,(width-gap)*.43);columns.Children.Add(play);
-        board=new(table);var area=new Grid{Width=play.Width,Height=play.Width};area.Children.Add(board);play.Children.Add(area);
-        var selected=table.Losses.FirstOrDefault(x=>x.Ply==i);board.Draw(v,i,pref,Dark,null,false,selected);
+        board=new(table,colors);var area=new Grid{Width=play.Width,Height=play.Width};area.Children.Add(board);play.Children.Add(area);
+        var selected=table.Losses.FirstOrDefault(x=>x.Ply==i);board.Draw(v,i,pref,null,false,selected);
         var steps=Stack(N("space.s"),true);steps.HorizontalAlignment=HorizontalAlignment.Center;
         foreach(var (glyph,target) in new[]{("first",0),("prev",Math.Max(0,i-1)),("next",Math.Min(i+1,v.Plies.Length)),("last",v.Plies.Length)}){
             var step=Button(T("play.move_number",("n",target)),()=>table.Inspect(target),"step-"+glyph);Flat(step);step.Content=Glyph(glyph,Ink("ink"));steps.Children.Add(step);}
