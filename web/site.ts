@@ -40,7 +40,16 @@ function styles(route: string) {
 }
 
 export function staticPages(): Plugin {
-  return { name: 'static-pages', transformIndexHtml: { order: 'pre', handler(html, context) {
+  return { name: 'static-pages',
+    generateBundle() {
+      this.emitFile({ type: 'asset', fileName: 'edgeone.json', source: readFileSync(new URL('../edgeone.json', import.meta.url)) });
+      this.emitFile({ type: 'asset', fileName: '404.html', source: `<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="robots" content="noindex">
+<title>404 · ${esc(product.latin)}</title><main><h1>404</h1><a href="/">${esc(words['download.play_web'])}</a></main></html>
+` });
+    },
+    transformIndexHtml: { order: 'pre', handler(html, context) {
     const route = context.filename.replaceAll('\\', '/').match(/\/(download|protocol)\/index\.html$/)?.[1];
     if (!route) return html;
     const origin = new URL(product.origin);

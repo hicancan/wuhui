@@ -1,5 +1,4 @@
 {
-  "outputDirectory": "web/dist",
   "headers": [
     {
       "source": "/*",
@@ -81,24 +80,11 @@
       ]
     },
     {
-      "source": "/assets/*",
-      "headers": [
-        {
-          "key": "Cache-Control",
-          "value": "public, max-age=31536000, immutable"
-        }
-      ]
-    },
-    {
       "source": "/assets/*.wasm",
       "headers": [
         {
           "key": "Content-Type",
           "value": "application/wasm"
-        },
-        {
-          "key": "Cache-Control",
-          "value": "public, max-age=31536000, immutable"
         }
       ]
     }
