@@ -1,8 +1,8 @@
-mod arena;
 mod child;
 mod gtp;
+mod r#match;
 mod search;
-mod ws_server;
+mod serve;
 
 use clap::{Parser, Subcommand};
 
@@ -26,7 +26,7 @@ enum Cmd {
     /// for Console driven through its console, whose GTP mode ignores clocks). Child processes
     /// are started fresh for every game in their own directory. Self-play is a match of two
     /// engine seats with exploration writing a `--record`.
-    Match(arena::MatchArgs),
+    Match(r#match::MatchArgs),
     /// Search positions under one budget: an `.obf` suite (`--file`) or every move of a
     /// `.games` record (`--games`: per-move regret, or Multi-ProbCut calibration with `--calibrate`).
     /// Without `--depth` every position is solved exactly.
@@ -61,7 +61,7 @@ enum Cmd {
 #[tokio::main]
 async fn main() {
     match Cli::parse().cmd {
-        Cmd::Match(args) => arena::run(args),
+        Cmd::Match(args) => r#match::run(args),
         Cmd::Search(args) => search::run(args),
         Cmd::Gtp {
             threads,
@@ -74,7 +74,7 @@ async fn main() {
             bind,
             tt_mb,
             threads,
-        } => ws_server::run_ws_server(&bind, tt_mb, threads)
+        } => serve::run(&bind, tt_mb, threads)
             .await
             .expect("ws server error"),
     }

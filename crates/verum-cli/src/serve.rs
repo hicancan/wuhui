@@ -1,3 +1,5 @@
+//! `serve`: one engine per WebSocket client, answering Open Othello JSON requests.
+
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
@@ -5,7 +7,7 @@ use tokio_tungstenite::tungstenite::Message;
 use verum::{Engine, OthelloState, SearchBudget};
 use verum_protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 
-pub async fn run_ws_server(
+pub async fn run(
     bind: &str,
     tt_mb: usize,
     threads: usize,
