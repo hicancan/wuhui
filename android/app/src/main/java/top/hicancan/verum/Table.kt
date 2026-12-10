@@ -2,6 +2,8 @@ package top.hicancan.verum
 
 import android.app.Application
 import android.content.Context
+import android.os.Process
+import java.util.concurrent.Executors
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -22,6 +24,13 @@ class Table(app: Application) : AndroidViewModel(app) {
     fun toggle(key: String) { val x = !enabled(key); flags[key]=x; prefs.edit().putBoolean(key,x).apply(); if(key=="show_suggestion") drive() }
     var urls by mutableStateOf(prefs.getStringSet("urls", emptySet())!!.sorted())
     private val sockets = OkHttpClient.Builder().callTimeout(Duration.ofSeconds(30)).build()
+    private val searchExecutor = Executors.newSingleThreadExecutor { task ->
+        Thread({
+            Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+            task.run()
+        }, "verum-search")
+    }
+    private val searchDispatcher = searchExecutor.asCoroutineDispatcher()
     private val engine = Engine(16u,1u)
     private val reviewer = Engine(8u,1u)
     private var game = Match(Start.Initial, Seat.Human, Seat.Verum(Level.EXPERT), null)
@@ -107,7 +116,7 @@ class Table(app: Application) : AndroidViewModel(app) {
             try {
                 for(i in 0 until n) {
                     ensureActive()
-                    val row=withContext(Dispatchers.Default) { reviewer.audit(snap,i.toUInt(),hintBudget) }
+                    val row=withContext(searchDispatcher) { reviewer.audit(snap,i.toUInt(),hintBudget) }
                     if(id!=auditGeneration) return@launch
                     if(row!=null && row.regret>0) audit=(audit+row).sortedByDescending { it.regret }
                     audited=i+1
@@ -142,16 +151,16 @@ class Table(app: Application) : AndroidViewModel(app) {
         val live=game
         work=viewModelScope.launch {
             try {
-                if(clear) withContext(Dispatchers.Default){ engine.clear() }
+                if(clear) withContext(searchDispatcher){ engine.clear() }
                 when(t) {
                     is Turn.Human -> if(hint || enabled("show_suggestion")) {
-                        val r=withContext(Dispatchers.Default){engine.think(t.position,hintBudget)}
+                        val r=withContext(searchDispatcher){engine.think(t.position,hintBudget)}
                         if(id==generation) analysis=r
                     }
                     is Turn.Engine, is Turn.Remote -> {
                         val pos=if(t is Turn.Engine) t.position else (t as Turn.Remote).position
                         val began=android.os.SystemClock.elapsedRealtime()
-                        val r=if(t is Turn.Engine) withContext(Dispatchers.Default){engine.think(pos,t.budget)} else remote(t as Turn.Remote)
+                        val r=if(t is Turn.Engine) withContext(searchDispatcher){engine.think(pos,t.budget)} else remote(t as Turn.Remote)
                         if(id!=generation) return@launch
                         if(series==null && view.black!=Seat.Human && view.white!=Seat.Human)
                             delay((design.num("motion.flip").toLong()-(android.os.SystemClock.elapsedRealtime()-began)).coerceAtLeast(0))
@@ -169,5 +178,12 @@ class Table(app: Application) : AndroidViewModel(app) {
               catch(ex:Exception) { if(id==generation) { paused=true; errorKey=if(t is Turn.Remote) "seat.remote.failed" else "file.failed" } }
         }
     }
-    override fun onCleared() { halt(); stopReview(); passJob?.cancel(); sockets.dispatcher.executorService.shutdown(); game.close();series?.close();engine.close();reviewer.close() }
+    override fun onCleared() {
+        halt(); stopReview(); passJob?.cancel()
+        sockets.dispatcher.executorService.shutdown()
+        game.close(); series?.close()
+        // Release native handles on their owner, after any synchronous call has returned.
+        searchExecutor.execute { try { engine.close() } finally { reviewer.close() } }
+        searchDispatcher.close()
+    }
 }
