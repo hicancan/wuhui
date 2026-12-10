@@ -6,7 +6,7 @@ pub mod wipeout;
 
 pub use board::{
     Move, Othello, OthelloState, Side, count_last_flip, final_score_centi, flips_bb, hash_planes,
-    inverse_sym, legal_moves_bb, odd_quadrant_mask, perft, solve_tiny_empties, stability_bounds,
+    inverse_sym, legal_moves_bb, odd_quadrant_mask, solve_tiny_empties, stability_bounds,
     stable_discs_mask, transform_bb, transform_sq, transpose,
 };
 pub use endgame::{
@@ -14,10 +14,10 @@ pub use endgame::{
     stability_bounds_windowed, weighted_mobility,
 };
 pub use format::{
-    FORMAT_VERSION, FormatError, KIND_PATTERN_NNUE_V3, KIND_PATTERN_NNUE_V4, KIND_PATTERN_V2,
-    MAGIC, decode_pattern, encode_pattern, peek_kind,
+    FORMAT_VERSION, FormatError, KIND_PATTERN_NNUE_V3, MAGIC, decode_pattern, encode_pattern,
+    peek_kind,
 };
 pub use pattern::{
-    DEFAULT_STAGES, MAX_STAGES, MpcEntry, NUM_INSTANCES, NUM_PATTERNS, NnueL2, NnueResidual,
+    DEFAULT_STAGES, MAX_STAGES, MpcEntry, NUM_INSTANCES, NUM_PATTERNS, NnueResidual,
     PATTERN_SPECS, PATTERN_TABLE_STRIDE, PatternEval, STAGE_STRIDE, extract_pattern_indices,
 };

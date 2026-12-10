@@ -290,10 +290,10 @@ pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u6
 mod tests {
     use super::*;
     use crate::board::transform_sq;
-    use crate::pattern::STAGE_STRIDE;
+    use crate::pattern::{NnueResidual, STAGE_STRIDE};
 
     fn dummy_eval() -> PatternEval {
-        PatternEval::new(vec![0i16; 2 * STAGE_STRIDE], vec![])
+        PatternEval::new(vec![0i16; 2 * STAGE_STRIDE], vec![], NnueResidual::zero(32, 2))
     }
 
     fn verify_proof_independent(root: OthelloState, proof: &Proof) {

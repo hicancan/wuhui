@@ -156,7 +156,7 @@ const DIAG_MASKS: [u64; 18] = [
 ];
 
 /// Canonical D4-mirror mapping table: `canon_map[idx] -> packed_slot` in `0..PACKED_STAGE_STRIDE`.
-/// Enables lossless ~37% disk compression for `AOTH` PatternV2 while keeping flat O(1) runtime LUTs.
+/// Enables lossless ~37% disk compression for `AOTH` pattern weights while keeping flat O(1) runtime LUTs.
 pub struct CanonicalPacking {
     pub packed_stage_stride: usize,
     pub expand_from_packed: Vec<u32>, // length = STAGE_STRIDE
@@ -795,25 +795,15 @@ fn build_bt_weights(weights: &[i16], num_stages: usize) -> Vec<i16> {
     out
 }
 
-/// Optional per-stage Layer 2 (`H -> L2 -> 1`) micro-MLP for `KIND_PATTERN_NNUE_V4` (`H=64, L2=16`).
-#[derive(Clone)]
-pub struct NnueL2 {
-    pub l2_dim: usize,
-    pub l2_w: Vec<i8>,      // num_stages * l2_dim * hidden, strictly in [-127, 127] (zero maddubs overflow!)
-    pub l2_b: Vec<i16>,     // num_stages * l2_dim (scale 128)
-    pub l2_out_w: Vec<i16>, // num_stages * l2_dim (scale 3200 -> dot >> 12 = centi-discs)
-}
-
-/// Stage-shared quantized `int8/int16` nonlinear residual head (Othello-NNUE V3 1L-SCReLU & V4 2L-vpmaddubsw).
+/// Stage-shared quantized `int8/int16` nonlinear residual head (Othello-NNUE V3 1L-SCReLU).
 #[derive(Clone)]
 pub struct NnueResidual {
     pub hidden: usize,
     pub emb_bt: Vec<i8>,   // PATTERN_TABLE_STRIDE * hidden
     pub emb_mob: Vec<i8>,  // (2 * MOB_BINS) * hidden
-    pub st_bias: Vec<i16>, // num_stages * hidden (V3: scale 64; V4: scale 128)
-    pub out_w: Vec<i16>,   // num_stages * hidden (V3: SCReLU scale 400; V4: CReLU skip scale 3200)
+    pub st_bias: Vec<i16>, // num_stages * hidden (scale 64)
+    pub out_w: Vec<i16>,   // num_stages * hidden (SCReLU scale 400)
     pub out_b: Vec<i16>,   // num_stages (centi-discs)
-    pub l2: Option<NnueL2>,
 }
 
 impl NnueResidual {
@@ -825,18 +815,6 @@ impl NnueResidual {
         out_w: Vec<i16>,
         out_b: Vec<i16>,
     ) -> Self {
-        Self::new_with_l2(hidden, num_stages, emb_old, st_bias, out_w, out_b, None)
-    }
-
-    pub fn new_with_l2(
-        hidden: usize,
-        num_stages: usize,
-        emb_old: Vec<i8>,
-        st_bias: Vec<i16>,
-        out_w: Vec<i16>,
-        out_b: Vec<i16>,
-        l2: Option<NnueL2>,
-    ) -> Self {
         let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
         assert_eq!(emb_old.len(), feat_space * hidden);
         let bt_to_old = bt_to_old_table();
@@ -847,7 +825,21 @@ impl NnueResidual {
             emb_bt[dst_off..dst_off + hidden].copy_from_slice(&emb_old[src_off..src_off + hidden]);
         }
         let emb_mob = emb_old[PATTERN_TABLE_STRIDE * hidden..].to_vec();
-        Self::from_bt(hidden, num_stages, emb_bt, emb_mob, st_bias, out_w, out_b, l2)
+        Self::from_bt(hidden, num_stages, emb_bt, emb_mob, st_bias, out_w, out_b)
+    }
+
+    /// All-zero residual: the evaluator reduces exactly to its linear backbone.
+    #[cfg(test)]
+    pub(crate) fn zero(hidden: usize, num_stages: usize) -> Self {
+        let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
+        Self::new(
+            hidden,
+            num_stages,
+            vec![0; feat_space * hidden],
+            vec![0; num_stages * hidden],
+            vec![0; num_stages * hidden],
+            vec![0; num_stages],
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -859,7 +851,6 @@ impl NnueResidual {
         st_bias: Vec<i16>,
         out_w: Vec<i16>,
         out_b: Vec<i16>,
-        l2: Option<NnueL2>,
     ) -> Self {
         assert!(hidden == 32 || hidden == 64, "NNUE hidden must be 32 or 64");
         assert_eq!(emb_bt.len(), PATTERN_TABLE_STRIDE * hidden);
@@ -867,17 +858,6 @@ impl NnueResidual {
         assert_eq!(st_bias.len(), num_stages * hidden);
         assert_eq!(out_w.len(), num_stages * hidden);
         assert_eq!(out_b.len(), num_stages);
-        if let Some(ref layer2) = l2 {
-            assert_eq!(hidden, 64, "NNUE V4 2-layer requires hidden == 64");
-            assert_eq!(layer2.l2_dim, 16, "NNUE V4 2-layer requires l2_dim == 16");
-            assert_eq!(layer2.l2_w.len(), num_stages * layer2.l2_dim * hidden);
-            assert_eq!(layer2.l2_b.len(), num_stages * layer2.l2_dim);
-            assert_eq!(layer2.l2_out_w.len(), num_stages * layer2.l2_dim);
-            debug_assert!(
-                layer2.l2_w.iter().all(|&v| v != i8::MIN),
-                "l2_w must stay in [-127, 127] so vpmaddubsw never saturates"
-            );
-        }
         Self {
             hidden,
             emb_bt,
@@ -885,7 +865,6 @@ impl NnueResidual {
             st_bias,
             out_w,
             out_b,
-            l2,
         }
     }
 
@@ -1000,147 +979,6 @@ impl NnueResidual {
         ((dot_i64 >> 16) as i32) + ob
     }
 
-    /// Reference portable scalar 2-layer `SCReLU-Skip + 64 -> 16 -> 1` head (`V4`, strict superset of `V3`).
-    #[cfg(any(test, not(all(target_arch = "x86_64", target_feature = "avx2"))))]
-    #[inline(always)]
-    fn two_layer_head_scalar(&self, acc: &[i16], stage: usize, l2: &NnueL2) -> i32 {
-        let base = stage * 64;
-        let sb = &self.st_bias[base..base + 64];
-        let ow = &self.out_w[base..base + 64];
-        let ob = self.out_b[stage] as i32;
-
-        let mut c1 = [0u8; 64];
-        let mut dot1_i64: i64 = 0;
-        for k in 0..64 {
-            let ck = (acc[k] as i32 + sb[k] as i32).clamp(0, 127);
-            c1[k] = ck as u8;
-            dot1_i64 += ((ck * ck) as i64) * (ow[k] as i64);
-        }
-        let res1 = (dot1_i64 >> 16) as i32;
-
-        let l2_w_stage = &l2.l2_w[stage * (16 * 64)..(stage + 1) * (16 * 64)];
-        let l2_b_stage = &l2.l2_b[stage * 16..(stage + 1) * 16];
-        let l2_ow_stage = &l2.l2_out_w[stage * 16..(stage + 1) * 16];
-
-        let mut dot2_out: i32 = 0;
-        for m in 0..16 {
-            let row = &l2_w_stage[m * 64..(m + 1) * 64];
-            let mut dot_m: i32 = 0;
-            for k in 0..64 {
-                dot_m += (c1[k] as i32) * (row[k] as i32);
-            }
-            let z2 = ((dot_m >> 4) + (l2_b_stage[m] as i32)).clamp(0, 127);
-            dot2_out += z2 * (l2_ow_stage[m] as i32);
-        }
-        let res2 = dot2_out >> 12;
-        res1 + res2 + ob
-    }
-
-    /// Overflow-proof ~24-cycle AVX2 `SCReLU-Skip + vpmaddubsw 64 -> 16 -> 1` head (`V4`).
-    /// Strict superset of `V3` (`l2_out_w = 0` is bit-for-bit identical to `screlu_head`) and
-    /// bit-for-bit identical to `two_layer_head_scalar` (max `maddubs` pair `127*127*2 = 32,258 <= 32,767`).
-    #[inline(always)]
-    fn two_layer_head(&self, acc: &[i16], stage: usize, l2: &NnueL2) -> i32 {
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        unsafe {
-            use std::arch::x86_64::*;
-            let base = stage * 64;
-            let ap = acc.as_ptr() as *const __m256i;
-            let bp = self.st_bias.as_ptr().add(base) as *const __m256i;
-            let wp = self.out_w.as_ptr().add(base) as *const __m256i;
-
-            let zero = _mm256_setzero_si256();
-            let v127_16 = _mm256_set1_epi16(127);
-            let ones_16 = _mm256_set1_epi16(1);
-
-            let c0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(ap), _mm256_loadu_si256(bp)), zero), v127_16);
-            let c1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(ap.add(1)), _mm256_loadu_si256(bp.add(1))), zero), v127_16);
-            let c2 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(ap.add(2)), _mm256_loadu_si256(bp.add(2))), zero), v127_16);
-            let c3 = _mm256_min_epi16(_mm256_max_epi16(_mm256_add_epi16(_mm256_loadu_si256(ap.add(3)), _mm256_loadu_si256(bp.add(3))), zero), v127_16);
-
-            // 1L SCReLU skip (`c^2 · out_w >> 16`, exact match to `screlu_head`!)
-            let mut dot1_i64: i64 = 0;
-            for (c_vec, k) in [(c0, 0usize), (c1, 1), (c2, 2), (c3, 3)] {
-                let sq = _mm256_mullo_epi16(c_vec, c_vec);
-                let prod = _mm256_madd_epi16(sq, _mm256_loadu_si256(wp.add(k)));
-                let mut lanes = [0i32; 8];
-                _mm256_storeu_si256(lanes.as_mut_ptr() as *mut __m256i, prod);
-                dot1_i64 += (lanes[0] as i64)
-                    + (lanes[1] as i64)
-                    + (lanes[2] as i64)
-                    + (lanes[3] as i64)
-                    + (lanes[4] as i64)
-                    + (lanes[5] as i64)
-                    + (lanes[6] as i64)
-                    + (lanes[7] as i64);
-            }
-            let res1 = (dot1_i64 >> 16) as i32;
-
-            // Pack `c0..c3` (`i16 ∈ [0,127]`) into sequential `u8` `[0..31]` and `[32..63]`
-            let u_lo = _mm256_permute4x64_epi64(_mm256_packus_epi16(c0, c1), 0b11_01_10_00);
-            let u_hi = _mm256_permute4x64_epi64(_mm256_packus_epi16(c2, c3), 0b11_01_10_00);
-
-            // 4-row batched `vpmaddubsw` across all 16 L2 neurons
-            let w2_base = l2.l2_w.as_ptr().add(stage * (16 * 64));
-            let mut dots16 = [0i32; 16];
-            for g in 0..4usize {
-                let r_ptr = w2_base.add(g * 4 * 64);
-                let p0 = _mm256_add_epi32(
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, _mm256_loadu_si256(r_ptr as *const __m256i)), ones_16),
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, _mm256_loadu_si256(r_ptr.add(32) as *const __m256i)), ones_16),
-                );
-                let p1 = _mm256_add_epi32(
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, _mm256_loadu_si256(r_ptr.add(64) as *const __m256i)), ones_16),
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, _mm256_loadu_si256(r_ptr.add(96) as *const __m256i)), ones_16),
-                );
-                let p2 = _mm256_add_epi32(
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, _mm256_loadu_si256(r_ptr.add(128) as *const __m256i)), ones_16),
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, _mm256_loadu_si256(r_ptr.add(160) as *const __m256i)), ones_16),
-                );
-                let p3 = _mm256_add_epi32(
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_lo, _mm256_loadu_si256(r_ptr.add(192) as *const __m256i)), ones_16),
-                    _mm256_madd_epi16(_mm256_maddubs_epi16(u_hi, _mm256_loadu_si256(r_ptr.add(224) as *const __m256i)), ones_16),
-                );
-                let h01 = _mm256_hadd_epi32(p0, p1);
-                let h23 = _mm256_hadd_epi32(p2, p3);
-                let h0123 = _mm256_hadd_epi32(h01, h23);
-                let sum4 = _mm_add_epi32(_mm256_castsi256_si128(h0123), _mm256_extracti128_si256(h0123, 1));
-                _mm_storeu_si128(dots16.as_mut_ptr().add(g * 4) as *mut __m128i, _mm_srai_epi32(sum4, 4));
-            }
-
-            let d_lo = _mm256_loadu_si256(dots16.as_ptr() as *const __m256i);
-            let d_hi = _mm256_loadu_si256(dots16.as_ptr().add(8) as *const __m256i);
-            let b_ptr = l2.l2_b.as_ptr().add(stage * 16) as *const __m128i;
-            let b_lo = _mm256_cvtepi16_epi32(_mm_loadu_si128(b_ptr));
-            let b_hi = _mm256_cvtepi16_epi32(_mm_loadu_si128(b_ptr.add(1)));
-            let v127_32 = _mm256_set1_epi32(127);
-            let z_lo = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(d_lo, b_lo), zero), v127_32);
-            let z_hi = _mm256_min_epi32(_mm256_max_epi32(_mm256_add_epi32(d_hi, b_hi), zero), v127_32);
-            let z16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(z_lo, z_hi), 0b11_01_10_00);
-            let ow2 = _mm256_loadu_si256(l2.l2_out_w.as_ptr().add(stage * 16) as *const __m256i);
-            let s2 = _mm256_madd_epi16(z16, ow2);
-            let s2_128 = _mm_add_epi32(_mm256_castsi256_si128(s2), _mm256_extracti128_si256(s2, 1));
-            let s2_h = _mm_hadd_epi32(s2_128, s2_128);
-            let dot2_out = _mm_cvtsi128_si32(_mm_hadd_epi32(s2_h, s2_h));
-            let res2 = dot2_out >> 12;
-
-            res1 + res2 + (self.out_b[stage] as i32)
-        }
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        {
-            self.two_layer_head_scalar(acc, stage, l2)
-        }
-    }
-
-    #[inline(always)]
-    fn eval_head<const H: usize>(&self, acc: &[i16; H], stage: usize) -> i32 {
-        if let Some(ref l2) = self.l2 {
-            self.two_layer_head(acc, stage, l2)
-        } else {
-            self.screlu_head::<H>(acc, stage)
-        }
-    }
-
     #[cfg(test)]
     #[inline(always)]
     fn eval_old_indices<const H: usize>(
@@ -1157,7 +995,7 @@ impl NnueResidual {
         let mob_ptr = self.emb_mob.as_ptr();
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add(my_mob * H) });
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add((MOB_BINS + opp_mob) * H) });
-        self.eval_head::<H>(&acc, stage)
+        self.screlu_head::<H>(&acc, stage)
     }
 
     #[inline(always)]
@@ -1290,7 +1128,7 @@ impl NnueResidual {
         let mob_ptr = self.emb_mob.as_ptr();
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add(my_mob * H) });
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add((MOB_BINS + opp_mob) * H) });
-        quantize_leaf_disc(lin_total + self.eval_head::<H>(&acc, stage))
+        quantize_leaf_disc(lin_total + self.screlu_head::<H>(&acc, stage))
     }
 
     #[inline(always)]
@@ -1306,265 +1144,7 @@ impl NnueResidual {
         let mob_ptr = self.emb_mob.as_ptr();
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add(my_mob * H) });
         Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add((MOB_BINS + opp_mob) * H) });
-        self.eval_head::<H>(&acc, stage)
-    }
-}
-
-/// L2-resident (`269.1 KiB`) standalone single-stage 16-instance (1 AVX2 YMM register)
-/// anti-symmetric endgame move-ordering evaluator (`edge_2x` + `corner_3x3` + `corner_2x5`,
-/// matching `PATTERN_SPECS[0..3]` / first 16 lanes of `BtVec`).
-pub const EO16_NUM_INSTANCES: usize = 16;
-pub const EO16_TABLE_LEN: usize = 59_049 + 19_683 + 59_049; // 137,781 (269.1 KiB in i16)
-
-/// Single 256-bit AVX2 YMM register holding all 16 `EndOrderEval` balanced-ternary feature indices
-/// (`Black = 0, Empty = 1, White = 2`).
-#[repr(C, align(32))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Eo16Vec(pub [u16; EO16_NUM_INSTANCES]);
-
-impl Default for Eo16Vec {
-    #[inline(always)]
-    fn default() -> Self {
-        Self([0u16; EO16_NUM_INSTANCES])
-    }
-}
-
-struct Eo16Tables {
-    delta1: [Eo16Vec; 64],
-    delta2: [Eo16Vec; 64],
-    inst_offsets: [usize; EO16_NUM_INSTANCES],
-}
-
-fn eo16_tables() -> &'static Eo16Tables {
-    static TABLES: OnceLock<Eo16Tables> = OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut delta1 = [Eo16Vec([0u16; EO16_NUM_INSTANCES]); 64];
-        let mut delta2 = [Eo16Vec([0u16; EO16_NUM_INSTANCES]); 64];
-        let mut inst_offsets = [0usize; EO16_NUM_INSTANCES];
-
-        let mut inst_i = 0usize;
-        let mut offset = 0usize;
-        for spec in &PATTERN_SPECS[..3] {
-            let k = spec.base_cells.len();
-            let mut pows = [1u16; 10];
-            for p in (0..k.saturating_sub(1)).rev() {
-                pows[p] = pows[p + 1] * 3;
-            }
-            for &sym in spec.syms {
-                inst_offsets[inst_i] = offset;
-                for (pos, &base_sq) in spec.base_cells.iter().enumerate() {
-                    let sq = transform_sq(base_sq, sym) as usize;
-                    delta1[sq].0[inst_i] += pows[pos];
-                    delta2[sq].0[inst_i] += pows[pos] * 2;
-                }
-                inst_i += 1;
-            }
-            offset += spec.size;
-        }
-        assert_eq!(inst_i, EO16_NUM_INSTANCES);
-        assert_eq!(offset, EO16_TABLE_LEN);
-        Eo16Tables {
-            delta1,
-            delta2,
-            inst_offsets,
-        }
-    })
-}
-
-/// Zero-loop balanced-ternary (`Black=0, Empty=1, White=2`) extraction of the 16 `EndOrderEval`
-/// instances (`edge_2x` 0..4, `corner_3x3` 4..8, `corner_2x5` 8..16) via byte LUTs (~18 cycles,
-/// 10x faster than a 50-disc bit-scan loop!). Called lazily ONLY on Pass 2B multi-sibling nodes.
-#[inline]
-pub fn extract_eo16_features(black: u64, white: u64) -> Eo16Vec {
-    let luts = row_luts();
-    let t_b = transpose(black);
-    let t_w = transpose(white);
-    let rb = black.to_le_bytes();
-    let rw = white.to_le_bytes();
-    let cb = t_b.to_le_bytes();
-    let cw = t_w.to_le_bytes();
-
-    #[inline(always)]
-    fn cell_bt(black: u64, white: u64, sq: u8) -> i32 {
-        1 + (((white >> sq) & 1) as i32) - (((black >> sq) & 1) as i32)
-    }
-    #[inline(always)]
-    fn line8_bt(luts: &RowLuts, bb: u8, bw: u8) -> i32 {
-        3280 + (luts.fwd[bw as usize] as i32) - (luts.fwd[bb as usize] as i32)
-    }
-    #[inline(always)]
-    fn c3_lo_bt(luts: &RowLuts, bb: u8, bw: u8) -> i32 {
-        13 + (luts.c3[(bw & 7) as usize] as i32) - (luts.c3[(bb & 7) as usize] as i32)
-    }
-    #[inline(always)]
-    fn c3_hi_bt(luts: &RowLuts, bb: u8, bw: u8) -> i32 {
-        13 + (luts.c3_rev[(bw >> 5) as usize] as i32) - (luts.c3_rev[(bb >> 5) as usize] as i32)
-    }
-    #[inline(always)]
-    fn c5_lo_bt(luts: &RowLuts, bb: u8, bw: u8) -> i32 {
-        121 + (luts.c5[(bw & 31) as usize] as i32) - (luts.c5[(bb & 31) as usize] as i32)
-    }
-    #[inline(always)]
-    fn c5_hi_bt(luts: &RowLuts, bb: u8, bw: u8) -> i32 {
-        121 + (luts.c5_rev[(bw >> 3) as usize] as i32) - (luts.c5_rev[(bb >> 3) as usize] as i32)
-    }
-
-    let mut out = Eo16Vec::default();
-    let v = &mut out.0;
-    // 0..4: edge_2x (syms 0, 2, 4, 6)
-    v[0] = (line8_bt(luts, rb[0], rw[0]) * 9 + cell_bt(black, white, 9) * 3 + cell_bt(black, white, 14)) as u16;
-    v[1] = (line8_bt(luts, rb[7], rw[7]) * 9 + cell_bt(black, white, 49) * 3 + cell_bt(black, white, 54)) as u16;
-    v[2] = (line8_bt(luts, cb[0], cw[0]) * 9 + cell_bt(black, white, 9) * 3 + cell_bt(black, white, 49)) as u16;
-    v[3] = (line8_bt(luts, cb[7], cw[7]) * 9 + cell_bt(black, white, 14) * 3 + cell_bt(black, white, 54)) as u16;
-    // 4..8: corner_3x3 (syms 0, 1, 2, 3)
-    v[4] = (c3_lo_bt(luts, rb[0], rw[0]) * 729 + c3_lo_bt(luts, rb[1], rw[1]) * 27 + c3_lo_bt(luts, rb[2], rw[2])) as u16;
-    v[5] = (c3_hi_bt(luts, rb[0], rw[0]) * 729 + c3_hi_bt(luts, rb[1], rw[1]) * 27 + c3_hi_bt(luts, rb[2], rw[2])) as u16;
-    v[6] = (c3_lo_bt(luts, rb[7], rw[7]) * 729 + c3_lo_bt(luts, rb[6], rw[6]) * 27 + c3_lo_bt(luts, rb[5], rw[5])) as u16;
-    v[7] = (c3_hi_bt(luts, rb[7], rw[7]) * 729 + c3_hi_bt(luts, rb[6], rw[6]) * 27 + c3_hi_bt(luts, rb[5], rw[5])) as u16;
-    // 8..16: corner_2x5 (syms 0..8)
-    v[8] = (c5_lo_bt(luts, rb[0], rw[0]) * 243 + c5_lo_bt(luts, rb[1], rw[1])) as u16;
-    v[9] = (c5_hi_bt(luts, rb[0], rw[0]) * 243 + c5_hi_bt(luts, rb[1], rw[1])) as u16;
-    v[10] = (c5_lo_bt(luts, rb[7], rw[7]) * 243 + c5_lo_bt(luts, rb[6], rw[6])) as u16;
-    v[11] = (c5_hi_bt(luts, rb[7], rw[7]) * 243 + c5_hi_bt(luts, rb[6], rw[6])) as u16;
-    v[12] = (c5_lo_bt(luts, cb[0], cw[0]) * 243 + c5_lo_bt(luts, cb[1], cw[1])) as u16;
-    v[13] = (c5_hi_bt(luts, cb[0], cw[0]) * 243 + c5_hi_bt(luts, cb[1], cw[1])) as u16;
-    v[14] = (c5_lo_bt(luts, cb[7], cw[7]) * 243 + c5_lo_bt(luts, cb[6], cw[6])) as u16;
-    v[15] = (c5_hi_bt(luts, cb[7], cw[7]) * 243 + c5_hi_bt(luts, cb[6], cw[6])) as u16;
-    out
-}
-
-/// 1-YMM-register (~3 cycles) incremental Black-POV move update for `Eo16Vec`.
-#[inline(always)]
-pub fn eo16_apply_move(v: Eo16Vec, is_black: bool, sq: u8, mut flips: u64) -> Eo16Vec {
-    let tbl = eo16_tables();
-    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-    unsafe {
-        use std::arch::x86_64::*;
-        let mut acc = _mm256_load_si256(v.0.as_ptr() as *const __m256i);
-        let d1 = _mm256_load_si256(
-            tbl.delta1.get_unchecked(sq as usize).0.as_ptr() as *const __m256i,
-        );
-        if is_black {
-            acc = _mm256_sub_epi16(acc, d1);
-            while flips != 0 {
-                let f = flips.trailing_zeros() as usize;
-                flips &= flips - 1;
-                let d2 = _mm256_load_si256(tbl.delta2.get_unchecked(f).0.as_ptr() as *const __m256i);
-                acc = _mm256_sub_epi16(acc, d2);
-            }
-        } else {
-            acc = _mm256_add_epi16(acc, d1);
-            while flips != 0 {
-                let f = flips.trailing_zeros() as usize;
-                flips &= flips - 1;
-                let d2 = _mm256_load_si256(tbl.delta2.get_unchecked(f).0.as_ptr() as *const __m256i);
-                acc = _mm256_add_epi16(acc, d2);
-            }
-        }
-        let mut out = Eo16Vec::default();
-        _mm256_store_si256(out.0.as_mut_ptr() as *mut __m256i, acc);
-        out
-    }
-
-    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-    {
-        let mut out = v;
-        let d1 = &tbl.delta1[sq as usize].0;
-        if is_black {
-            for i in 0..EO16_NUM_INSTANCES {
-                out.0[i] = out.0[i].wrapping_sub(d1[i]);
-            }
-            while flips != 0 {
-                let f = flips.trailing_zeros() as usize;
-                flips &= flips - 1;
-                let d2 = &tbl.delta2[f].0;
-                for i in 0..EO16_NUM_INSTANCES {
-                    out.0[i] = out.0[i].wrapping_sub(d2[i]);
-                }
-            }
-        } else {
-            for i in 0..EO16_NUM_INSTANCES {
-                out.0[i] = out.0[i].wrapping_add(d1[i]);
-            }
-            while flips != 0 {
-                let f = flips.trailing_zeros() as usize;
-                flips &= flips - 1;
-                let d2 = &tbl.delta2[f].0;
-                for i in 0..EO16_NUM_INSTANCES {
-                    out.0[i] = out.0[i].wrapping_add(d2[i]);
-                }
-            }
-        }
-        out
-    }
-}
-
-/// Standalone single-stage L2-resident (`269.1 KiB`) endgame move-ordering evaluator.
-#[derive(Clone)]
-pub struct EndOrderEval {
-    pub weights: Vec<i16>, // length == EO16_TABLE_LEN (137,781), anti-symmetric & mirror-symmetric
-    pub w_dd: i32,         // centi-disc weight per `(my_discs - opp_discs)`
-    pub w_c16: i32,        // centi-disc weight per `(my_center16 - opp_center16)`
-}
-
-impl EndOrderEval {
-    pub fn new(weights: Vec<i16>, w_dd: i32, w_c16: i32) -> Self {
-        assert_eq!(weights.len(), EO16_TABLE_LEN);
-        let _ = eo16_tables();
-        Self {
-            weights,
-            w_dd,
-            w_c16,
-        }
-    }
-
-    #[inline(always)]
-    pub fn full_sum(&self, v: &Eo16Vec) -> i32 {
-        let offs = &eo16_tables().inst_offsets;
-        let w = self.weights.as_ptr();
-        let mut acc = 0i32;
-        for i in 0..EO16_NUM_INSTANCES {
-            acc += unsafe { *w.add(offs[i] + v.0[i] as usize) } as i32;
-        }
-        acc
-    }
-
-    /// 1-YMM differential evaluation (~6 cycles): updates ONLY the ~5 changed instances!
-    #[inline(always)]
-    pub fn diff_sum(&self, base_sum: i32, base_v: &Eo16Vec, child_v: &Eo16Vec) -> i32 {
-        let mut sum = base_sum;
-        let offs = &eo16_tables().inst_offsets;
-        let w = self.weights.as_ptr();
-
-        #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-        unsafe {
-            use std::arch::x86_64::*;
-            let eq = _mm256_cmpeq_epi16(
-                _mm256_load_si256(base_v.0.as_ptr() as *const __m256i),
-                _mm256_load_si256(child_v.0.as_ptr() as *const __m256i),
-            );
-            let mut m = (!(_mm256_movemask_epi8(eq) as u32)) & 0x5555_5555;
-            while m != 0 {
-                let i = (m.trailing_zeros() >> 1) as usize;
-                m &= m - 1;
-                let o = *offs.get_unchecked(i);
-                sum += (*w.add(o + *child_v.0.get_unchecked(i) as usize) as i32)
-                    - (*w.add(o + *base_v.0.get_unchecked(i) as usize) as i32);
-            }
-        }
-
-        #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-        unsafe {
-            for i in 0..EO16_NUM_INSTANCES {
-                let nv = child_v.0[i];
-                let ov = base_v.0[i];
-                if nv != ov {
-                    let o = offs[i];
-                    sum += (*w.add(o + nv as usize) as i32) - (*w.add(o + ov as usize) as i32);
-                }
-            }
-        }
-        sum
+        self.screlu_head::<H>(&acc, stage)
     }
 }
 
@@ -1578,14 +1158,13 @@ pub struct MpcEntry {
 }
 
 /// Parity-stratified 50-instance D4 Pattern Evaluator with 64-bin nonlinear mobility LUT,
-/// optional AVX2 Othello-NNUE SCReLU residual head, and balanced-ternary incremental `depth 1..2` kernel.
+/// AVX2 Othello-NNUE SCReLU residual head, and balanced-ternary incremental `depth 1..2` kernel.
 #[derive(Clone)]
 pub struct PatternEval {
     pub num_stages: usize,
     weights_bt: Vec<i16>,
     stage_tails: Vec<[i16; 1 + 2 * MOB_BINS]>, // [0]=bias, [1..33]=my_mob, [33..65]=opp_mob (3.9 KiB L1!)
-    pub nnue: Option<NnueResidual>,
-    pub end_order: Option<EndOrderEval>,
+    pub nnue: NnueResidual,
     pub mpc_table: Vec<(u8, u8, MpcEntry)>,
     mpc_grid: [[Option<MpcEntry>; MAX_MPC_DEPTH]; MAX_STAGES],
     pub mpc_t_sigma: f32,
@@ -1605,15 +1184,7 @@ fn quantize_leaf_disc(raw: i32) -> Score {
 }
 
 impl PatternEval {
-    pub fn new(weights: Vec<i16>, mpc_table: Vec<(u8, u8, MpcEntry)>) -> Self {
-        Self::new_with_nnue(weights, mpc_table, None)
-    }
-
-    pub fn new_with_nnue(
-        weights: Vec<i16>,
-        mpc_table: Vec<(u8, u8, MpcEntry)>,
-        nnue: Option<NnueResidual>,
-    ) -> Self {
+    pub fn new(weights: Vec<i16>, mpc_table: Vec<(u8, u8, MpcEntry)>, nnue: NnueResidual) -> Self {
         assert!(weights.len() % STAGE_STRIDE == 0 && !weights.is_empty());
         let num_stages = weights.len() / STAGE_STRIDE;
         let weights_bt = build_bt_weights(&weights, num_stages);
@@ -1635,7 +1206,7 @@ impl PatternEval {
         weights_bt: Vec<i16>,
         stage_tails: Vec<[i16; 1 + 2 * MOB_BINS]>,
         mpc_table: Vec<(u8, u8, MpcEntry)>,
-        nnue: Option<NnueResidual>,
+        nnue: NnueResidual,
     ) -> Self {
         assert!(num_stages > 0 && num_stages <= MAX_STAGES);
         assert_eq!(weights_bt.len(), num_stages * PATTERN_TABLE_STRIDE);
@@ -1652,7 +1223,6 @@ impl PatternEval {
             weights_bt,
             stage_tails,
             nnue,
-            end_order: None,
             mpc_table,
             mpc_grid,
             mpc_t_sigma: 1.15,
@@ -1712,13 +1282,11 @@ impl PatternEval {
         for i in 0..NUM_INSTANCES {
             acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
         }
-        if let Some(ref nnue) = self.nnue {
-            acc += if nnue.hidden == 32 {
-                nnue.eval_bt_full::<32>(&v, mm, om, stage, bt)
-            } else {
-                nnue.eval_bt_full::<64>(&v, mm, om, stage, bt)
-            };
-        }
+        acc += if self.nnue.hidden == 32 {
+            self.nnue.eval_bt_full::<32>(&v, mm, om, stage, bt)
+        } else {
+            self.nnue.eval_bt_full::<64>(&v, mm, om, stage, bt)
+        };
         quantize_leaf_disc(acc)
     }
 
@@ -1809,46 +1377,6 @@ impl PatternEval {
         let my_mob = legal_moves_bb(me, opp).count_ones() as usize;
         let opp_mob = legal_moves_bb(opp, me).count_ones() as usize;
         self.evaluate_planes_with_mobs(me, opp, ply, my_mob, opp_mob)
-    }
-
-    /// Ultra-fast leaf evaluation directly from incremental balanced-ternary feature vector `f`.
-    #[inline(always)]
-    fn eval_0_bt(
-        &self,
-        me: u64,
-        opp: u64,
-        is_black: bool,
-        ply: u16,
-        f: &BtVec,
-        bt: &BtTables,
-    ) -> (Score, bool) {
-        let my_m = legal_moves_bb(me, opp);
-        let opp_m = legal_moves_bb(opp, me);
-        if my_m == 0 && opp_m == 0 {
-            return (final_score_centi(me, opp), true);
-        }
-        let stage = self.stage_for_ply(ply);
-        let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
-        let tail = &self.stage_tails[stage];
-        let v = if is_black { *f } else { bt_swap_color(f, bt) };
-        let offs = &bt.inst_offsets;
-
-        let mm = (my_m.count_ones() as usize).min(MOB_BINS - 1);
-        let om = (opp_m.count_ones() as usize).min(MOB_BINS - 1);
-        let mut acc: i32 = tail[0] as i32
-            + tail[1 + mm] as i32
-            + tail[1 + MOB_BINS + om] as i32;
-        for i in 0..NUM_INSTANCES {
-            acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
-        }
-        if let Some(ref nnue) = self.nnue {
-            acc += if nnue.hidden == 32 {
-                nnue.eval_bt_full::<32>(&v, mm, om, stage, bt)
-            } else {
-                nnue.eval_bt_full::<64>(&v, mm, om, stage, bt)
-            };
-        }
-        (quantize_leaf_disc(acc), false)
     }
 
     #[inline(always)]
@@ -2076,7 +1604,7 @@ impl PatternEval {
     }
 
     /// Depth-1 incremental AVX2 search: updates all 50 patterns in ~5 cycles per move,
-    /// and when Othello-NNUE is attached, updates ONLY changed pattern embeddings via AVX2 diff mask!
+    /// and updates ONLY the changed Othello-NNUE embedding rows via the AVX2 diff mask!
     #[inline]
     fn eval_1_bt(
         &self,
@@ -2100,48 +1628,12 @@ impl PatternEval {
             return (-s, ex);
         }
 
-        if let Some(ref nnue) = self.nnue {
-            return if nnue.hidden == 32 {
-                self.eval_1_bt_nnue::<32>(nnue, me, opp, is_black, ply, f, alpha, beta, nodes, bt)
-            } else {
-                self.eval_1_bt_nnue::<64>(nnue, me, opp, is_black, ply, f, alpha, beta, nodes, bt)
-            };
+        let nnue = &self.nnue;
+        if nnue.hidden == 32 {
+            self.eval_1_bt_nnue::<32>(nnue, me, opp, is_black, ply, f, alpha, beta, nodes, bt)
+        } else {
+            self.eval_1_bt_nnue::<64>(nnue, me, opp, is_black, ply, f, alpha, beta, nodes, bt)
         }
-
-        const CORNERS: u64 = 0x8100_0000_0000_0081;
-        let mut best = -6500;
-        let mut all_exact = true;
-        for mut rem in [moves & CORNERS, moves & !CORNERS] {
-            while rem != 0 {
-                let sq = rem.trailing_zeros() as u8;
-                rem &= rem - 1;
-                let fl = flips_bb(me, opp, sq);
-                if fl == opp {
-                    return (6400, true);
-                }
-                let f_child = bt_apply_move(f, is_black, sq, fl, bt);
-                *nodes += 1;
-                let (s, ex) = self.eval_0_bt(
-                    opp ^ fl,
-                    me | (1u64 << sq) | fl,
-                    !is_black,
-                    ply + 1,
-                    &f_child,
-                    bt,
-                );
-                let sc = -s;
-                if sc >= beta {
-                    return (sc, ex);
-                }
-                if !ex {
-                    all_exact = false;
-                }
-                if sc > best {
-                    best = sc;
-                }
-            }
-        }
-        (best, all_exact)
     }
 
     /// Depth-2 incremental AVX2 search: computes features ONCE, then runs incremental `eval_1_bt`!
@@ -2153,7 +1645,7 @@ impl PatternEval {
         is_black: bool,
         ply: u16,
         f: &BtVec,
-        mut alpha: Score,
+        alpha: Score,
         beta: Score,
         nodes: &mut u64,
         bt: &BtTables,
@@ -2168,54 +1660,12 @@ impl PatternEval {
             return (-s, ex);
         }
 
-        if let Some(ref nnue) = self.nnue {
-            return if nnue.hidden == 32 {
-                self.eval_2_bt_nnue::<32>(nnue, me, opp, is_black, ply, f, moves, alpha, beta, nodes, bt)
-            } else {
-                self.eval_2_bt_nnue::<64>(nnue, me, opp, is_black, ply, f, moves, alpha, beta, nodes, bt)
-            };
+        let nnue = &self.nnue;
+        if nnue.hidden == 32 {
+            self.eval_2_bt_nnue::<32>(nnue, me, opp, is_black, ply, f, moves, alpha, beta, nodes, bt)
+        } else {
+            self.eval_2_bt_nnue::<64>(nnue, me, opp, is_black, ply, f, moves, alpha, beta, nodes, bt)
         }
-
-        const CORNERS: u64 = 0x8100_0000_0000_0081;
-        let mut best = -6500;
-        let mut all_exact = true;
-        for mut rem in [moves & CORNERS, moves & !CORNERS] {
-            while rem != 0 {
-                let sq = rem.trailing_zeros() as u8;
-                rem &= rem - 1;
-                let fl = flips_bb(me, opp, sq);
-                if fl == opp {
-                    return (6400, true);
-                }
-                let f_child = bt_apply_move(f, is_black, sq, fl, bt);
-                *nodes += 1;
-                let (s, ex) = self.eval_1_bt(
-                    opp ^ fl,
-                    me | (1u64 << sq) | fl,
-                    !is_black,
-                    ply + 1,
-                    &f_child,
-                    -beta,
-                    -alpha,
-                    nodes,
-                    bt,
-                );
-                let sc = -s;
-                if sc >= beta {
-                    return (sc, ex);
-                }
-                if !ex {
-                    all_exact = false;
-                }
-                if sc > best {
-                    best = sc;
-                    if sc > alpha {
-                        alpha = sc;
-                    }
-                }
-            }
-        }
-        (best, all_exact)
     }
     /// Differential pure-linear depth-1 shallow move-ordering kernel: updates ONLY the ~15 changed
     /// pattern linear weights per leaf via `diff_lin_only` (3.3x fewer L3 lookups than full scan,
@@ -2440,12 +1890,7 @@ impl Evaluator<Othello> for PatternEval {
     #[inline]
     fn evaluate_mpc_pregate(&self, state: &OthelloState) -> (Score, Score) {
         let (me, opp) = state.me_opp();
-        let lin = self.evaluate_linear_planes(me, opp, state.ply());
-        if self.nnue.is_some() {
-            (lin, 200)
-        } else {
-            (lin, 0)
-        }
+        (self.evaluate_linear_planes(me, opp, state.ply()), 200)
     }
 
     /// Fused `depth == 0` leaf evaluation: computes `legal_moves_bb` ONCE for both
@@ -2696,7 +2141,7 @@ mod tests {
 
     #[test]
     fn parity_stratified_30_stages_never_mix_even_and_odd_plies() {
-        let eval = PatternEval::new(vec![0i16; 30 * STAGE_STRIDE], vec![]);
+        let eval = PatternEval::new(vec![0i16; 30 * STAGE_STRIDE], vec![], NnueResidual::zero(32, 30));
         for p in 0..60u16 {
             let st = eval.stage_for_ply(p);
             assert!(st < 30);
@@ -2705,32 +2150,9 @@ mod tests {
     }
 
     #[test]
-    fn balanced_ternary_avx2_incremental_eval_matches_reference_bit_for_bit() {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0x9876_5432);
-        let mut w = vec![0i16; 2 * STAGE_STRIDE];
-        for slot in &mut w {
-            *slot = rng.gen_range(-80..=80);
-        }
-        let eval = PatternEval::new(w, vec![]);
+    fn balanced_ternary_incremental_features_match_full_extraction() {
         let bt = bt_tables();
-
-        // 1. Verify extract_bt_features + eval_0_bt matches evaluate_leaf on 1000 random boards (both sides)
-        for _ in 0..1000 {
-            let a: u64 = rng.r#gen();
-            let b: u64 = rng.r#gen();
-            let black = a & !b;
-            let white = b & !a;
-            for turn in [Side::Black, Side::White] {
-                let st = OthelloState { black, white, turn };
-                let f = extract_bt_features(black, white);
-                let (me, opp) = st.me_opp();
-                let got = eval.eval_0_bt(me, opp, turn == Side::Black, st.ply(), &f, bt);
-                let exp = eval.evaluate_leaf(&st);
-                assert_eq!(got, exp, "eval_0_bt mismatch on turn={turn:?} black={black:#x} white={white:#x}");
-            }
-        }
-
-        // 2. Verify incremental bt_apply_move matches fresh extract_bt_features across real games!
+        // Verify incremental bt_apply_move matches fresh extract_bt_features across real games!
         let mut checked_moves = 0usize;
         for _ in 0..40 {
             let mut st = OthelloState::INITIAL;
@@ -2772,26 +2194,10 @@ mod tests {
             let out_w: Vec<i16> = (0..2 * hidden).map(|_| rng.gen_range(-4000..=4000)).collect();
             let out_b: Vec<i16> = vec![rng.gen_range(-100..=100), rng.gen_range(-100..=100)];
             let nnue = NnueResidual::new(hidden, 2, emb_old, st_bias, out_w, out_b);
-            let eval = PatternEval::new_with_nnue(w, vec![], Some(nnue));
+            let eval = PatternEval::new(w, vec![], nnue);
             let bt = bt_tables();
 
-            // 1. Random boards: eval_0_bt matches reference evaluate_leaf bit-for-bit!
-            for _ in 0..300 {
-                let a: u64 = rng.r#gen();
-                let b: u64 = rng.r#gen();
-                let black = a & !b;
-                let white = b & !a;
-                for turn in [Side::Black, Side::White] {
-                    let st = OthelloState { black, white, turn };
-                    let f = extract_bt_features(black, white);
-                    let (me, opp) = st.me_opp();
-                    let got = eval.eval_0_bt(me, opp, turn == Side::Black, st.ply(), &f, bt);
-                    let exp = eval.evaluate_leaf(&st);
-                    assert_eq!(got, exp, "NNUE H={hidden} eval_0_bt mismatch");
-                }
-            }
-
-            // 2. Full games: differential eval_1_bt_nnue matches brute-force depth-1 reference bit-for-bit!
+            // Full games: differential eval_1_bt_nnue matches brute-force depth-1 reference bit-for-bit!
             for _ in 0..12 {
                 let mut st = OthelloState::INITIAL;
                 while !st.is_terminal() {
@@ -2905,7 +2311,7 @@ mod tests {
             *slot = rng.gen_range(-100..=100);
         }
         let w_ref = w.clone();
-        let eval = PatternEval::new(w, vec![]);
+        let eval = PatternEval::new(w, vec![], NnueResidual::zero(32, 4));
         for _ in 0..500 {
             let a: u64 = rng.r#gen();
             let b: u64 = rng.r#gen();
@@ -2936,10 +2342,9 @@ mod tests {
     }
 
     #[test]
-    fn nnue_v4_2layer_avx2_matches_reference_scalar_bit_for_bit() {
+    fn nnue_v3_format_roundtrip_and_bt_eval_match_reference_bit_for_bit() {
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1204);
         let hidden = 64usize;
-        let l2_dim = 16usize;
         let stages = 2usize;
         let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
 
@@ -2948,51 +2353,17 @@ mod tests {
         let st_bias: Vec<i16> = (0..stages * hidden).map(|_| rng.gen_range(-800..=800)).collect();
         let out_w: Vec<i16> = (0..stages * hidden).map(|_| rng.gen_range(-16000..=16000)).collect();
         let out_b: Vec<i16> = (0..stages).map(|_| rng.gen_range(-150..=150)).collect();
-        let l2_w: Vec<i8> = (0..stages * l2_dim * hidden).map(|_| rng.gen_range(-127..=127)).collect();
-        let l2_b: Vec<i16> = (0..stages * l2_dim).map(|_| rng.gen_range(-800..=800)).collect();
-        let l2_out_w: Vec<i16> = (0..stages * l2_dim).map(|_| rng.gen_range(-20000..=20000)).collect();
+        let nnue = NnueResidual::new(hidden, stages, emb_old, st_bias, out_w, out_b);
 
-        let l2 = NnueL2 {
-            l2_dim,
-            l2_w,
-            l2_b,
-            l2_out_w,
-        };
-        let nnue = NnueResidual::new_with_l2(hidden, stages, emb_old, st_bias, out_w, out_b, Some(l2));
-
-        // 1. Direct extreme-value stress test: AVX2 two_layer_head vs two_layer_head_scalar!
-        let l2_ref = nnue.l2.as_ref().unwrap();
-        for trial in 0..500 {
-            let mut acc = [0i16; 64];
-            for k in 0..64 {
-                acc[k] = if trial == 0 {
-                    // Saturating extreme positive test: c1=127 everywhere!
-                    3000
-                } else if trial == 1 {
-                    -3000
-                } else {
-                    rng.gen_range(-600..=600)
-                };
-            }
-            for st in 0..stages {
-                let got = nnue.two_layer_head(&acc, st, l2_ref);
-                let exp = nnue.two_layer_head_scalar(&acc, st, l2_ref);
-                assert_eq!(got, exp, "V4 two_layer_head AVX2/scalar mismatch trial={trial} st={st}");
-            }
-        }
-
-        // 2. Encode/decode format roundtrip + eval_0_bt bit-exactness!
-        let eval_orig = PatternEval::new_with_nnue(w, vec![], Some(nnue));
+        let eval_orig = PatternEval::new(w, vec![], nnue);
         let encoded = crate::format::encode_pattern(&eval_orig);
-        assert_eq!(crate::format::peek_kind(&encoded).unwrap(), crate::format::KIND_PATTERN_NNUE_V4);
-        let eval = crate::format::decode_pattern(&encoded).expect("decode V4");
+        assert_eq!(crate::format::peek_kind(&encoded).unwrap(), crate::format::KIND_PATTERN_NNUE_V3);
+        let eval = crate::format::decode_pattern(&encoded).expect("decode V3");
         assert_eq!(
             crate::format::encode_pattern(&eval),
             encoded,
             "single-copy BT encode_pattern roundtrip must be byte-identical"
         );
-        let bt = bt_tables();
-
         for _ in 0..200 {
             let a: u64 = rng.r#gen();
             let b: u64 = rng.r#gen();
@@ -3000,12 +2371,8 @@ mod tests {
             let white = b & !a;
             for turn in [Side::Black, Side::White] {
                 let st = OthelloState { black, white, turn };
-                let f = extract_bt_features(black, white);
                 let (me, opp) = st.me_opp();
-                let got = eval.eval_0_bt(me, opp, turn == Side::Black, st.ply(), &f, bt);
-                let exp = eval.evaluate_leaf(&st);
-                assert_eq!(got, exp, "V4 eval_0_bt mismatch after encode/decode roundtrip");
-                // Also verify BT evaluate_planes_with_mobs matches old-indexed reference bit-for-bit!
+                // BT evaluate_planes_with_mobs matches the old-indexed reference bit-for-bit.
                 let mm = (legal_moves_bb(me, opp).count_ones() as usize).min(MOB_BINS - 1);
                 let om = (legal_moves_bb(opp, me).count_ones() as usize).min(MOB_BINS - 1);
                 let stage = eval.stage_for_ply(st.ply());
@@ -3017,68 +2384,12 @@ mod tests {
                 for &idx in &idxs {
                     leg += eval.weight_old_at(stage, idx as usize) as i32;
                 }
-                leg += eval.nnue.as_ref().unwrap().eval_old_indices::<64>(&idxs, mm, om, stage);
+                leg += eval.nnue.eval_old_indices::<64>(&idxs, mm, om, stage);
                 assert_eq!(
                     eval.evaluate_planes_with_mobs(me, opp, st.ply(), mm, om),
                     quantize_leaf_disc(leg),
                     "BT evaluate_planes_with_mobs drifted from legacy weights/emb_old!"
                 );
-            }
-        }
-    }
-
-    #[test]
-    fn eo16_incremental_matches_full_extraction_and_antisymmetry() {
-        use rand::{Rng, SeedableRng};
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0xE016_F00D);
-        // Build an exact anti-symmetric test weight table
-        let mut w = vec![0i16; EO16_TABLE_LEN];
-        let mut off = 0usize;
-        for spec in &PATTERN_SPECS[..3] {
-            for i in 0..(spec.size / 2) {
-                let v = rng.gen_range(-400i16..=400i16);
-                w[off + i] = v;
-                w[off + spec.size - 1 - i] = -v;
-            }
-            off += spec.size;
-        }
-        let eo = EndOrderEval::new(w, 15, 10);
-
-        for _ in 0..500 {
-            let mut st = OthelloState::INITIAL;
-            let mut v = extract_eo16_features(st.black, st.white);
-            let mut sum = eo.full_sum(&v);
-            for _ in 0..60 {
-                let mask = st.legal_mask();
-                if mask == 0 {
-                    if st.is_terminal() {
-                        break;
-                    }
-                    st = st.apply_move(Move::PASS);
-                    continue;
-                }
-                let mut m = mask;
-                let mut moves = Vec::new();
-                while m != 0 {
-                    moves.push(m.trailing_zeros() as u8);
-                    m &= m - 1;
-                }
-                let sq = moves[rng.gen_range(0..moves.len())];
-                let (me, opp) = st.me_opp();
-                let fl = flips_bb(me, opp, sq);
-                let is_black = st.turn == Side::Black;
-                let nv = eo16_apply_move(v, is_black, sq, fl);
-                let nsum = eo.diff_sum(sum, &v, &nv);
-                st = st.apply_move(Move(sq));
-                let exp_v = extract_eo16_features(st.black, st.white);
-                let exp_sum = eo.full_sum(&exp_v);
-                assert_eq!(nv, exp_v, "eo16_apply_move diverged from full extraction");
-                assert_eq!(nsum, exp_sum, "eo16 diff_sum diverged from full_sum");
-                // Anti-symmetry check: swapping black/white negates full_sum identically!
-                let sw_v = extract_eo16_features(st.white, st.black);
-                assert_eq!(eo.full_sum(&sw_v), -exp_sum, "eo16 anti-symmetry broken");
-                v = nv;
-                sum = nsum;
             }
         }
     }
