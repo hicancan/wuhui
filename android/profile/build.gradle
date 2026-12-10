@@ -1,0 +1,22 @@
+plugins {
+    id 'com.android.test'
+    id 'androidx.baselineprofile'
+}
+android {
+    namespace = 'top.hicancan.verum.profile'
+    compileSdk = 36
+    defaultConfig {
+        minSdk = 26
+        targetSdk = 36
+        testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
+        testInstrumentationRunnerArguments['androidx.benchmark.suppressErrors'] = 'EMULATOR'
+    }
+    targetProjectPath = ':app'
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+baselineProfile { useConnectedDevices = true }
+dependencies {
+    implementation 'androidx.test.ext:junit:1.3.0'
+    implementation 'androidx.test.uiautomator:uiautomator:2.3.0'
+    implementation 'androidx.benchmark:benchmark-macro-junit4:1.5.0'
+}
