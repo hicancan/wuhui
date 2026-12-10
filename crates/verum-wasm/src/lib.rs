@@ -4,9 +4,10 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 use std::sync::Arc;
-use verum::game::Reply;
+use std::time::Duration;
+use verum::game::{Reply, TimeControl};
 use verum::{SearchBudget, Side};
-use verum_app::{AuditView, Engine, GameView, Match, Position, Seat, Start, Turn};
+use verum_app::{AuditView, Engine, GameView, Match, Position, Seat, Series, Start, Turn};
 use wasm_bindgen::prelude::*;
 
 /// The game and its audit.
@@ -50,6 +51,7 @@ fn parse_position(text: &str) -> Result<Position, JsValue> {
 #[wasm_bindgen]
 pub struct Verum {
     game: Arc<Match>,
+    series: Option<Series>,
     engine: Engine,
     /// Audits of the plies before `audited` that had a choice.
     audits: Vec<AuditView>,
@@ -65,6 +67,7 @@ impl Verum {
                 Match::new(Start::Initial, Seat::Human, Seat::Human, None)
                     .expect("the initial position is a start"),
             ),
+            series: None,
             engine: Engine::new(16, 1),
             audits: Vec::new(),
             audited: 0,
@@ -74,6 +77,48 @@ impl Verum {
     /// The game and its audit as `View` JSON.
     pub fn view(&self) -> String {
         to_json(&self.render())
+    }
+
+    /// Use the contract's paired games and standing, keeping the active match as the board.
+    pub fn start_series(
+        &mut self,
+        a: &str,
+        b: &str,
+        pairs: u32,
+        per_move_ms: u32,
+    ) -> Result<String, JsValue> {
+        let control = TimeControl {
+            per_move: Some(Duration::from_millis(per_move_ms.into())),
+            ..TimeControl::default()
+        };
+        let series = Series::new(
+            from_json("seat", a)?,
+            from_json("seat", b)?,
+            pairs,
+            0,
+            Some(control),
+        )
+        .map_err(js_err)?;
+        self.attach(series.game());
+        self.series = Some(series);
+        Ok(self.view())
+    }
+
+    pub fn advance_series(&mut self) -> Result<String, JsValue> {
+        if let Some(next) = self
+            .series
+            .as_ref()
+            .ok_or_else(|| js_err("no series"))?
+            .next_game()
+            .map_err(js_err)?
+        {
+            self.attach(next);
+        }
+        Ok(self.view())
+    }
+
+    pub fn series_view(&self) -> String {
+        to_json(&self.series.as_ref().map(Series::view))
     }
 
     /// A new game from `start_json` (`{kind: "initial"}` or `{kind: "xot", index}`), the seats
@@ -170,7 +215,12 @@ impl Verum {
 impl Verum {
     /// Switch to another game: its audit starts over and the table forgets the old one.
     fn replace(&mut self, game: Match) {
-        self.game = Arc::new(game);
+        self.series = None;
+        self.attach(Arc::new(game));
+    }
+
+    fn attach(&mut self, game: Arc<Match>) {
+        self.game = game;
         self.audits.clear();
         self.audited = 0;
         self.engine.clear();

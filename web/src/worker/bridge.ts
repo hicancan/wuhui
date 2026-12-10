@@ -7,6 +7,7 @@ export class WorkerBridge {
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
   constructor() {
+    this.worker.onerror = () => this.rejectPending();
     this.worker.onmessage = (ev: MessageEvent) => {
       const { reqId, ok, data, error } = ev.data;
       const p = this.pending.get(reqId);
@@ -17,7 +18,10 @@ export class WorkerBridge {
     };
   }
 
-  call<K extends keyof Commands>(cmd: K, ...payload: Commands[K][0] extends undefined ? [] : [Commands[K][0]]): Promise<Commands[K][1]> {
+  call<K extends keyof Commands>(
+    cmd: K,
+    ...payload: Commands[K][0] extends undefined ? [] : [Commands[K][0]]
+  ): Promise<Commands[K][1]> {
     const reqId = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(reqId, { resolve: resolve as (v: unknown) => void, reject });
@@ -25,7 +29,12 @@ export class WorkerBridge {
     });
   }
 
+  private rejectPending() {
+    for (const request of this.pending.values()) request.reject(new Error('worker stopped'));
+    this.pending.clear();
+  }
   terminate() {
+    this.rejectPending();
     this.worker.terminate();
   }
 }
