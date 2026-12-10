@@ -1,22 +1,28 @@
-# AlphaOthello
+# Verum
 
-A pure Rust game-compute kernel (`gamecore`) and an end-to-end Othello engine,
-open WebSocket protocol, offline GPU trainer, and zero-server Web analysis workbench.
+Othello (Reversi) engine. Every position has a true value V* fixed by the rules; Verum
+approximates it under a compute budget. Its two goals are measured as regret against V*: lose
+fewer discs than the strongest engines at equal compute, and drive regret toward zero.
 
-## Architecture invariants
+## Invariants
 
-- **Directory tree is the model.** `gamecore` contains zero Othello code; the compiler enforces
-  this boundary. `othello` is the single source of truth for board rules, $D_4$ symmetry,
-  and compact `weights.bin` inference.
-- **One mechanism, scale is a special case.** Search is strictly budget-driven (time or nodes)
-  over a unified score scale (`centi-discs` in `[-6400, +6400]`). Endgame exact solving emerges
-  naturally when iterative deepening or MCTS-Solver hits terminal leaves within budget — never
-  hardcode an empty-count threshold to switch search phases.
-- **One match mechanism.** Every match is an immutable state sequence `[S_0 .. S_t]` paired with
-  two symmetric seats (`Black`, `White`), each being `Human`, `LocalEngine`, or `RemoteWs`.
-- **Offline training is isolated from runtime.** `train/` runs on GPU and exports compact
-  `weights.bin` artifacts. Runtime (WASM, CLI, WebSocket server) runs pure Rust with zero Python
-  or external ML runtime dependencies.
-- **Verify with mathematics and live benchmarks.** `gamecore` proves search soundness via exact
-  Tic-Tac-Toe / Connect-4 invariants; `othello` proves rule exactness via Perft(1..10); engine
-  strength is measured via XOT balanced-opening arenas and external Edax matches.
+- **The directory tree is the model.** `crates/verum` answers what one game needs (rules, game
+  record, model, search, engine, audit); hosts (`verum-cli`, `verum-wasm`, `verum-py`) only
+  translate. Every concept exists once: rules, model definition and weights I/O, search, match,
+  audit, game record. The only deliberate second copy is `bench/verify_certificate.py`, whose
+  purpose is independence.
+- **One search; scale is a special case.** Search is budget-driven (time, nodes or depth) over
+  one score scale (centi-discs in `[-6400, +6400]`). A value is exact when the search reaches
+  every terminal; there is no endgame mode. The last-few-empties kernels are base cases of the
+  same recursion and must agree with it value for value. The wipeout proof is the same question
+  asked about `+64`, with its tree exported as a certificate.
+- **One engine version is one binary.** Weights are compiled in. Comparing two weight sets or two
+  code versions means building two binaries and seating them in `verum match`.
+- **Reproducible.** One thread plus a depth or node budget gives bit-identical output, node counts
+  included. A refactor must reproduce `verum search` output exactly on `bench/`; an algorithm
+  change must be Pareto-better there (nodes and time) and, for evaluation changes, in matches.
+- **Training is isolated from runtime.** Runtime is pure Rust. `train/` only optimizes; positions,
+  features and weight files come from the kernel through `verum-py`. Training data are game
+  records (`.games`); positions are derived from moves, never stored.
+- **Record dead ends.** A refuted idea goes to `docs/refuted.md` with its evidence; current
+  measured numbers live in `docs/results.md`. History stays in Git.

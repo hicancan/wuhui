@@ -20,6 +20,7 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0"
 authors = ["hicancan"]
+repository = "https://github.com/hicancan/verum-reversi"
 
 [workspace.dependencies]
 verum = { path = "crates/verum" }
