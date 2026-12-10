@@ -1,0 +1,83 @@
+import groovy.json.JsonSlurper
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.plugin.compose'
+    id 'androidx.baselineprofile'
+}
+def source = rootProject.projectDir.parentFile
+def product = new JsonSlurper().parse(new File(source, 'product.json'), 'UTF-8')
+def bindings = rootProject.file('kernel/kotlin')
+def nativeLibs = rootProject.file('kernel/jniLibs')
+def visuals = tasks.register('copyProductAssets', Sync) {
+    from(new File(source, 'design')) { include 'tokens.json', 'strings.json' }
+    from(new File(source, 'product.json'))
+    from(new File(source, 'LICENSE'))
+    into layout.buildDirectory.dir('generated/productAssets')
+}
+android {
+    namespace = product.id
+    compileSdk = 36
+    buildToolsVersion = '36.1.0'
+    ndkVersion = '28.2.13676358'
+    defaultConfig {
+        applicationId = product.id
+        minSdk = product.android.minSdk
+        targetSdk = 36
+        versionCode = product.android.versionCode
+        versionName = product.android.versionName
+        resValue 'string', 'app_name', product.name
+        testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+    }
+    signingConfigs {
+        if (providers.gradleProperty('verum.keystore').isPresent()) {
+            create('owner') {
+                storeFile = file(providers.gradleProperty('verum.keystore').get())
+                keyAlias = providers.gradleProperty('verum.keyAlias').get()
+                storePassword = providers.gradleProperty('verum.storePassword').get()
+                keyPassword = storePassword
+            }
+        }
+    }
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            signingConfig = signingConfigs.findByName('owner') ?: signingConfigs.debug
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'rules.pro'
+        }
+    }
+    buildFeatures { compose = true; resValues = true }
+    sourceSets.main {
+        kotlin.srcDir bindings
+        jniLibs.srcDir nativeLibs
+        assets.srcDir layout.buildDirectory.dir('generated/productAssets').get().asFile
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+}
+tasks.named('preBuild') {
+    dependsOn visuals
+    doFirst {
+        if (fileTree(bindings).matching { include '**/*.kt' }.isEmpty() || ['arm64-v8a', 'x86_64'].any { !new File(nativeLibs, it + '/libverum_app.so').isFile() })
+            throw new GradleException('Run android/kernel.ps1 first to build both libraries and the Kotlin contract.')
+    }
+}
+baselineProfile {
+    saveInSrc = true
+    automaticGenerationDuringBuild = false
+    filter { include 'top.hicancan.verum.**' }
+}
+dependencies {
+    implementation 'androidx.profileinstaller:profileinstaller:1.4.1'
+    baselineProfile project(':profile')
+    implementation platform('androidx.compose:compose-bom:2026.06.01')
+    implementation 'androidx.activity:activity-compose:1.13.0'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.ui:ui'
+    implementation 'net.java.dev.jna:jna:5.19.1@aar'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    androidTestImplementation 'androidx.test.uiautomator:uiautomator:2.3.0'
+}
