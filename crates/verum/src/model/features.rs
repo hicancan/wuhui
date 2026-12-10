@@ -8,7 +8,6 @@ use std::sync::OnceLock;
 pub const NUM_PATTERNS: usize = 12;
 
 pub struct PatternSpec {
-    pub name: &'static str,
     pub base_cells: &'static [u8],
     pub syms: &'static [u8],
     pub size: usize, // 3^len
@@ -16,85 +15,85 @@ pub struct PatternSpec {
 }
 
 pub const PATTERN_SPECS: [PatternSpec; NUM_PATTERNS] = [
+    // edge_2x
     PatternSpec {
-        name: "edge_2x",
         base_cells: &[0, 1, 2, 3, 4, 5, 6, 7, 9, 14],
         syms: &[0, 2, 4, 6],
         size: 59_049,
         mirror_perm: Some(&[7, 6, 5, 4, 3, 2, 1, 0, 9, 8]),
     },
+    // corner_3x3
     PatternSpec {
-        name: "corner_3x3",
         base_cells: &[0, 1, 2, 8, 9, 10, 16, 17, 18],
         syms: &[0, 1, 2, 3],
         size: 19_683,
         mirror_perm: Some(&[0, 3, 6, 1, 4, 7, 2, 5, 8]),
     },
+    // corner_2x5
     PatternSpec {
-        name: "corner_2x5",
         base_cells: &[0, 1, 2, 3, 4, 8, 9, 10, 11, 12],
         syms: &[0, 1, 2, 3, 4, 5, 6, 7],
         size: 59_049,
         mirror_perm: None,
     },
+    // hv2
     PatternSpec {
-        name: "hv2",
         base_cells: &[8, 9, 10, 11, 12, 13, 14, 15],
         syms: &[0, 2, 4, 6],
         size: 6_561,
         mirror_perm: Some(&[7, 6, 5, 4, 3, 2, 1, 0]),
     },
+    // hv3
     PatternSpec {
-        name: "hv3",
         base_cells: &[16, 17, 18, 19, 20, 21, 22, 23],
         syms: &[0, 2, 4, 6],
         size: 6_561,
         mirror_perm: Some(&[7, 6, 5, 4, 3, 2, 1, 0]),
     },
+    // hv4
     PatternSpec {
-        name: "hv4",
         base_cells: &[24, 25, 26, 27, 28, 29, 30, 31],
         syms: &[0, 2, 4, 6],
         size: 6_561,
         mirror_perm: Some(&[7, 6, 5, 4, 3, 2, 1, 0]),
     },
+    // diag8
     PatternSpec {
-        name: "diag8",
         base_cells: &[0, 9, 18, 27, 36, 45, 54, 63],
         syms: &[0, 1],
         size: 6_561,
         mirror_perm: Some(&[7, 6, 5, 4, 3, 2, 1, 0]),
     },
+    // diag7
     PatternSpec {
-        name: "diag7",
         base_cells: &[1, 10, 19, 28, 37, 46, 55],
         syms: &[0, 1, 2, 3],
         size: 2_187,
         mirror_perm: Some(&[6, 5, 4, 3, 2, 1, 0]),
     },
+    // diag6
     PatternSpec {
-        name: "diag6",
         base_cells: &[2, 11, 20, 29, 38, 47],
         syms: &[0, 1, 2, 3],
         size: 729,
         mirror_perm: Some(&[5, 4, 3, 2, 1, 0]),
     },
+    // diag5
     PatternSpec {
-        name: "diag5",
         base_cells: &[3, 12, 21, 30, 39],
         syms: &[0, 1, 2, 3],
         size: 243,
         mirror_perm: Some(&[4, 3, 2, 1, 0]),
     },
+    // diag4
     PatternSpec {
-        name: "diag4",
         base_cells: &[4, 13, 22, 31],
         syms: &[0, 1, 2, 3],
         size: 81,
         mirror_perm: Some(&[3, 2, 1, 0]),
     },
+    // edge_block_10
     PatternSpec {
-        name: "edge_block_10",
         base_cells: &[0, 2, 3, 4, 5, 7, 10, 11, 12, 13],
         syms: &[0, 2, 4, 6],
         size: 59_049,
@@ -111,20 +110,6 @@ pub const OFF_BIAS: usize = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
 pub const STAGE_STRIDE: usize = PATTERN_TABLE_STRIDE + 2 * MOB_BINS + 1; // 226,379
 pub const NUM_INSTANCES: usize = 50;
 
-// Pattern offsets inside one stage
-const OFF_EDGE_2X: u32 = 0;
-const OFF_CORNER_3X3: u32 = 59_049;
-const OFF_CORNER_2X5: u32 = 59_049 + 19_683;
-const OFF_HV2: u32 = 59_049 + 19_683 + 59_049;
-const OFF_HV3: u32 = OFF_HV2 + 6_561;
-const OFF_HV4: u32 = OFF_HV3 + 6_561;
-const OFF_DIAG8: u32 = OFF_HV4 + 6_561;
-const OFF_DIAG7: u32 = OFF_DIAG8 + 6_561;
-const OFF_DIAG6: u32 = OFF_DIAG7 + 2_187;
-const OFF_DIAG5: u32 = OFF_DIAG6 + 729;
-const OFF_DIAG4: u32 = OFF_DIAG5 + 243;
-const OFF_EDGE_BLOCK: u32 = OFF_DIAG4 + 81;
-
 const fn diag_mask(spec_idx: usize, sym: u8) -> u64 {
     let cells = PATTERN_SPECS[spec_idx].base_cells;
     let mut m = 0u64;
@@ -137,11 +122,24 @@ const fn diag_mask(spec_idx: usize, sym: u8) -> u64 {
 }
 
 const DIAG_MASKS: [u64; 18] = [
-    diag_mask(6, 0), diag_mask(6, 1),
-    diag_mask(7, 0), diag_mask(7, 1), diag_mask(7, 2), diag_mask(7, 3),
-    diag_mask(8, 0), diag_mask(8, 1), diag_mask(8, 2), diag_mask(8, 3),
-    diag_mask(9, 0), diag_mask(9, 1), diag_mask(9, 2), diag_mask(9, 3),
-    diag_mask(10, 0), diag_mask(10, 1), diag_mask(10, 2), diag_mask(10, 3),
+    diag_mask(6, 0),
+    diag_mask(6, 1),
+    diag_mask(7, 0),
+    diag_mask(7, 1),
+    diag_mask(7, 2),
+    diag_mask(7, 3),
+    diag_mask(8, 0),
+    diag_mask(8, 1),
+    diag_mask(8, 2),
+    diag_mask(8, 3),
+    diag_mask(9, 0),
+    diag_mask(9, 1),
+    diag_mask(9, 2),
+    diag_mask(9, 3),
+    diag_mask(10, 0),
+    diag_mask(10, 1),
+    diag_mask(10, 2),
+    diag_mask(10, 3),
 ];
 
 /// Canonical D4-mirror mapping table: `canon_map[idx] -> packed_slot` in `0..PACKED_STAGE_STRIDE`.
@@ -149,7 +147,9 @@ const DIAG_MASKS: [u64; 18] = [
 pub struct CanonicalPacking {
     pub packed_stage_stride: usize,
     pub expand_from_packed: Vec<u32>, // length = STAGE_STRIDE
-    pub packed_sources: Vec<u32>,     // length = packed_stage_stride (indices into STAGE_STRIDE)
+    /// Source index in `STAGE_STRIDE` of each packed slot (the encoder's view).
+    #[cfg(test)]
+    pub packed_sources: Vec<u32>,
 }
 
 pub fn canonical_packing() -> &'static CanonicalPacking {
@@ -206,6 +206,7 @@ pub fn canonical_packing() -> &'static CanonicalPacking {
         CanonicalPacking {
             packed_stage_stride: packed_sources.len(),
             expand_from_packed,
+            #[cfg(test)]
             packed_sources,
         }
     })
@@ -213,14 +214,14 @@ pub fn canonical_packing() -> &'static CanonicalPacking {
 
 /// Precomputed byte-level base-3 lookup tables for zero-loop extraction of all 50 instances.
 pub(crate) struct RowLuts {
-    pub(crate) fwd: [u16; 256],    // bit 0 -> MSB (3^7), bit 7 -> LSB (3^0)
-    pub(crate) rev: [u16; 256],    // bit 7 -> MSB (3^7), bit 0 -> LSB (3^0)
-    pub(crate) c3: [u8; 8],        // 3-bit low nibble -> base-3 (bit0*9 + bit1*3 + bit2)
-    pub(crate) c3_rev: [u8; 8],    // 3-bit reversed
-    pub(crate) c5: [u16; 32],      // 5-bit low -> base-3 (bit0*81 + ... + bit4)
+    pub(crate) fwd: [u16; 256], // bit 0 -> MSB (3^7), bit 7 -> LSB (3^0)
+    pub(crate) rev: [u16; 256], // bit 7 -> MSB (3^7), bit 0 -> LSB (3^0)
+    pub(crate) c3: [u8; 8],     // 3-bit low nibble -> base-3 (bit0*9 + bit1*3 + bit2)
+    pub(crate) c3_rev: [u8; 8], // 3-bit reversed
+    pub(crate) c5: [u16; 32],   // 5-bit low -> base-3 (bit0*81 + ... + bit4)
     pub(crate) c5_rev: [u16; 32],
-    pub(crate) eb6: [u16; 256],    // edge_block_10 outer bits [0, 2, 3, 4, 5, 7] -> base-3 (0..729)
-    pub(crate) eb4: [u8; 256],     // edge_block_10 inner bits [2, 3, 4, 5] -> base-3 (0..81)
+    pub(crate) eb6: [u16; 256], // edge_block_10 outer bits [0, 2, 3, 4, 5, 7] -> base-3 (0..729)
+    pub(crate) eb4: [u8; 256],  // edge_block_10 inner bits [2, 3, 4, 5] -> base-3 (0..81)
 }
 
 pub(crate) fn row_luts() -> &'static RowLuts {
@@ -316,14 +317,30 @@ fn compiled_instances() -> &'static [CompiledInstance; NUM_INSTANCES] {
     })
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn cell_val(me: u64, opp: u64, sq: u8) -> u32 {
     (((me >> sq) & 1) as u32) + ((((opp >> sq) & 1) as u32) << 1)
 }
 
-/// Zero-loop byte-LUT + magic-diagonal extraction of all 50 pattern indices.
-#[inline]
-pub fn extract_pattern_indices(me: u64, opp: u64, out: &mut [u32; NUM_INSTANCES]) {
+/// Zero-loop byte-LUT + magic-diagonal extraction of all 50 base-3 pattern indices: the
+/// reference the balanced-ternary features are checked against.
+#[cfg(test)]
+pub(crate) fn extract_pattern_indices(me: u64, opp: u64, out: &mut [u32; NUM_INSTANCES]) {
+    // Pattern offsets inside one stage
+    const OFF_EDGE_2X: u32 = 0;
+    const OFF_CORNER_3X3: u32 = 59_049;
+    const OFF_CORNER_2X5: u32 = 59_049 + 19_683;
+    const OFF_HV2: u32 = 59_049 + 19_683 + 59_049;
+    const OFF_HV3: u32 = OFF_HV2 + 6_561;
+    const OFF_HV4: u32 = OFF_HV3 + 6_561;
+    const OFF_DIAG8: u32 = OFF_HV4 + 6_561;
+    const OFF_DIAG7: u32 = OFF_DIAG8 + 6_561;
+    const OFF_DIAG6: u32 = OFF_DIAG7 + 2_187;
+    const OFF_DIAG5: u32 = OFF_DIAG6 + 729;
+    const OFF_DIAG4: u32 = OFF_DIAG5 + 243;
+    const OFF_EDGE_BLOCK: u32 = OFF_DIAG4 + 81;
+
     let luts = row_luts();
     let t_me = transpose(me);
     let t_opp = transpose(opp);
@@ -373,16 +390,40 @@ pub fn extract_pattern_indices(me: u64, opp: u64, out: &mut [u32; NUM_INSTANCES]
     }
 
     // 0..4: edge_2x (syms 0=top, 2=bottom, 4=left, 6=right)
-    out[0] = OFF_EDGE_2X + line8(luts, rm[0], ro[0]) * 9 + cell_val(me, opp, 9) * 3 + cell_val(me, opp, 14);
-    out[1] = OFF_EDGE_2X + line8(luts, rm[7], ro[7]) * 9 + cell_val(me, opp, 49) * 3 + cell_val(me, opp, 54);
-    out[2] = OFF_EDGE_2X + line8(luts, cm[0], co[0]) * 9 + cell_val(me, opp, 9) * 3 + cell_val(me, opp, 49);
-    out[3] = OFF_EDGE_2X + line8(luts, cm[7], co[7]) * 9 + cell_val(me, opp, 14) * 3 + cell_val(me, opp, 54);
+    out[0] = OFF_EDGE_2X
+        + line8(luts, rm[0], ro[0]) * 9
+        + cell_val(me, opp, 9) * 3
+        + cell_val(me, opp, 14);
+    out[1] = OFF_EDGE_2X
+        + line8(luts, rm[7], ro[7]) * 9
+        + cell_val(me, opp, 49) * 3
+        + cell_val(me, opp, 54);
+    out[2] = OFF_EDGE_2X
+        + line8(luts, cm[0], co[0]) * 9
+        + cell_val(me, opp, 9) * 3
+        + cell_val(me, opp, 49);
+    out[3] = OFF_EDGE_2X
+        + line8(luts, cm[7], co[7]) * 9
+        + cell_val(me, opp, 14) * 3
+        + cell_val(me, opp, 54);
 
     // 4..8: corner_3x3 (syms 0, 1, 2, 3)
-    out[4] = OFF_CORNER_3X3 + c3_lo(luts, rm[0], ro[0]) * 729 + c3_lo(luts, rm[1], ro[1]) * 27 + c3_lo(luts, rm[2], ro[2]);
-    out[5] = OFF_CORNER_3X3 + c3_hi(luts, rm[0], ro[0]) * 729 + c3_hi(luts, rm[1], ro[1]) * 27 + c3_hi(luts, rm[2], ro[2]);
-    out[6] = OFF_CORNER_3X3 + c3_lo(luts, rm[7], ro[7]) * 729 + c3_lo(luts, rm[6], ro[6]) * 27 + c3_lo(luts, rm[5], ro[5]);
-    out[7] = OFF_CORNER_3X3 + c3_hi(luts, rm[7], ro[7]) * 729 + c3_hi(luts, rm[6], ro[6]) * 27 + c3_hi(luts, rm[5], ro[5]);
+    out[4] = OFF_CORNER_3X3
+        + c3_lo(luts, rm[0], ro[0]) * 729
+        + c3_lo(luts, rm[1], ro[1]) * 27
+        + c3_lo(luts, rm[2], ro[2]);
+    out[5] = OFF_CORNER_3X3
+        + c3_hi(luts, rm[0], ro[0]) * 729
+        + c3_hi(luts, rm[1], ro[1]) * 27
+        + c3_hi(luts, rm[2], ro[2]);
+    out[6] = OFF_CORNER_3X3
+        + c3_lo(luts, rm[7], ro[7]) * 729
+        + c3_lo(luts, rm[6], ro[6]) * 27
+        + c3_lo(luts, rm[5], ro[5]);
+    out[7] = OFF_CORNER_3X3
+        + c3_hi(luts, rm[7], ro[7]) * 729
+        + c3_hi(luts, rm[6], ro[6]) * 27
+        + c3_hi(luts, rm[5], ro[5]);
 
     // 8..16: corner_2x5 (syms 0..7)
     out[8] = OFF_CORNER_2X5 + c5_lo(luts, rm[0], ro[0]) * 243 + c5_lo(luts, rm[1], ro[1]);
@@ -553,16 +594,32 @@ pub(crate) fn extract_bt_features(black: u64, white: u64) -> BtVec {
 
     let mut f = [0u16; 64];
     // 0..4: edge_2x
-    f[0] = (line8_bt(luts, rb[0], rw[0]) * 9 + cell_bt(black, white, 9) * 3 + cell_bt(black, white, 14)) as u16;
-    f[1] = (line8_bt(luts, rb[7], rw[7]) * 9 + cell_bt(black, white, 49) * 3 + cell_bt(black, white, 54)) as u16;
-    f[2] = (line8_bt(luts, cb[0], cw[0]) * 9 + cell_bt(black, white, 9) * 3 + cell_bt(black, white, 49)) as u16;
-    f[3] = (line8_bt(luts, cb[7], cw[7]) * 9 + cell_bt(black, white, 14) * 3 + cell_bt(black, white, 54)) as u16;
+    f[0] = (line8_bt(luts, rb[0], rw[0]) * 9
+        + cell_bt(black, white, 9) * 3
+        + cell_bt(black, white, 14)) as u16;
+    f[1] = (line8_bt(luts, rb[7], rw[7]) * 9
+        + cell_bt(black, white, 49) * 3
+        + cell_bt(black, white, 54)) as u16;
+    f[2] = (line8_bt(luts, cb[0], cw[0]) * 9
+        + cell_bt(black, white, 9) * 3
+        + cell_bt(black, white, 49)) as u16;
+    f[3] = (line8_bt(luts, cb[7], cw[7]) * 9
+        + cell_bt(black, white, 14) * 3
+        + cell_bt(black, white, 54)) as u16;
 
     // 4..8: corner_3x3
-    f[4] = (c3_lo_bt(luts, rb[0], rw[0]) * 729 + c3_lo_bt(luts, rb[1], rw[1]) * 27 + c3_lo_bt(luts, rb[2], rw[2])) as u16;
-    f[5] = (c3_hi_bt(luts, rb[0], rw[0]) * 729 + c3_hi_bt(luts, rb[1], rw[1]) * 27 + c3_hi_bt(luts, rb[2], rw[2])) as u16;
-    f[6] = (c3_lo_bt(luts, rb[7], rw[7]) * 729 + c3_lo_bt(luts, rb[6], rw[6]) * 27 + c3_lo_bt(luts, rb[5], rw[5])) as u16;
-    f[7] = (c3_hi_bt(luts, rb[7], rw[7]) * 729 + c3_hi_bt(luts, rb[6], rw[6]) * 27 + c3_hi_bt(luts, rb[5], rw[5])) as u16;
+    f[4] = (c3_lo_bt(luts, rb[0], rw[0]) * 729
+        + c3_lo_bt(luts, rb[1], rw[1]) * 27
+        + c3_lo_bt(luts, rb[2], rw[2])) as u16;
+    f[5] = (c3_hi_bt(luts, rb[0], rw[0]) * 729
+        + c3_hi_bt(luts, rb[1], rw[1]) * 27
+        + c3_hi_bt(luts, rb[2], rw[2])) as u16;
+    f[6] = (c3_lo_bt(luts, rb[7], rw[7]) * 729
+        + c3_lo_bt(luts, rb[6], rw[6]) * 27
+        + c3_lo_bt(luts, rb[5], rw[5])) as u16;
+    f[7] = (c3_hi_bt(luts, rb[7], rw[7]) * 729
+        + c3_hi_bt(luts, rb[6], rw[6]) * 27
+        + c3_hi_bt(luts, rb[5], rw[5])) as u16;
 
     // 8..16: corner_2x5
     f[8] = (c5_lo_bt(luts, rb[0], rw[0]) * 243 + c5_lo_bt(luts, rb[1], rw[1])) as u16;
@@ -627,7 +684,13 @@ pub(crate) fn extract_bt_features(black: u64, white: u64) -> BtVec {
 
 /// Incremental AVX2/SIMD balanced-ternary move update (~5 cycles for 3 flipped discs!).
 #[inline(always)]
-pub(crate) fn bt_apply_move(f: &BtVec, is_black: bool, sq: u8, mut flips: u64, bt: &BtTables) -> BtVec {
+pub(crate) fn bt_apply_move(
+    f: &BtVec,
+    is_black: bool,
+    sq: u8,
+    mut flips: u64,
+    bt: &BtTables,
+) -> BtVec {
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     unsafe {
         use std::arch::x86_64::*;
@@ -717,10 +780,22 @@ pub(crate) fn bt_swap_color(f: &BtVec, bt: &BtTables) -> BtVec {
         let m = bt.max_idx.0.as_ptr() as *const __m256i;
         let mut out = BtVec([0u16; 64]);
         let op = out.0.as_mut_ptr() as *mut __m256i;
-        _mm256_store_si256(op, _mm256_sub_epi16(_mm256_load_si256(m), _mm256_load_si256(p)));
-        _mm256_store_si256(op.add(1), _mm256_sub_epi16(_mm256_load_si256(m.add(1)), _mm256_load_si256(p.add(1))));
-        _mm256_store_si256(op.add(2), _mm256_sub_epi16(_mm256_load_si256(m.add(2)), _mm256_load_si256(p.add(2))));
-        _mm256_store_si256(op.add(3), _mm256_sub_epi16(_mm256_load_si256(m.add(3)), _mm256_load_si256(p.add(3))));
+        _mm256_store_si256(
+            op,
+            _mm256_sub_epi16(_mm256_load_si256(m), _mm256_load_si256(p)),
+        );
+        _mm256_store_si256(
+            op.add(1),
+            _mm256_sub_epi16(_mm256_load_si256(m.add(1)), _mm256_load_si256(p.add(1))),
+        );
+        _mm256_store_si256(
+            op.add(2),
+            _mm256_sub_epi16(_mm256_load_si256(m.add(2)), _mm256_load_si256(p.add(2))),
+        );
+        _mm256_store_si256(
+            op.add(3),
+            _mm256_sub_epi16(_mm256_load_si256(m.add(3)), _mm256_load_si256(p.add(3))),
+        );
         out
     }
     #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
@@ -786,7 +861,13 @@ pub(crate) fn build_bt_weights(weights: &[i16], num_stages: usize) -> Vec<i16> {
 
 /// Differential update of ONLY the ~15 changed pattern linear weights (`i16`, ~8 cycles!).
 #[inline(always)]
-pub(crate) fn diff_lin(base_lin: i32, base_v: &BtVec, child_v: &BtVec, w_bt: &[i16], bt: &BtTables) -> i32 {
+pub(crate) fn diff_lin(
+    base_lin: i32,
+    base_v: &BtVec,
+    child_v: &BtVec,
+    w_bt: &[i16],
+    bt: &BtTables,
+) -> i32 {
     let mut lin = base_lin;
     let offs = &bt.inst_offsets;
     let w_ptr = w_bt.as_ptr();
@@ -882,7 +963,11 @@ mod tests {
                 sorted
             );
         }
-        assert_eq!(covered_board, u64::MAX, "patterns must cover all 64 squares");
+        assert_eq!(
+            covered_board,
+            u64::MAX,
+            "patterns must cover all 64 squares"
+        );
         assert_eq!(seen_sets.len(), NUM_INSTANCES);
     }
 
@@ -906,7 +991,11 @@ mod tests {
                 let f_inc = bt_apply_move(&f, st.turn == Side::Black, sq, fl, bt);
                 st = st.apply_move(Move(sq));
                 let f_ref = extract_bt_features(st.black, st.white);
-                assert_eq!(&f_inc.0[..NUM_INSTANCES], &f_ref.0[..NUM_INSTANCES], "incremental bt_apply_move drifted at sq={sq}");
+                assert_eq!(
+                    &f_inc.0[..NUM_INSTANCES],
+                    &f_ref.0[..NUM_INSTANCES],
+                    "incremental bt_apply_move drifted at sq={sq}"
+                );
                 f = f_inc;
                 checked_moves += 1;
             }

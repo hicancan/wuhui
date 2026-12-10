@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use verum::{
-    ActionBuf, Certainty, Engine, Game, Move, Othello, OthelloState, PatternEval,
-    SearchBudget, Side, Stopwatch, decode_pattern,
+    Certainty, Engine, Move, OthelloState, PatternEval, SearchBudget, Side, Stopwatch,
+    decode_pattern, final_score_centi,
 };
 use ws_server::run_ws_server;
 
@@ -111,6 +111,15 @@ enum Cmd {
     },
 }
 
+/// Legal moves of `s` in square order; a forced pass is the single move `PASS`.
+fn legal_moves(s: &OthelloState) -> Vec<Move> {
+    let mask = s.legal_mask();
+    if mask == 0 {
+        return if s.is_terminal() { Vec::new() } else { vec![Move::PASS] };
+    }
+    (0..64u8).filter(|&sq| (mask >> sq) & 1 != 0).map(Move).collect()
+}
+
 fn load_eval(path: &Path) -> Arc<PatternEval> {
     let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
     Arc::new(decode_pattern(&bytes).unwrap_or_else(|e| panic!("decode {}: {e}", path.display())))
@@ -138,28 +147,26 @@ fn cmd_selfplay(
         .flat_map(|g_idx| {
             let mut rng = StdRng::seed_from_u64(seed.wrapping_add((g_idx as u64).wrapping_mul(0x9e37_79b9)));
             let mut engine = Engine::new(Arc::clone(&eval), 8, 1);
-            let mut buf = ActionBuf::new();
             let mut state = OthelloState::INITIAL;
             let mut traj: Vec<(u64, u64, Side, u8, u8, u8, i16)> = Vec::with_capacity(60);
 
             let rand_steps = rng.gen_range(4..=random_plies.max(4));
             for step in 0..70 {
-                if Othello::terminal(&state).is_some() {
+                if state.is_terminal() {
                     break;
                 }
-                Othello::legal_actions(&state, &mut buf);
-                let actions = buf.as_slice();
+                let actions = legal_moves(&state);
                 if actions.is_empty() {
                     break;
                 }
                 if actions.len() == 1 && actions[0].is_pass() {
-                    state = Othello::apply(&state, Move::PASS);
+                    state = state.apply_move(Move::PASS);
                     continue;
                 }
 
                 if step < rand_steps {
                     let act = actions[rng.gen_range(0..actions.len())];
-                    state = Othello::apply(&state, act);
+                    state = state.apply_move(act);
                     continue;
                 }
 
@@ -190,15 +197,18 @@ fn cmd_selfplay(
                 } else {
                     res.best_action
                 };
-                state = Othello::apply(&state, played);
+                state = state.apply_move(played);
             }
 
-            let final_black = match Othello::terminal(&state) {
-                Some(s) => match state.turn {
+            let final_black = if state.is_terminal() {
+                let (me, opp) = state.me_opp();
+                let s = final_score_centi(me, opp);
+                match state.turn {
                     Side::Black => s,
                     Side::White => -s,
-                },
-                None => 0,
+                }
+            } else {
+                0
             };
 
             let c = done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -254,18 +264,16 @@ fn cmd_mpc_data(weights: &Path, out: &PathBuf, samples: usize, seed: u64) {
     // Generate diverse realistic positions across all 12 stages
     let mut rng = StdRng::seed_from_u64(seed);
     let mut positions = Vec::with_capacity(samples);
-    let mut buf = ActionBuf::new();
     let mut gen_engine = Engine::new(Arc::clone(&eval), 2, 1);
     gen_engine.set_mpc(false);
     while positions.len() < samples {
         let mut s = OthelloState::INITIAL;
         let stop_ply = rng.gen_range(6..=46);
         for step in 0..stop_ply {
-            if Othello::terminal(&s).is_some() {
+            if s.is_terminal() {
                 break;
             }
-            Othello::legal_actions(&s, &mut buf);
-            let acts = buf.as_slice();
+            let acts = legal_moves(&s);
             if acts.is_empty() {
                 break;
             }
@@ -274,9 +282,9 @@ fn cmd_mpc_data(weights: &Path, out: &PathBuf, samples: usize, seed: u64) {
             } else {
                 gen_engine.think(&s, SearchBudget::depth(2)).best_action
             };
-            s = Othello::apply(&s, mv);
+            s = s.apply_move(mv);
         }
-        if Othello::terminal(&s).is_none() && s.empty_count() > 10 {
+        if !s.is_terminal() && s.empty_count() > 10 {
             positions.push(s);
         }
     }
@@ -411,7 +419,6 @@ fn cmd_gtp(
     let mut engine = Engine::new(load_eval(weights), tt_mb, threads);
     let mut state = OthelloState::INITIAL;
     let mut history: Vec<OthelloState> = Vec::with_capacity(64);
-    let mut buf = ActionBuf::new();
 
     let mut clock_active = game_time_sec.is_some();
     let mut init_game_ms = game_time_sec.unwrap_or(0.0) * 1000.0;
@@ -572,17 +579,17 @@ fn cmd_gtp(
                 };
                 if state.turn != side && state.legal_mask() == 0 && !state.is_terminal() {
                     history.push(state);
-                    state = Othello::apply(&state, Move::PASS);
+                    state = state.apply_move(Move::PASS);
                 }
                 if mv.is_pass() {
                     if state.turn == side && state.legal_mask() == 0 && !state.is_terminal() {
                         history.push(state);
-                        state = Othello::apply(&state, Move::PASS);
+                        state = state.apply_move(Move::PASS);
                     }
                     write_ok(&mut out, id, "");
                 } else if state.turn == side && state.is_legal(mv) {
                     history.push(state);
-                    state = Othello::apply(&state, mv);
+                    state = state.apply_move(mv);
                     write_ok(&mut out, id, "");
                 } else {
                     write_err(&mut out, id, "illegal move");
@@ -598,18 +605,17 @@ fn cmd_gtp(
                     if commit {
                         history.push(state);
                     }
-                    state = Othello::apply(&state, Move::PASS);
+                    state = state.apply_move(Move::PASS);
                 }
                 if state.is_terminal() || state.legal_mask() == 0 {
                     if commit && !state.is_terminal() {
                         history.push(state);
-                        state = Othello::apply(&state, Move::PASS);
+                        state = state.apply_move(Move::PASS);
                     }
                     write_ok(&mut out, id, "pass");
                     continue;
                 }
-                Othello::legal_actions(&state, &mut buf);
-                let acts = buf.as_slice();
+                let acts = legal_moves(&state);
                 let side_idx = usize::from(side == Side::White);
                 let empties = state.empty_count();
 
@@ -641,7 +647,7 @@ fn cmd_gtp(
 
                 if commit {
                     history.push(state);
-                    state = Othello::apply(&state, chosen);
+                    state = state.apply_move(chosen);
                 }
                 let mv_str = chosen.to_algebraic().to_ascii_lowercase();
                 write_ok(&mut out, id, &mv_str);

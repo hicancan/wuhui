@@ -1,5 +1,15 @@
-use crate::search::generic::{Certainty, Score};
+//! What a search is asked (budget) and what it answers (result), plus the clock both share.
+
+use crate::board::Score;
 use serde::{Deserialize, Serialize};
+
+/// Whether a score is a proved game-theoretic bound or a heuristic estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Certainty {
+    Heuristic,
+    Exact,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct SearchBudget {
@@ -7,7 +17,7 @@ pub struct SearchBudget {
     pub max_time_ms: Option<u64>,
     /// Maximum node count.
     pub max_nodes: Option<u64>,
-    /// Maximum iterative deepening depth (for Alpha-Beta).
+    /// Maximum iterative deepening depth.
     pub max_depth: Option<u8>,
     /// When true, also compute accurate scores for every legal root action.
     pub analyze_all_moves: bool,

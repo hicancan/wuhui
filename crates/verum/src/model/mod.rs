@@ -9,8 +9,8 @@ pub mod weights;
 use crate::board::{OthelloState, Score, final_score_centi, legal_moves_bb, transpose};
 use features::{
     BtTables, BtVec, MOB_BINS, NUM_INSTANCES, OFF_BIAS, OFF_MY_MOB, OFF_OPP_MOB,
-    PATTERN_TABLE_STRIDE, RowLuts, STAGE_STRIDE, bt_tables, bt_to_old_table, build_bt_weights,
-    extract_bt_features, row_luts,
+    PATTERN_TABLE_STRIDE, RowLuts, STAGE_STRIDE, bt_tables, build_bt_weights, extract_bt_features,
+    row_luts,
 };
 use nnue::NnueResidual;
 pub use weights::decode_pattern;
@@ -62,7 +62,8 @@ impl PatternEval {
             let base = st * STAGE_STRIDE;
             let mut t = [0i16; 1 + 2 * MOB_BINS];
             t[0] = weights[base + OFF_BIAS];
-            t[1..1 + MOB_BINS].copy_from_slice(&weights[base + OFF_MY_MOB..base + OFF_MY_MOB + MOB_BINS]);
+            t[1..1 + MOB_BINS]
+                .copy_from_slice(&weights[base + OFF_MY_MOB..base + OFF_MY_MOB + MOB_BINS]);
             t[1 + MOB_BINS..1 + 2 * MOB_BINS]
                 .copy_from_slice(&weights[base + OFF_OPP_MOB..base + OFF_OPP_MOB + MOB_BINS]);
             stage_tails.push(t);
@@ -82,7 +83,11 @@ impl PatternEval {
         assert_eq!(stage_tails.len(), num_stages);
         let mut mpc_grid = [[None; MAX_MPC_DEPTH]; MAX_STAGES];
         for &(st, d, e) in &mpc_table {
-            if (st as usize) < MAX_STAGES && (d as usize) < MAX_MPC_DEPTH && e.sigma > 1.0 && e.a > 0.2 {
+            if (st as usize) < MAX_STAGES
+                && (d as usize) < MAX_MPC_DEPTH
+                && e.sigma > 1.0
+                && e.a > 0.2
+            {
                 mpc_grid[st as usize][d as usize] = Some(e);
             }
         }
@@ -98,10 +103,11 @@ impl PatternEval {
     }
 
     /// Read canonical old-indexed linear weight without retaining a duplicate `weights` table.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn weight_old_at(&self, stage: usize, old_idx: usize) -> i16 {
         if old_idx < PATTERN_TABLE_STRIDE {
-            let bt_idx = bt_to_old_table()[old_idx];
+            let bt_idx = features::bt_to_old_table()[old_idx];
             self.weights_bt[stage * PATTERN_TABLE_STRIDE + bt_idx]
         } else if old_idx == OFF_BIAS {
             self.stage_tails[stage][0]
@@ -144,9 +150,7 @@ impl PatternEval {
         let offs = &bt.inst_offsets;
         let mm = my_mob.min(MOB_BINS - 1);
         let om = opp_mob.min(MOB_BINS - 1);
-        let mut acc: i32 = tail[0] as i32
-            + tail[1 + mm] as i32
-            + tail[1 + MOB_BINS + om] as i32;
+        let mut acc: i32 = tail[0] as i32 + tail[1 + mm] as i32 + tail[1 + MOB_BINS + om] as i32;
         for i in 0..NUM_INSTANCES {
             acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
         }
@@ -170,9 +174,7 @@ impl PatternEval {
         let offs = &bt.inst_offsets;
         let mm = (legal_moves_bb(me, opp).count_ones() as usize).min(MOB_BINS - 1);
         let om = (legal_moves_bb(opp, me).count_ones() as usize).min(MOB_BINS - 1);
-        let mut acc: i32 = tail[0] as i32
-            + tail[1 + mm] as i32
-            + tail[1 + MOB_BINS + om] as i32;
+        let mut acc: i32 = tail[0] as i32 + tail[1 + mm] as i32 + tail[1 + MOB_BINS + om] as i32;
         for i in 0..NUM_INSTANCES {
             acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
         }
@@ -222,20 +224,64 @@ impl PatternEval {
         let mut acc: i32 = self.stage_tails[stage][0] as i32;
         unsafe {
             // 0..4: edge_2x
-            acc += *w.get_unchecked(offs[0] + (line8_bt(luts, rb[0], rw[0]) * 9 + cell_bt(me, opp, 9) * 3 + cell_bt(me, opp, 14)) as usize) as i32;
-            acc += *w.get_unchecked(offs[1] + (line8_bt(luts, rb[7], rw[7]) * 9 + cell_bt(me, opp, 49) * 3 + cell_bt(me, opp, 54)) as usize) as i32;
-            acc += *w.get_unchecked(offs[2] + (line8_bt(luts, cb[0], cw[0]) * 9 + cell_bt(me, opp, 9) * 3 + cell_bt(me, opp, 49)) as usize) as i32;
-            acc += *w.get_unchecked(offs[3] + (line8_bt(luts, cb[7], cw[7]) * 9 + cell_bt(me, opp, 14) * 3 + cell_bt(me, opp, 54)) as usize) as i32;
+            acc += *w.get_unchecked(
+                offs[0]
+                    + (line8_bt(luts, rb[0], rw[0]) * 9
+                        + cell_bt(me, opp, 9) * 3
+                        + cell_bt(me, opp, 14)) as usize,
+            ) as i32;
+            acc += *w.get_unchecked(
+                offs[1]
+                    + (line8_bt(luts, rb[7], rw[7]) * 9
+                        + cell_bt(me, opp, 49) * 3
+                        + cell_bt(me, opp, 54)) as usize,
+            ) as i32;
+            acc += *w.get_unchecked(
+                offs[2]
+                    + (line8_bt(luts, cb[0], cw[0]) * 9
+                        + cell_bt(me, opp, 9) * 3
+                        + cell_bt(me, opp, 49)) as usize,
+            ) as i32;
+            acc += *w.get_unchecked(
+                offs[3]
+                    + (line8_bt(luts, cb[7], cw[7]) * 9
+                        + cell_bt(me, opp, 14) * 3
+                        + cell_bt(me, opp, 54)) as usize,
+            ) as i32;
             // 4..8: corner_3x3
-            acc += *w.get_unchecked(offs[4] + (c3_lo_bt(luts, rb[0], rw[0]) * 729 + c3_lo_bt(luts, rb[1], rw[1]) * 27 + c3_lo_bt(luts, rb[2], rw[2])) as usize) as i32;
-            acc += *w.get_unchecked(offs[5] + (c3_hi_bt(luts, rb[0], rw[0]) * 729 + c3_hi_bt(luts, rb[1], rw[1]) * 27 + c3_hi_bt(luts, rb[2], rw[2])) as usize) as i32;
-            acc += *w.get_unchecked(offs[6] + (c3_lo_bt(luts, rb[7], rw[7]) * 729 + c3_lo_bt(luts, rb[6], rw[6]) * 27 + c3_lo_bt(luts, rb[5], rw[5])) as usize) as i32;
-            acc += *w.get_unchecked(offs[7] + (c3_hi_bt(luts, rb[7], rw[7]) * 729 + c3_hi_bt(luts, rb[6], rw[6]) * 27 + c3_hi_bt(luts, rb[5], rw[5])) as usize) as i32;
+            acc += *w.get_unchecked(
+                offs[4]
+                    + (c3_lo_bt(luts, rb[0], rw[0]) * 729
+                        + c3_lo_bt(luts, rb[1], rw[1]) * 27
+                        + c3_lo_bt(luts, rb[2], rw[2])) as usize,
+            ) as i32;
+            acc += *w.get_unchecked(
+                offs[5]
+                    + (c3_hi_bt(luts, rb[0], rw[0]) * 729
+                        + c3_hi_bt(luts, rb[1], rw[1]) * 27
+                        + c3_hi_bt(luts, rb[2], rw[2])) as usize,
+            ) as i32;
+            acc += *w.get_unchecked(
+                offs[6]
+                    + (c3_lo_bt(luts, rb[7], rw[7]) * 729
+                        + c3_lo_bt(luts, rb[6], rw[6]) * 27
+                        + c3_lo_bt(luts, rb[5], rw[5])) as usize,
+            ) as i32;
+            acc += *w.get_unchecked(
+                offs[7]
+                    + (c3_hi_bt(luts, rb[7], rw[7]) * 729
+                        + c3_hi_bt(luts, rb[6], rw[6]) * 27
+                        + c3_hi_bt(luts, rb[5], rw[5])) as usize,
+            ) as i32;
             // 46..50: edge_block_10
-            acc += *w.get_unchecked(offs[46] + edge_blk_bt(luts, rb[0], rw[0], rb[1], rw[1])) as i32;
-            acc += *w.get_unchecked(offs[47] + edge_blk_bt(luts, rb[7], rw[7], rb[6], rw[6])) as i32;
-            acc += *w.get_unchecked(offs[48] + edge_blk_bt(luts, cb[0], cw[0], cb[1], cw[1])) as i32;
-            acc += *w.get_unchecked(offs[49] + edge_blk_bt(luts, cb[7], cw[7], cb[6], cw[6])) as i32;
+            acc +=
+                *w.get_unchecked(offs[46] + edge_blk_bt(luts, rb[0], rw[0], rb[1], rw[1])) as i32;
+            acc +=
+                *w.get_unchecked(offs[47] + edge_blk_bt(luts, rb[7], rw[7], rb[6], rw[6])) as i32;
+            acc +=
+                *w.get_unchecked(offs[48] + edge_blk_bt(luts, cb[0], cw[0], cb[1], cw[1])) as i32;
+            acc +=
+                *w.get_unchecked(offs[49] + edge_blk_bt(luts, cb[7], cw[7], cb[6], cw[6])) as i32;
         }
         acc.clamp(-6350, 6350)
     }
@@ -305,204 +351,6 @@ impl PatternEval {
     }
 }
 
-// ---- search hooks (removed once the search speaks Othello directly) ----
-use crate::board::{Move, Othello, odd_quadrant_mask};
-use crate::search::eval::{Evaluator, MpcParams};
-use crate::search::exact::{
-    corner_stability, potential_mobility, solve_endgame_exact_tt, stability_bounds_windowed,
-    weighted_mobility,
-};
-use crate::search::tt::TranspositionTable;
-
-/// Classic static square priorities for fast move ordering (higher = better).
-#[rustfmt::skip]
-const ORDER_TABLE: [i32; 64] = [
-    120, -25,  20,  10,  10,  20, -25, 120,
-    -25, -45,  -5,  -5,  -5,  -5, -45, -25,
-     20,  -5,  15,   3,   3,  15,  -5,  20,
-     10,  -5,   3,   3,   3,   3,  -5,  10,
-     10,  -5,   3,   3,   3,   3,  -5,  10,
-     20,  -5,  15,   3,   3,  15,  -5,  20,
-    -25, -45,  -5,  -5,  -5,  -5, -45, -25,
-    120, -25,  20,  10,  10,  20, -25, 120,
-];
-
-/// Static square-priority move-ordering hint; X/C squares lose their penalty once the adjacent
-/// corner is occupied.
-#[inline]
-pub(crate) fn static_order_hint(state: &OthelloState, action: Move) -> i32 {
-    if action.is_pass() {
-        return -1000;
-    }
-    let sq = action.square();
-    let occ = state.black | state.white;
-    let bonus = match sq {
-        1 | 8 | 9 if (occ & (1u64 << 0)) != 0 => 65,
-        6 | 14 | 15 if (occ & (1u64 << 7)) != 0 => 65,
-        48 | 49 | 57 if (occ & (1u64 << 56)) != 0 => 65,
-        54 | 55 | 62 if (occ & (1u64 << 63)) != 0 => 65,
-        _ => 0,
-    };
-    ORDER_TABLE[sq] + bonus
-}
-
-impl Evaluator<Othello> for PatternEval {
-    #[inline]
-    fn evaluate(&self, state: &OthelloState) -> Score {
-        PatternEval::evaluate(self, state)
-    }
-
-    #[inline]
-    fn evaluate_mpc_pregate(&self, state: &OthelloState) -> (Score, Score) {
-        let (me, opp) = state.me_opp();
-        (self.evaluate_linear_planes(me, opp, state.ply()), 200)
-    }
-
-    /// Fused `depth == 0` leaf evaluation: computes `legal_moves_bb` ONCE for both
-    /// terminal detection and nonlinear mobility lookup.
-    #[inline]
-    fn evaluate_leaf(&self, state: &OthelloState) -> (Score, bool) {
-        PatternEval::evaluate_leaf(self, state)
-    }
-
-    #[inline]
-    fn move_order_hint(&self, state: &OthelloState, action: Move) -> i32 {
-        static_order_hint(state, action)
-    }
-
-    #[inline]
-    fn order_move_score(&self, state: &OthelloState, action: Move, next: &OthelloState, depth: u8) -> i32 {
-        if action.is_pass() {
-            return -100_000;
-        }
-        let empties = state.empty_count();
-        let sq = action.square();
-        let is_corner = matches!(sq, 0 | 7 | 56 | 63);
-        let (n_me, n_opp) = next.me_opp();
-        if (depth as u32) >= empties || empties <= 16 {
-            let opp_mob = weighted_mobility(n_me, n_opp);
-            let pot_mob = potential_mobility(n_me, n_opp);
-            let c_stab = corner_stability(n_opp);
-            let odd_mask = odd_quadrant_mask(!(state.black | state.white));
-            let parity_bonus = if ((odd_mask >> sq) & 1) != 0 { 128 } else { 0 };
-            let hint = static_order_hint(state, action);
-            if empties <= 14 {
-                // Pure fastest-first ordering for tiny exact trees (`e <= 14`).
-                (36 - opp_mob) * 32768
-                    + c_stab * 2048
-                    + (36 - pot_mob) * 32
-                    + parity_bonus
-                    + hint
-            } else {
-                // Balanced proof-tree ordering (`p_i / c_i`): evaluation distinguishes real
-                // cutoffs from blunders while opponent mobility minimizes subtree cost.
-                let sign = if next.turn == state.turn { 1 } else { -1 };
-                let pat = sign * self.evaluate_endgame_order_fast(n_me, n_opp, next.ply());
-                let mob_w = if empties >= 20 { 250 } else { 450 };
-                let stab_w = if empties >= 20 { 100 } else { 120 };
-                let pot_w = if empties >= 20 { 15 } else { 20 };
-                (36 - opp_mob) * mob_w
-                    + c_stab * stab_w
-                    + (36 - pot_mob) * pot_w
-                    + parity_bonus
-                    + pat
-                    + hint
-            }
-        } else if depth >= 5 {
-            let sign = if next.turn == state.turn { 1 } else { -1 };
-            let opp_mob = weighted_mobility(n_me, n_opp);
-            let c_stab = corner_stability(n_opp);
-            sign * self.evaluate_linear_planes(n_me, n_opp, next.ply())
-                + (24 - opp_mob) * 55
-                + c_stab * 70
-                + if is_corner { 350 } else { 0 }
-        } else {
-            static_order_hint(state, action)
-        }
-    }
-
-    #[inline]
-    fn mpc_params(&self, ply: u16, depth: u8) -> Option<MpcParams> {
-        self.mpc(ply, depth).map(|e| MpcParams {
-            shallow_depth: e.shallow_depth,
-            a: e.a,
-            b: e.b,
-            sigma: e.sigma,
-            t_sigma: 1.15,
-        })
-    }
-
-    #[inline]
-    fn exact_horizon(&self, state: &OthelloState) -> Option<u8> {
-        Some(state.empty_count() as u8)
-    }
-
-    #[inline]
-    fn exact_bounds(&self, state: &OthelloState, alpha: Score, beta: Score) -> Option<(Score, Score)> {
-        let (me, opp) = state.me_opp();
-        stability_bounds_windowed(me, opp, alpha, beta)
-    }
-
-    #[inline]
-    fn fast_exact_leaf(
-        &self,
-        state: &OthelloState,
-        depth: u8,
-        alpha: Score,
-        beta: Score,
-        tt: &TranspositionTable<Othello>,
-        can_split: bool,
-        nodes: &mut u64,
-        aborted: &mut bool,
-        should_stop: &mut dyn FnMut(u64) -> bool,
-    ) -> Option<Score> {
-        let e = state.empty_count();
-        let is_nws = beta - alpha <= 100 || (beta - alpha <= 200 && (alpha.div_euclid(100) & 1) == 0);
-        let max_e = if !is_nws || can_split { 12 } else { 15 };
-        if e <= 6 || (e <= max_e && (depth as u32) >= e) {
-            let (me, opp) = state.me_opp();
-            Some(solve_endgame_exact_tt(
-                me,
-                opp,
-                state.turn,
-                alpha,
-                beta,
-                tt,
-                Some(self),
-                nodes,
-                aborted,
-                should_stop,
-            ))
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    fn fast_shallow_leaf(
-        &self,
-        state: &OthelloState,
-        depth: u8,
-        alpha: Score,
-        beta: Score,
-        nodes: &mut u64,
-    ) -> Option<(Score, bool)> {
-        (depth == 1 || depth == 2).then(|| self.shallow(state, depth, alpha, beta, nodes))
-    }
-
-    #[inline]
-    fn fast_order_shallow(
-        &self,
-        state: &OthelloState,
-        depth: u8,
-        alpha: Score,
-        beta: Score,
-        nodes: &mut u64,
-    ) -> Option<(Score, bool)> {
-        (depth == 1 || depth == 2).then(|| self.shallow_linear(state, depth, alpha, beta, nodes))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,17 +358,23 @@ mod tests {
     use features::extract_pattern_indices;
     use rand::{Rng, SeedableRng};
 
-
     #[test]
     fn parity_stratified_30_stages_never_mix_even_and_odd_plies() {
-        let eval = PatternEval::new(vec![0i16; 30 * STAGE_STRIDE], vec![], NnueResidual::zero(32, 30));
+        let eval = PatternEval::new(
+            vec![0i16; 30 * STAGE_STRIDE],
+            vec![],
+            NnueResidual::zero(32, 30),
+        );
         for p in 0..60u16 {
             let st = eval.stage_for_ply(p);
             assert!(st < 30);
-            assert_eq!(st & 1, (p as usize) & 1, "ply {p} mapped to wrong parity stage {st}");
+            assert_eq!(
+                st & 1,
+                (p as usize) & 1,
+                "ply {p} mapped to wrong parity stage {st}"
+            );
         }
     }
-
 
     #[test]
     fn evaluate_linear_planes_bt_matches_reference_weights_bit_for_bit() {
@@ -550,8 +404,12 @@ mod tests {
                 for &idx in &idxs {
                     sum += base[idx as usize] as i32;
                 }
-                let my_mob = legal_moves_bb(me, opp).count_ones().min((MOB_BINS - 1) as u32) as usize;
-                let opp_mob = legal_moves_bb(opp, me).count_ones().min((MOB_BINS - 1) as u32) as usize;
+                let my_mob = legal_moves_bb(me, opp)
+                    .count_ones()
+                    .min((MOB_BINS - 1) as u32) as usize;
+                let opp_mob = legal_moves_bb(opp, me)
+                    .count_ones()
+                    .min((MOB_BINS - 1) as u32) as usize;
                 sum += base[OFF_MY_MOB + my_mob] as i32;
                 sum += base[OFF_OPP_MOB + opp_mob] as i32;
                 let exp = quantize_leaf_disc(sum);
@@ -567,16 +425,27 @@ mod tests {
         let stages = 2usize;
         let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
 
-        let w: Vec<i16> = (0..stages * STAGE_STRIDE).map(|_| rng.gen_range(-60..=60)).collect();
-        let emb_old: Vec<i8> = (0..feat_space * hidden).map(|_| rng.gen_range(-127..=127)).collect();
-        let st_bias: Vec<i16> = (0..stages * hidden).map(|_| rng.gen_range(-800..=800)).collect();
-        let out_w: Vec<i16> = (0..stages * hidden).map(|_| rng.gen_range(-16000..=16000)).collect();
+        let w: Vec<i16> = (0..stages * STAGE_STRIDE)
+            .map(|_| rng.gen_range(-60..=60))
+            .collect();
+        let emb_old: Vec<i8> = (0..feat_space * hidden)
+            .map(|_| rng.gen_range(-127..=127))
+            .collect();
+        let st_bias: Vec<i16> = (0..stages * hidden)
+            .map(|_| rng.gen_range(-800..=800))
+            .collect();
+        let out_w: Vec<i16> = (0..stages * hidden)
+            .map(|_| rng.gen_range(-16000..=16000))
+            .collect();
         let out_b: Vec<i16> = (0..stages).map(|_| rng.gen_range(-150..=150)).collect();
         let nnue = NnueResidual::new(hidden, stages, emb_old, st_bias, out_w, out_b);
 
         let eval_orig = PatternEval::new(w, vec![], nnue);
         let encoded = crate::model::weights::encode_pattern(&eval_orig);
-        assert_eq!(crate::model::weights::peek_kind(&encoded).unwrap(), crate::model::weights::KIND_PATTERN_NNUE_V3);
+        assert_eq!(
+            crate::model::weights::peek_kind(&encoded).unwrap(),
+            crate::model::weights::KIND_PATTERN_NNUE_V3
+        );
         let eval = crate::model::weights::decode_pattern(&encoded).expect("decode V3");
         assert_eq!(
             crate::model::weights::encode_pattern(&eval),

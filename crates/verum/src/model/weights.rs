@@ -91,7 +91,9 @@ pub fn peek_kind(bytes: &[u8]) -> Result<u16, FormatError> {
     Ok(u16::from_le_bytes([bytes[6], bytes[7]]))
 }
 
-pub fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
+/// Encoder of the same format (the trainer writes it; the round-trip test pins it).
+#[cfg(test)]
+pub(crate) fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
     let pack = canonical_packing();
     let num_stages = eval.num_stages;
     let packed_total = num_stages * pack.packed_stage_stride;
@@ -171,7 +173,8 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
         t[0] = packed[p_base + pack.expand_from_packed[OFF_BIAS] as usize];
         for k in 0..MOB_BINS {
             t[1 + k] = packed[p_base + pack.expand_from_packed[OFF_MY_MOB + k] as usize];
-            t[1 + MOB_BINS + k] = packed[p_base + pack.expand_from_packed[OFF_OPP_MOB + k] as usize];
+            t[1 + MOB_BINS + k] =
+                packed[p_base + pack.expand_from_packed[OFF_OPP_MOB + k] as usize];
         }
         stage_tails.push(t);
     }
@@ -216,6 +219,20 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
     let st_bias = r.read_i16_vec(num_stages * nnue_hidden)?;
     let out_w = r.read_i16_vec(num_stages * nnue_hidden)?;
     let out_b = r.read_i16_vec(num_stages)?;
-    let nnue = NnueResidual::from_bt(nnue_hidden, num_stages, emb_bt, emb_mob, st_bias, out_w, out_b);
-    Ok(PatternEval::from_bt(num_stages, weights_bt, stage_tails, mpc_table, nnue))
+    let nnue = NnueResidual::from_bt(
+        nnue_hidden,
+        num_stages,
+        emb_bt,
+        emb_mob,
+        st_bias,
+        out_w,
+        out_b,
+    );
+    Ok(PatternEval::from_bt(
+        num_stages,
+        weights_bt,
+        stage_tails,
+        mpc_table,
+        nnue,
+    ))
 }

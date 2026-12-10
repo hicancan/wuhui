@@ -1,34 +1,35 @@
-use crate::search::generic::{Certainty, Game, SCORE_INF, Score};
-use std::marker::PhantomData;
+//! Shared lock-free transposition table: four 16-byte slots per cache line, dual bounds,
+//! two best moves, and a selectivity lattice that keeps MPC bounds out of exact queries.
+
+use super::{Certainty, SCORE_INF};
+use crate::board::{Move, Score};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-pub const NO_MOVE_CODE: u16 = 0xffff;
 const NO_MOVE_U8: u8 = 0xff;
+/// Selectivity of a full-width (no MPC) heuristic search.
 pub const SEL_FULL_WIDTH: u8 = 5;
+/// Selectivity of a proved bound.
 pub const SEL_EXACT: u8 = 7;
 
+/// Which side of the true value a stored score bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum Bound {
-    None = 0,
-    Exact = 1,
-    Lower = 2,
-    Upper = 3,
+    Exact,
+    Lower,
+    Upper,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct TtEntry<A: Copy + Default> {
-    pub key: u64,
-    pub move0: A,
-    pub has_move0: bool,
-    pub move1: A,
-    pub has_move1: bool,
+pub struct TtEntry {
+    /// Witness of `lower` when one is known.
+    pub move0: Option<Move>,
+    pub move1: Option<Move>,
     pub lower: Score,
     pub upper: Score,
     pub depth: u8,
     pub certainty: Certainty,
     pub selectivity: u8,
-    pub generation: u8,
+    /// `log2` of the nodes spent on the stored search.
     pub cost: u8,
 }
 
@@ -56,14 +57,13 @@ const _: () = assert!(std::mem::size_of::<AtomicBucket>() == 64);
 ///
 /// Same-level stores monotonically tighten `[lower, upper]` until `lower >= upper` (exact point
 /// convergence!) while maintaining a 2-element move history `(move0, move1)`.
-pub struct TranspositionTable<G: Game> {
+pub struct TranspositionTable {
     buckets: Vec<AtomicBucket>,
     mask: usize,
     generation: AtomicU8,
-    _marker: PhantomData<G>,
 }
 
-impl<G: Game> TranspositionTable<G> {
+impl TranspositionTable {
     pub fn with_capacity(min_entries: usize) -> Self {
         let min_buckets = (min_entries.max(1024) / 4).max(256);
         let cap_buckets = min_buckets.next_power_of_two();
@@ -94,7 +94,6 @@ impl<G: Game> TranspositionTable<G> {
             buckets,
             mask: cap_buckets - 1,
             generation: AtomicU8::new(1),
-            _marker: PhantomData,
         }
     }
 
@@ -135,18 +134,8 @@ impl<G: Game> TranspositionTable<G> {
     }
 
     #[inline(always)]
-    fn encode_m(a: Option<G::Action>) -> u8 {
-        match a {
-            Some(act) => {
-                let raw = G::encode_action(act);
-                if raw < (NO_MOVE_U8 as u16) {
-                    raw as u8
-                } else {
-                    NO_MOVE_U8
-                }
-            }
-            None => NO_MOVE_U8,
-        }
+    fn encode_m(a: Option<Move>) -> u8 {
+        a.map_or(NO_MOVE_U8, |m| m.0)
     }
 
     #[inline(always)]
@@ -192,30 +181,18 @@ impl<G: Game> TranspositionTable<G> {
     }
 
     #[inline(always)]
-    fn unpack(key: u64, meta32: u32, data: u64) -> TtEntry<G::Action> {
+    fn unpack(meta32: u32, data: u64) -> TtEntry {
         let lower = (data & 0xffff) as u16 as i16 as Score;
         let upper = ((data >> 16) & 0xffff) as u16 as i16 as Score;
         let m0 = ((data >> 32) & 0xff) as u8;
         let m1 = ((data >> 40) & 0xff) as u8;
         let depth = (meta32 & 0xff) as u8;
-        let generation = ((meta32 >> 8) & 0xff) as u8;
         let cost = ((meta32 >> 16) & 0xff) as u8;
         let sel = ((meta32 >> 24) & 7) as u8;
         let is_exact = ((meta32 >> 27) & 1) != 0;
         TtEntry {
-            key,
-            move0: if m0 != NO_MOVE_U8 {
-                G::decode_action(m0 as u16)
-            } else {
-                G::Action::default()
-            },
-            has_move0: m0 != NO_MOVE_U8,
-            move1: if m1 != NO_MOVE_U8 {
-                G::decode_action(m1 as u16)
-            } else {
-                G::Action::default()
-            },
-            has_move1: m1 != NO_MOVE_U8,
+            move0: (m0 != NO_MOVE_U8).then_some(Move(m0)),
+            move1: (m1 != NO_MOVE_U8).then_some(Move(m1)),
             lower,
             upper,
             depth,
@@ -225,13 +202,12 @@ impl<G: Game> TranspositionTable<G> {
                 Certainty::Heuristic
             },
             selectivity: if is_exact { SEL_EXACT } else { sel },
-            generation,
             cost,
         }
     }
 
     #[inline]
-    pub fn probe(&self, key: u64) -> Option<TtEntry<G::Action>> {
+    pub fn probe(&self, key: u64) -> Option<TtEntry> {
         let bucket = unsafe { self.buckets.get_unchecked((key as usize) & self.mask) };
         for slot in &bucket.slots {
             let tm = slot.tag_meta.load(Ordering::Relaxed);
@@ -240,7 +216,7 @@ impl<G: Game> TranspositionTable<G> {
             }
             let d = slot.data.load(Ordering::Relaxed);
             if Self::matches_key(key, tm, d) {
-                return Some(Self::unpack(key, tm as u32, d));
+                return Some(Self::unpack(tm as u32, d));
             }
         }
         None
@@ -252,7 +228,7 @@ impl<G: Game> TranspositionTable<G> {
     pub fn store(
         &self,
         key: u64,
-        best_move: Option<G::Action>,
+        best_move: Option<Move>,
         score: Score,
         depth: u8,
         bound: Bound,
@@ -273,11 +249,11 @@ impl<G: Game> TranspositionTable<G> {
 
         let new_lo = match bound {
             Bound::Exact | Bound::Lower => score,
-            Bound::Upper | Bound::None => -SCORE_INF,
+            Bound::Upper => -SCORE_INF,
         };
         let new_hi = match bound {
             Bound::Exact | Bound::Upper => score,
-            Bound::Lower | Bound::None => SCORE_INF,
+            Bound::Lower => SCORE_INF,
         };
 
         let new_prio = if new_exact { 1024 } else { 0 }
@@ -301,7 +277,8 @@ impl<G: Game> TranspositionTable<G> {
                 let d = Self::pack_data(new_lo, new_hi, new_m, NO_MOVE_U8, key);
                 let m32 = Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost);
                 slot.data.store(d, Ordering::Relaxed);
-                slot.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
+                slot.tag_meta
+                    .store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
                 return;
             }
             let old_d = slot.data.load(Ordering::Relaxed);
@@ -376,11 +353,17 @@ impl<G: Game> TranspositionTable<G> {
                     } else {
                         (old_m0, old_m1)
                     };
-                    let store_d = if new_exact { depth.max(old_depth) } else { depth };
+                    let store_d = if new_exact {
+                        depth.max(old_depth)
+                    } else {
+                        depth
+                    };
                     let d = Self::pack_data(lo, hi, m0, m1, key);
-                    let m32 = Self::pack_meta32(store_d, eff_sel, new_exact, cur_gen, cost.max(old_cost));
+                    let m32 =
+                        Self::pack_meta32(store_d, eff_sel, new_exact, cur_gen, cost.max(old_cost));
                     slot.data.store(d, Ordering::Relaxed);
-                    slot.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
+                    slot.tag_meta
+                        .store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
                 } else if strictly_stronger {
                     let (m0, m1) = if good_move {
                         if new_m == old_m0 {
@@ -396,20 +379,24 @@ impl<G: Game> TranspositionTable<G> {
                         (NO_MOVE_U8, old_m1)
                     };
                     let d = Self::pack_data(new_lo, new_hi, m0, m1, key);
-                    let m32 = Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost.max(old_cost));
+                    let m32 =
+                        Self::pack_meta32(depth, eff_sel, new_exact, cur_gen, cost.max(old_cost));
                     slot.data.store(d, Ordering::Relaxed);
-                    slot.tag_meta.store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
+                    slot.tag_meta
+                        .store(Self::pack_tag_meta(key, d, m32), Ordering::Relaxed);
                 } else if good_move {
                     // Weaker search result: NEVER overwrite an existing `old_m0` witness!
                     // Only populate empty `old_m0` (if no lower bound exists) or empty `old_m1`.
                     if old_m0 == NO_MOVE_U8 && old_lo <= -SCORE_INF {
                         let d = Self::pack_data(old_lo, old_hi, new_m, old_m1, key);
                         slot.data.store(d, Ordering::Relaxed);
-                        slot.tag_meta.store(Self::pack_tag_meta(key, d, old_meta), Ordering::Relaxed);
+                        slot.tag_meta
+                            .store(Self::pack_tag_meta(key, d, old_meta), Ordering::Relaxed);
                     } else if old_m0 != NO_MOVE_U8 && old_m1 == NO_MOVE_U8 && new_m != old_m0 {
                         let d = Self::pack_data(old_lo, old_hi, old_m0, new_m, key);
                         slot.data.store(d, Ordering::Relaxed);
-                        slot.tag_meta.store(Self::pack_tag_meta(key, d, old_meta), Ordering::Relaxed);
+                        slot.tag_meta
+                            .store(Self::pack_tag_meta(key, d, old_meta), Ordering::Relaxed);
                     }
                 }
                 return;
@@ -441,7 +428,9 @@ impl<G: Game> TranspositionTable<G> {
         if new_prio >= prot_victim_prio {
             if prot_victim_prio > slot3_prio {
                 bucket.slots[3].data.store(prot_victim_d, Ordering::Relaxed);
-                bucket.slots[3].tag_meta.store(prot_victim_tm, Ordering::Relaxed);
+                bucket.slots[3]
+                    .tag_meta
+                    .store(prot_victim_tm, Ordering::Relaxed);
             }
             let target = &bucket.slots[prot_victim_idx];
             target.data.store(d, Ordering::Relaxed);
@@ -457,70 +446,133 @@ impl<G: Game> TranspositionTable<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::generic::ActionBuf;
-
-    struct DummyGame;
-    impl Game for DummyGame {
-        type State = u64;
-        type Action = u8;
-        const MAX_SCORE: Score = 6400;
-        fn initial_state() -> u64 { 0 }
-        fn current_player(_: &u64) -> usize { 0 }
-        fn legal_actions(_: &u64, _: &mut ActionBuf<u8>) {}
-        fn apply(s: &u64, _: u8) -> u64 { *s }
-        fn terminal(_: &u64) -> Option<Score> { None }
-        fn ply(_: &u64) -> u16 { 0 }
-        fn hash(s: &u64) -> u64 { *s }
-        fn encode_action(a: u8) -> u16 { a as u16 }
-        fn decode_action(c: u16) -> u8 { c as u8 }
-    }
 
     #[test]
     fn single_cache_line_tt_tightens_dual_bounds_and_tracks_dual_moves() {
         assert_eq!(std::mem::size_of::<AtomicBucket>(), 64);
-        let tt = TranspositionTable::<DummyGame>::with_capacity(4096);
+        let tt = TranspositionTable::with_capacity(4096);
         let k = 0x1234_5678_9abc_def0u64;
-        tt.store(k, Some(7), -200, 10, Bound::Lower, Certainty::Heuristic, SEL_FULL_WIDTH, 5);
-        tt.store(k, Some(12), 400, 10, Bound::Upper, Certainty::Heuristic, SEL_FULL_WIDTH, 6);
+        tt.store(
+            k,
+            Some(Move(7)),
+            -200,
+            10,
+            Bound::Lower,
+            Certainty::Heuristic,
+            SEL_FULL_WIDTH,
+            5,
+        );
+        tt.store(
+            k,
+            Some(Move(12)),
+            400,
+            10,
+            Bound::Upper,
+            Certainty::Heuristic,
+            SEL_FULL_WIDTH,
+            6,
+        );
         let e = tt.probe(k).expect("hit");
         assert_eq!(e.lower, -200);
         assert_eq!(e.upper, 400);
-        assert_eq!(e.move0, 7);
-        assert!(!e.has_move1);
-        tt.store(k, Some(19), 200, 10, Bound::Lower, Certainty::Heuristic, SEL_FULL_WIDTH, 7);
+        assert_eq!(e.move0, Some(Move(7)));
+        assert!(e.move1.is_none());
+        tt.store(
+            k,
+            Some(Move(19)),
+            200,
+            10,
+            Bound::Lower,
+            Certainty::Heuristic,
+            SEL_FULL_WIDTH,
+            7,
+        );
         let e2 = tt.probe(k).expect("hit2");
         assert_eq!(e2.lower, 200);
         assert_eq!(e2.upper, 400);
-        assert_eq!(e2.move0, 19);
-        assert_eq!(e2.move1, 7);
+        assert_eq!(e2.move0, Some(Move(19)));
+        assert_eq!(e2.move1, Some(Move(7)));
         // Exact entry cannot be downgraded by heuristic entry of higher depth
-        tt.store(k, Some(3), 300, 10, Bound::Exact, Certainty::Exact, SEL_EXACT, 8);
-        tt.store(k, Some(9), -100, 14, Bound::Lower, Certainty::Heuristic, SEL_FULL_WIDTH, 9);
+        tt.store(
+            k,
+            Some(Move(3)),
+            300,
+            10,
+            Bound::Exact,
+            Certainty::Exact,
+            SEL_EXACT,
+            8,
+        );
+        tt.store(
+            k,
+            Some(Move(9)),
+            -100,
+            14,
+            Bound::Lower,
+            Certainty::Heuristic,
+            SEL_FULL_WIDTH,
+            9,
+        );
         let e3 = tt.probe(k).expect("hit3");
         assert_eq!(e3.certainty, Certainty::Exact);
         assert_eq!(e3.lower, 300);
         assert_eq!(e3.upper, 300);
-        assert_eq!(e3.move0, 3);
+        assert_eq!(e3.move0, Some(Move(3)));
 
         // Regression guard for P0 m0-hijack bug (Game #38 / Edax 01w / Edax 06b):
         // 1. A weaker heuristic entry with empty m1 MUST NOT overwrite exact m0!
         let k2 = 0xfeed_face_cafe_babeu64;
-        tt.store(k2, Some(14), 0, 19, Bound::Exact, Certainty::Exact, SEL_EXACT, 12);
-        tt.store(k2, Some(4), -200, 15, Bound::Lower, Certainty::Heuristic, 0, 8);
+        tt.store(
+            k2,
+            Some(Move(14)),
+            0,
+            19,
+            Bound::Exact,
+            Certainty::Exact,
+            SEL_EXACT,
+            12,
+        );
+        tt.store(
+            k2,
+            Some(Move(4)),
+            -200,
+            15,
+            Bound::Lower,
+            Certainty::Heuristic,
+            0,
+            8,
+        );
         let e4 = tt.probe(k2).expect("hit4");
         assert_eq!(e4.certainty, Certainty::Exact);
         assert_eq!(e4.lower, 0);
         assert_eq!(e4.upper, 0);
-        assert_eq!(e4.move0, 14, "weaker heuristic entry must never hijack exact m0");
-        assert!(e4.has_move1 && e4.move1 == 4);
+        assert_eq!(
+            e4.move0,
+            Some(Move(14)),
+            "weaker heuristic entry must never hijack exact m0"
+        );
+        assert_eq!(e4.move1, Some(Move(4)));
 
         // 2. A same-level weaker Bound::Lower (-200 < old_lo 0) MUST NOT hijack exact m0!
-        tt.store(k2, Some(5), -200, 19, Bound::Lower, Certainty::Exact, SEL_EXACT, 10);
+        tt.store(
+            k2,
+            Some(Move(5)),
+            -200,
+            19,
+            Bound::Lower,
+            Certainty::Exact,
+            SEL_EXACT,
+            10,
+        );
         let e5 = tt.probe(k2).expect("hit5");
         assert_eq!(e5.lower, 0);
         assert_eq!(e5.upper, 0);
-        assert_eq!(e5.move0, 14, "weaker lower bound must never hijack m0 witness");
-        assert!(e5.has_move1 && e5.move1 == 5);
+        assert_eq!(
+            e5.move0,
+            Some(Move(14)),
+            "weaker lower bound must never hijack m0 witness"
+        );
+        assert_eq!(e5.move1, Some(Move(5)));
 
         // 3. 3+1 Hybrid replacement: shallow flood in the same bucket MUST NEVER evict 3 deep exact proofs!
         let base_bucket = 0x42u64;
@@ -530,11 +582,29 @@ mod tests {
             base_bucket | (3u64 << 20),
         ];
         for (idx, &kd) in k_deep.iter().enumerate() {
-            tt.store(kd, Some(idx as u8), 200, 20, Bound::Exact, Certainty::Exact, SEL_EXACT, 15);
+            tt.store(
+                kd,
+                Some(Move(idx as u8)),
+                200,
+                20,
+                Bound::Exact,
+                Certainty::Exact,
+                SEL_EXACT,
+                15,
+            );
         }
         for s in 10u64..40u64 {
             let ks = base_bucket | (s << 20);
-            tt.store(ks, Some(1), 0, 10, Bound::Lower, Certainty::Exact, SEL_EXACT, 2);
+            tt.store(
+                ks,
+                Some(Move(1)),
+                0,
+                10,
+                Bound::Lower,
+                Certainty::Exact,
+                SEL_EXACT,
+                2,
+            );
         }
         for &kd in &k_deep {
             assert!(

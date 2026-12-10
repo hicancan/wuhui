@@ -1,13 +1,13 @@
 //! Engine seat: the single entry from every host into search.
 
-use crate::board::{Move, Othello, OthelloState};
+use crate::board::{Move, OthelloState};
 use crate::model::PatternEval;
 use crate::search::proof::{self, Proof};
-use crate::search::{AlphaBetaEngine, SearchBudget, SearchResult};
+use crate::search::{Search, SearchBudget, SearchResult};
 use std::sync::Arc;
 
 pub struct Engine {
-    search: AlphaBetaEngine<Othello>,
+    search: Search,
     eval: Arc<PatternEval>,
     /// Worker threads; the browser build always searches on one.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -18,7 +18,7 @@ impl Engine {
     /// A fresh engine with a `tt_mb` transposition table and Multi-ProbCut enabled.
     pub fn new(eval: Arc<PatternEval>, tt_mb: usize, threads: usize) -> Self {
         Self {
-            search: AlphaBetaEngine::new(tt_mb),
+            search: Search::new(tt_mb),
             eval,
             threads,
         }

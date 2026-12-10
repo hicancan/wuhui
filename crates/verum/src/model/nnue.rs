@@ -1,7 +1,9 @@
 //! Othello-NNUE residual: quantized embedding accumulator and SCReLU head on top of the
 //! linear pattern backbone.
 
-use super::features::{BtTables, BtVec, MOB_BINS, NUM_INSTANCES, PATTERN_TABLE_STRIDE, bt_to_old_table};
+use super::features::{
+    BtTables, BtVec, MOB_BINS, NUM_INSTANCES, PATTERN_TABLE_STRIDE, bt_to_old_table,
+};
 use super::quantize_leaf_disc;
 use crate::board::Score;
 
@@ -79,6 +81,7 @@ impl NnueResidual {
     }
 
     /// Read the canonical old-indexed embedding row without retaining a duplicate `emb_old` table.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn emb_old_row(&self, old_idx: usize) -> &[i8] {
         let h = self.hidden;
@@ -120,8 +123,10 @@ impl NnueResidual {
             let ap = acc.as_mut_ptr() as *mut __m256i;
             let chunks = H / 16;
             for k in 0..chunks {
-                let en = _mm256_cvtepi8_epi16(_mm_loadu_si128(new_row.add(k * 16) as *const __m128i));
-                let eo = _mm256_cvtepi8_epi16(_mm_loadu_si128(old_row.add(k * 16) as *const __m128i));
+                let en =
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(new_row.add(k * 16) as *const __m128i));
+                let eo =
+                    _mm256_cvtepi8_epi16(_mm_loadu_si128(old_row.add(k * 16) as *const __m128i));
                 let cur = _mm256_loadu_si256(ap.add(k));
                 let upd = _mm256_add_epi16(_mm256_sub_epi16(cur, eo), en);
                 _mm256_storeu_si256(ap.add(k), upd);
@@ -157,7 +162,8 @@ impl NnueResidual {
             let mut total: i64 = 0;
             let chunks = H / 16;
             for k in 0..chunks {
-                let h = _mm256_add_epi16(_mm256_loadu_si256(ap.add(k)), _mm256_loadu_si256(bp.add(k)));
+                let h =
+                    _mm256_add_epi16(_mm256_loadu_si256(ap.add(k)), _mm256_loadu_si256(bp.add(k)));
                 let c = _mm256_min_epi16(_mm256_max_epi16(h, zero), v127);
                 let sq = _mm256_mullo_epi16(c, c);
                 let prod = _mm256_madd_epi16(sq, _mm256_loadu_si256(wp.add(k)));
