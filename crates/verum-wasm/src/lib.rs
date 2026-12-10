@@ -1,7 +1,7 @@
-use gamecore::{AlphaBetaEngine, SearchBudget};
-use othello::{Move, OthelloState, PatternEval, Side, decode_pattern};
-use protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 use serde::Serialize;
+use verum::search::AlphaBetaEngine;
+use verum::{Move, Othello, OthelloState, PatternEval, SearchBudget, Side, decode_pattern, final_score_centi};
+use verum_protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 use wasm_bindgen::prelude::*;
 
 #[derive(Serialize)]
@@ -32,7 +32,7 @@ fn snapshot_of(s: &OthelloState) -> StateSnapshot {
     }
     let final_diff_black = if term {
         let (me, opp) = s.me_opp();
-        let diff_me = othello::final_score_centi(me, opp) / 100;
+        let diff_me = final_score_centi(me, opp) / 100;
         Some(match s.turn {
             Side::Black => diff_me,
             Side::White => -diff_me,
@@ -55,7 +55,7 @@ fn snapshot_of(s: &OthelloState) -> StateSnapshot {
 /// Zero-server browser WASM engine & single source of truth for Othello rules.
 #[wasm_bindgen]
 pub struct WasmEngine {
-    ab: AlphaBetaEngine<othello::Othello>,
+    ab: AlphaBetaEngine<Othello>,
     pattern: Option<PatternEval>,
 }
 

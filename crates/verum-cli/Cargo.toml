@@ -1,17 +1,16 @@
 [package]
-name = "alpha-othello-cli"
+name = "verum-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "alpha-othello"
+name = "verum"
 path = "src/main.rs"
 
 [dependencies]
-gamecore = { workspace = true }
-othello = { workspace = true }
-protocol = { workspace = true }
+verum = { workspace = true }
+verum-protocol = { workspace = true }
 clap = { workspace = true }
 rayon = { workspace = true }
 rand = { workspace = true }

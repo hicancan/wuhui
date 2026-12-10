@@ -2,11 +2,13 @@ use crate::board::{
     Move, Othello, OthelloState, Side, final_score_centi, flips_bb, legal_moves_bb,
     odd_quadrant_mask, transform_sq, transpose,
 };
-use crate::endgame::{
+use crate::search::exact::{
     corner_stability, potential_mobility, solve_endgame_exact_tt, stability_bounds_windowed,
     weighted_mobility,
 };
-use gamecore::{Evaluator, MpcParams, Score, TranspositionTable};
+use crate::search::eval::{Evaluator, MpcParams};
+use crate::search::generic::Score;
+use crate::search::tt::TranspositionTable;
 use std::sync::OnceLock;
 
 /// Parity-stratified 30-stage manifold (`stage = 2*(ply/4) + (ply%2)`):
@@ -2356,11 +2358,11 @@ mod tests {
         let nnue = NnueResidual::new(hidden, stages, emb_old, st_bias, out_w, out_b);
 
         let eval_orig = PatternEval::new(w, vec![], nnue);
-        let encoded = crate::format::encode_pattern(&eval_orig);
-        assert_eq!(crate::format::peek_kind(&encoded).unwrap(), crate::format::KIND_PATTERN_NNUE_V3);
-        let eval = crate::format::decode_pattern(&encoded).expect("decode V3");
+        let encoded = crate::model::weights::encode_pattern(&eval_orig);
+        assert_eq!(crate::model::weights::peek_kind(&encoded).unwrap(), crate::model::weights::KIND_PATTERN_NNUE_V3);
+        let eval = crate::model::weights::decode_pattern(&encoded).expect("decode V3");
         assert_eq!(
-            crate::format::encode_pattern(&eval),
+            crate::model::weights::encode_pattern(&eval),
             encoded,
             "single-copy BT encode_pattern roundtrip must be byte-identical"
         );

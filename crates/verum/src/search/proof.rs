@@ -5,12 +5,10 @@
 //! opt-in OR/AND proof probe that emits an independently replayable strategy certificate.
 //! The evaluator is used solely for move ordering and never supplies a score bound.
 
-use crate::pattern::static_order_hint;
-use gamecore::Evaluator;
-use crate::{
-    Move, OthelloState, PatternEval, Side, corner_stability, odd_quadrant_mask,
-    potential_mobility, weighted_mobility,
-};
+use crate::board::{Move, OthelloState, Side, odd_quadrant_mask};
+use crate::model::pattern::{PatternEval, static_order_hint};
+use crate::search::eval::Evaluator;
+use crate::search::exact::{corner_stability, potential_mobility, weighted_mobility};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -290,7 +288,7 @@ pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u6
 mod tests {
     use super::*;
     use crate::board::transform_sq;
-    use crate::pattern::{NnueResidual, STAGE_STRIDE};
+    use crate::model::pattern::{NnueResidual, STAGE_STRIDE};
 
     fn dummy_eval() -> PatternEval {
         PatternEval::new(vec![0i16; 2 * STAGE_STRIDE], vec![], NnueResidual::zero(32, 2))
@@ -371,7 +369,7 @@ mod tests {
     fn attacker_only_order_replays_two_disclosed_cap_controls() {
         // Public FFO #59 and historical reachable N17. These are regressions, not a blind cohort.
         let weights = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../weights/pattern.bin");
-        let ev = crate::decode_pattern(&std::fs::read(weights).unwrap()).unwrap();
+        let ev = crate::model::weights::decode_pattern(&std::fs::read(weights).unwrap()).unwrap();
         for (s, cap) in [
             (OthelloState { black: 0x8ccc_f080_0000_0000, white: 0x2030_0f7c_7c80_0000, turn: Side::Black }, 8192),
             (OthelloState { black: 0x0000_1020_4000_0000, white: 0x2032_241c_38f8_0800, turn: Side::White }, 536),

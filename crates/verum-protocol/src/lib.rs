@@ -1,6 +1,5 @@
-use gamecore::{Certainty, Score, SearchBudget, SearchResult};
-use othello::{Move, OthelloState, Side};
 use serde::{Deserialize, Serialize};
+use verum::{Certainty, Move, OthelloState, Score, SearchBudget, SearchResult, Side};
 
 pub const PROTOCOL_VERSION: &str = "open-othello-ws/1";
 

@@ -3,35 +3,6 @@
 version = 4
 
 [[package]]
-name = "alpha-othello-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "futures-util",
- "gamecore",
- "othello",
- "protocol",
- "rand 0.8.8",
- "rayon",
- "serde",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
-]
-
-[[package]]
-name = "alpha-othello-wasm"
-version = "0.1.0"
-dependencies = [
- "gamecore",
- "othello",
- "protocol",
- "serde",
- "serde_json",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "anstream"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -264,14 +235,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gamecore"
-version = "0.1.0"
-dependencies = [
- "js-sys",
- "serde",
-]
-
-[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -385,15 +348,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "384b8ab6d37215f3c5301a95a4accb5d64aa607f1fcb26a11b5303878451b4fe"
 
 [[package]]
-name = "othello"
-version = "0.1.0"
-dependencies = [
- "gamecore",
- "rand 0.8.8",
- "serde",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -415,16 +369,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9"
 dependencies = [
  "unicode-ident",
-]
-
-[[package]]
-name = "protocol"
-version = "0.1.0"
-dependencies = [
- "gamecore",
- "othello",
- "serde",
- "serde_json",
 ]
 
 [[package]]
@@ -729,6 +673,51 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
+
+[[package]]
+name = "verum"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "rand 0.8.8",
+ "serde",
+]
+
+[[package]]
+name = "verum-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "futures-util",
+ "rand 0.8.8",
+ "rayon",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+ "verum",
+ "verum-protocol",
+]
+
+[[package]]
+name = "verum-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "verum",
+]
+
+[[package]]
+name = "verum-wasm"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "verum",
+ "verum-protocol",
+ "wasm-bindgen",
+]
 
 [[package]]
 name = "wasi"

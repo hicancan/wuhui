@@ -1,5 +1,5 @@
-use crate::game::{Game, Score};
-use crate::tt::TranspositionTable;
+use crate::search::generic::{Game, Score};
+use crate::search::tt::TranspositionTable;
 
 /// Statistically calibrated Multi-ProbCut (MPC) parameters for a given `(ply, depth)`.
 ///

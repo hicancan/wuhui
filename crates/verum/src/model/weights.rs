@@ -1,4 +1,4 @@
-use crate::pattern::{
+use crate::model::pattern::{
     MAX_STAGES, MOB_BINS, MpcEntry, NnueResidual, OFF_BIAS, OFF_MY_MOB, OFF_OPP_MOB,
     PATTERN_TABLE_STRIDE, PatternEval, bt_to_old_table, canonical_packing,
 };

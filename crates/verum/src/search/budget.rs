@@ -1,4 +1,4 @@
-use crate::game::{Certainty, Score};
+use crate::search::generic::{Certainty, Score};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

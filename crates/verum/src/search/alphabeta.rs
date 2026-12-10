@@ -1,7 +1,7 @@
-use crate::budget::{MoveEval, SearchBudget, SearchResult, Stopwatch};
-use crate::eval::Evaluator;
-use crate::game::{ActionBuf, Certainty, Game, SCORE_INF, Score};
-use crate::tt::{Bound, SEL_EXACT, SEL_FULL_WIDTH, TranspositionTable};
+use crate::search::budget::{MoveEval, SearchBudget, SearchResult, Stopwatch};
+use crate::search::eval::Evaluator;
+use crate::search::generic::{ActionBuf, Certainty, Game, SCORE_INF, Score};
+use crate::search::tt::{Bound, SEL_EXACT, SEL_FULL_WIDTH, TranspositionTable};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1843,7 +1843,7 @@ impl<G: Game> AlphaBetaEngine<G> {
         //   2. On NWS (`!is_pv`), any child already proven <= alpha in TT is soundly pruned before
         //      ordering/recursion (updating fail-soft `best_score` and `all_exact`).
         let mut nexts = [std::mem::MaybeUninit::<G::State>::uninit(); 65];
-        let mut etc_entries = [std::mem::MaybeUninit::<Option<crate::tt::TtEntry<G::Action>>>::uninit(); 65];
+        let mut etc_entries = [std::mem::MaybeUninit::<Option<crate::search::tt::TtEntry<G::Action>>>::uninit(); 65];
         let pre_etc = is_endgame_solve && depth >= 13 && n_acts > 1 && n_acts <= 65;
         if pre_etc {
             let mut hashes = [0u64; 65];

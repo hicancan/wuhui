@@ -1,4 +1,4 @@
-use gamecore::{ActionBuf, Game, SCORE_INF, Score};
+use crate::search::generic::{ActionBuf, Game, SCORE_INF, Score};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 

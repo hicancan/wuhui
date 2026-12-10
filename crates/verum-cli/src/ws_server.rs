@@ -1,11 +1,11 @@
 use futures_util::{SinkExt, StreamExt};
-use gamecore::{AlphaBetaEngine, SearchBudget};
-use othello::{Othello, OthelloState, PatternEval};
-use protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
+use verum::search::AlphaBetaEngine;
+use verum::{Othello, OthelloState, PatternEval, SearchBudget};
+use verum_protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 
 pub async fn run_ws_server(
     bind: &str,

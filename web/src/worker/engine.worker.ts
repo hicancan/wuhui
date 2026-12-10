@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import init, { WasmEngine } from '../wasm-pkg/alpha_othello_wasm';
+import init, { WasmEngine } from '../wasm-pkg/verum_wasm';
 
 let engine: WasmEngine | null = null;
 

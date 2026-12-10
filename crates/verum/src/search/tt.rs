@@ -1,4 +1,4 @@
-use crate::game::{Certainty, Game, SCORE_INF, Score};
+use crate::search::generic::{Certainty, Game, SCORE_INF, Score};
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
@@ -457,7 +457,7 @@ impl<G: Game> TranspositionTable<G> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::game::ActionBuf;
+    use crate::search::generic::ActionBuf;
 
     struct DummyGame;
     impl Game for DummyGame {

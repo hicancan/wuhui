@@ -13,7 +13,8 @@ use crate::board::{
     Move, Othello, Side, count_last_flip, final_score_centi, flips_bb, flips_bb_legal, hash_planes,
     legal_moves_bb, odd_quadrant_mask, stable_discs_at_least, stable_discs_mask,
 };
-use gamecore::{Bound, Certainty, SCORE_INF, SEL_EXACT, Score, TranspositionTable};
+use crate::search::generic::{Certainty, SCORE_INF, Score};
+use crate::search::tt::{Bound, SEL_EXACT, TranspositionTable};
 use std::cell::RefCell;
 
 const GLOBAL_TT_MIN_E: u32 = 10;
@@ -1061,7 +1062,7 @@ fn solve_global_nws(
     should_stop: &mut dyn FnMut(u64) -> bool,
     local_tt: &mut LocalTt,
     global_tt: &TranspositionTable<Othello>,
-    order_eval: Option<&crate::pattern::PatternEval>,
+    order_eval: Option<&crate::model::pattern::PatternEval>,
 ) -> i32 {
     if empties < GLOBAL_TT_MIN_E {
         return solve_local_nws(me, opp, empty, empties, alpha, passed, nodes, local_tt);
@@ -1577,7 +1578,7 @@ fn solve_global_pvs(
     should_stop: &mut dyn FnMut(u64) -> bool,
     local_tt: &mut LocalTt,
     global_tt: &TranspositionTable<Othello>,
-    order_eval: Option<&crate::pattern::PatternEval>,
+    order_eval: Option<&crate::model::pattern::PatternEval>,
 ) -> i32 {
     if beta <= alpha + 1 || (beta == alpha + 2 && (alpha & 1) == 0) {
         return solve_global_nws(
@@ -1825,7 +1826,7 @@ pub fn solve_endgame_exact_tt(
     alpha_centi: Score,
     beta_centi: Score,
     global_tt: &TranspositionTable<Othello>,
-    order_eval: Option<&crate::pattern::PatternEval>,
+    order_eval: Option<&crate::model::pattern::PatternEval>,
     nodes: &mut u64,
     aborted: &mut bool,
     should_stop: &mut dyn FnMut(u64) -> bool,
@@ -2081,8 +2082,8 @@ mod tests {
     #[test]
     fn ybwc_warm_interrupt_and_etc_envelope_regressions() {
         use crate::board::{Othello, OthelloState, Side};
-        use crate::format::decode_pattern;
-        use gamecore::{AlphaBetaEngine, Certainty, Game, SearchBudget};
+        use crate::model::weights::decode_pattern;
+        use crate::search::{AlphaBetaEngine, Certainty, Game, SearchBudget};
 
         let wpath = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../weights/pattern.bin");
@@ -2176,8 +2177,8 @@ mod tests {
     #[test]
     fn ybwc_14e_exact_audit_matches_1t_oracle() {
         use crate::board::{Othello, OthelloState};
-        use crate::format::decode_pattern;
-        use gamecore::{ActionBuf, AlphaBetaEngine, Certainty, Game, SearchBudget};
+        use crate::model::weights::decode_pattern;
+        use crate::search::{ActionBuf, AlphaBetaEngine, Certainty, Game, SearchBudget};
 
         let wpath = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../weights/pattern.bin");

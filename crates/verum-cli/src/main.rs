@@ -1,8 +1,6 @@
 mod ws_server;
 
 use clap::{Parser, Subcommand};
-use gamecore::{ActionBuf, AlphaBetaEngine, Certainty, Evaluator, Game, SearchBudget, Stopwatch};
-use othello::{Move, Othello, OthelloState, PatternEval, Side, decode_pattern};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
@@ -11,10 +9,15 @@ use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use verum::search::AlphaBetaEngine;
+use verum::{
+    ActionBuf, Certainty, Evaluator, Game, Move, Othello, OthelloState, PatternEval, SearchBudget,
+    Side, Stopwatch, decode_pattern,
+};
 use ws_server::run_ws_server;
 
 #[derive(Parser)]
-#[command(name = "alpha-othello", about = "AlphaOthello native engine, self-play & WS server")]
+#[command(name = "verum", about = "Verum native engine, self-play & WS server")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -476,7 +479,7 @@ fn cmd_gtp(
 
         match cmd.as_str() {
             "protocol_version" => write_ok(&mut out, id, "2"),
-            "name" => write_ok(&mut out, id, "AlphaOthello"),
+            "name" => write_ok(&mut out, id, "Verum"),
             "version" => write_ok(&mut out, id, env!("CARGO_PKG_VERSION")),
             "list_commands" => write_ok(&mut out, id, &COMMANDS.join("\n")),
             "known_command" => {
@@ -816,7 +819,7 @@ fn cmd_solve_obf(
 
         let probe_start = std::time::Instant::now();
         let (proof, probe_nodes) = if wipeout_nodes != 0 {
-            othello::wipeout::prove(&state, &eval, wipeout_nodes)
+            verum::search::proof::prove(&state, &eval, wipeout_nodes)
         } else {
             (None, 0)
         };

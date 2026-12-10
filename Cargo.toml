@@ -1,11 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/gamecore",
-    "crates/othello",
-    "crates/protocol",
-    "crates/cli",
-    "crates/wasm",
+    "crates/verum",
+    "crates/verum-protocol",
+    "crates/verum-cli",
+    "crates/verum-wasm",
 ]
 
 [workspace.package]
@@ -15,9 +14,8 @@ license = "AGPL-3.0"
 authors = ["hicancan"]
 
 [workspace.dependencies]
-gamecore = { path = "crates/gamecore" }
-othello = { path = "crates/othello" }
-protocol = { path = "crates/protocol" }
+verum = { path = "crates/verum" }
+verum-protocol = { path = "crates/verum-protocol" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.8"
