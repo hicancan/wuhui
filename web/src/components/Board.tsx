@@ -1,8 +1,8 @@
 import React from 'react';
-import type { MoveEval, StateSnapshot } from '../types';
+import type { MoveEval, PositionView } from '../types';
 
 interface BoardProps {
-  snapshot: StateSnapshot;
+  position: PositionView;
   lastMove: string | null;
   canHumanPlay: boolean;
   showHeatmap: boolean;
@@ -24,7 +24,7 @@ function formatScore(score: number, exact: boolean): string {
 }
 
 export const Board: React.FC<BoardProps> = ({
-  snapshot,
+  position,
   lastMove,
   canHumanPlay,
   showHeatmap,
@@ -32,7 +32,7 @@ export const Board: React.FC<BoardProps> = ({
   bestMove,
   onPlay,
 }) => {
-  const legalSet = new Set(snapshot.legal_moves);
+  const legalSet = new Set(position.legal_moves);
   const evalMap = new Map<string, MoveEval>();
   for (const e of moveEvals) {
     evalMap.set(e.move, e);
@@ -57,7 +57,7 @@ export const Board: React.FC<BoardProps> = ({
             const r = idx >> 3;
             const c = idx & 7;
             const coord = `${String.fromCharCode(97 + c)}${r + 1}`;
-            const val = snapshot.board[r][c];
+            const val = position.board[r][c];
             const isLegal = legalSet.has(coord);
             const isLast = lastMove === coord;
             const isBest = showHeatmap && isLegal && bestMove === coord;

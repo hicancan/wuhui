@@ -55,7 +55,7 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, onChange
       </label>
       <select value={seatToKey(seat)} onChange={(e) => handleSelect(e.target.value)}>
         <option value="human">人类玩家（鼠标点击落子）</option>
-        <option value="local">Othello-NNUE + PVS/MPC（端侧 WASM）</option>
+        <option value="local">Verum 本地引擎（端侧 WASM）</option>
         <option value="remote_ws">外部 WebSocket JSON 引擎</option>
       </select>
 

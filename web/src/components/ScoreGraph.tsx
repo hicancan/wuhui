@@ -1,13 +1,14 @@
 import React from 'react';
-import type { HistoryEntry } from '../types';
+import type { GameView } from '../types';
 
 interface ScoreGraphProps {
-  history: HistoryEntry[];
+  view: GameView;
   cursor: number;
   onJump: (idx: number) => void;
 }
 
-export const ScoreGraph: React.FC<ScoreGraphProps> = ({ history, cursor, onJump }) => {
+/** Plots the value the record holds for every position: each ply's reported value, then the result. */
+export const ScoreGraph: React.FC<ScoreGraphProps> = ({ view, cursor, onJump }) => {
   const width = 300;
   const height = 96;
   const padX = 8;
@@ -16,20 +17,29 @@ export const ScoreGraph: React.FC<ScoreGraphProps> = ({ history, cursor, onJump 
   const innerH = height - padY * 2;
   const midY = padY + innerH / 2;
 
-  const maxIdx = Math.max(history.length - 1, 1);
+  const n = view.plies.length;
+  const maxIdx = Math.max(n, 1);
+  const xAt = (i: number) => padX + (i / maxIdx) * innerW;
 
-  const points = history.map((h, i) => {
-    const x = padX + (i / maxIdx) * innerW;
+  const values = [
+    ...view.plies.map((p) =>
+      p.value === null ? null : { black: p.side === 'black' ? p.value : -p.value, exact: p.exact },
+    ),
+    view.black_discs === null ? null : { black: view.black_discs * 100, exact: true },
+  ];
+  const points = values.flatMap((v, i) => {
+    if (v === null) return [];
     // Clamp display range to [-32, +32] discs for crisp midgame readability
-    const discs = Math.max(-32, Math.min(32, (h.evalBlack ?? 0) / 100));
-    const y = midY - (discs / 32) * (innerH / 2);
-    return { x, y, i, discs, exact: h.certainty === 'exact', hasEval: h.evalBlack !== null };
+    const discs = Math.max(-32, Math.min(32, v.black / 100));
+    return [{ x: xAt(i), y: midY - (discs / 32) * (innerH / 2), i, discs, exact: v.exact }];
   });
 
   const polyline = points.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
-  const lastX = points.length > 0 ? points[points.length - 1].x : padX;
-  const area = `${padX},${midY} ${polyline} ${lastX.toFixed(1)},${midY}`;
-  const curPt = points.length > 0 ? points[Math.min(cursor, points.length - 1)] : null;
+  const area =
+    points.length > 0
+      ? `${points[0].x.toFixed(1)},${midY} ${polyline} ${points[points.length - 1].x.toFixed(1)},${midY}`
+      : '';
+  const curX = xAt(cursor);
 
   return (
     <div style={{ width: '100%' }}>
@@ -78,16 +88,14 @@ export const ScoreGraph: React.FC<ScoreGraphProps> = ({ history, cursor, onJump 
             <title>{`第 ${p.i} 手 · 黑方预计 ${p.discs >= 0 ? '+' : ''}${p.discs.toFixed(1)} 子`}</title>
           </circle>
         ))}
-        {curPt && (
-          <line
-            x1={curPt.x}
-            y1={padY}
-            x2={curPt.x}
-            y2={height - padY}
-            stroke="rgba(229,184,105,0.45)"
-            strokeWidth="1"
-          />
-        )}
+        <line
+          x1={curX}
+          y1={padY}
+          x2={curX}
+          y2={height - padY}
+          stroke="rgba(229,184,105,0.45)"
+          strokeWidth="1"
+        />
       </svg>
       <div
         style={{
@@ -100,7 +108,7 @@ export const ScoreGraph: React.FC<ScoreGraphProps> = ({ history, cursor, onJump 
         }}
       >
         <span>黑优 (+)</span>
-        <span>点击节点可时空倒流分叉推演</span>
+        <span>点击节点回到该局面</span>
         <span>白优 (-)</span>
       </div>
     </div>

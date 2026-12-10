@@ -133,28 +133,29 @@ impl EngineMessage {
     }
 }
 
+/// The moves the mover may play in wire notation: `["pass"]` when it must pass, none at the end.
+pub fn legal_moves(state: &OthelloState) -> Vec<String> {
+    let mask = state.legal_mask();
+    if mask == 0 && !state.is_terminal() {
+        return vec![Move::PASS.to_algebraic()];
+    }
+    (0..64u8)
+        .filter(|&sq| (mask >> sq) & 1 != 0)
+        .map(|sq| Move(sq).to_algebraic())
+        .collect()
+}
+
 /// Build a canonical `ClientMessage::Think` directly from an `OthelloState`.
 pub fn make_think_request(
     id: impl Into<String>,
     state: &OthelloState,
     budget: WireBudget,
 ) -> ClientMessage {
-    let mut legal_moves = Vec::new();
-    let mut mask = state.legal_mask();
-    if mask == 0 && !state.is_terminal() {
-        legal_moves.push("pass".to_string());
-    } else {
-        while mask != 0 {
-            let sq = mask.trailing_zeros() as u8;
-            mask &= mask - 1;
-            legal_moves.push(Move(sq).to_algebraic());
-        }
-    }
     ClientMessage::Think {
         id: id.into(),
         board: state.to_grid(),
         turn: state.turn,
-        legal_moves,
+        legal_moves: legal_moves(state),
         budget: Some(budget),
     }
 }
@@ -178,7 +179,12 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         let parsed: ClientMessage = serde_json::from_str(&json).unwrap();
         match parsed {
-            ClientMessage::Think { board, turn, legal_moves, .. } => {
+            ClientMessage::Think {
+                board,
+                turn,
+                legal_moves,
+                ..
+            } => {
                 assert_eq!(turn, Side::Black);
                 assert_eq!(legal_moves.len(), 4);
                 let reconstructed = OthelloState::from_grid(&board, turn).unwrap();
@@ -191,7 +197,9 @@ mod tests {
         let minimal = r#"{"type":"move","move":"d3"}"#;
         let reply: EngineMessage = serde_json::from_str(minimal).unwrap();
         match reply {
-            EngineMessage::Move { mv, .. } => assert_eq!(Move::parse(&mv), Some(Move::parse("d3").unwrap())),
+            EngineMessage::Move { mv, .. } => {
+                assert_eq!(Move::parse(&mv), Some(Move::parse("d3").unwrap()))
+            }
             _ => panic!("expected Move"),
         }
     }

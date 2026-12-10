@@ -640,7 +640,7 @@ input[type='text']:focus {
   color: var(--accent);
 }
 
-/* Timeline & Blunder List */
+/* Timeline & Audit List */
 .moves-list {
   display: flex;
   flex-wrap: wrap;
@@ -683,6 +683,21 @@ input[type='text']:focus {
 
 .blunder-item:hover {
   background: rgba(240, 113, 103, 0.22);
+}
+
+.audit-mark {
+  margin-left: 6px;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 4px;
+  color: var(--text-muted);
+  border: 1px solid var(--border-strong);
+}
+
+.audit-mark.exact {
+  color: var(--gold);
+  border-color: rgba(229, 184, 105, 0.5);
 }
 
 .banner {
