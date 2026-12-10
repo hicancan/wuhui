@@ -1,0 +1,16 @@
+{
+  "base": "e86a3c58b58c1a0fb076f1adf702429f4408b735",
+  "e86_endgame_rs_sha256":"4cd9ce5d82dd09946ae939094d0fd9945a97649395dd44c1bc8d2292c920592a",
+  "e86_board_rs_sha256":"aa2f93f0a2e6fb070da3859dec138d25324449fb803996a546344f799ea017b4",
+  "preregistered_before_search":true,
+  "shared_lane_cap_all_attempts":1000000,
+  "per_run_limit":80000,
+  "generated_roots_seed_empties":[[17,5],[37,6],[79,5]],
+  "generated_root_rule":"Standard Othello initial position d5/e4 black, X first; A1 bit 0, index ascending. LCG x=(6364136223846793005*x+1442695040888963407) mod 2^64; pick (x>>32)%legal_count, no RNG draw on pass. Test both players to move at each fixed board.",
+  "synthetic_roots":{"edge6":"XXXXXXXX/X-OOO-XX/XXO--OXX/XOOXOOXX/XXOOXOXX/X-XOO-XX/XXXOXXXX/XXXXXXXX","pass5":"-OXXXXXX/-OXXXXXX/-OXXXXXX/-OXXXXXX/-OXXXXXX/XXXXXXXX/XXXXXXXX/XXXXXXXX"},
+  "terminal_extras":{"double_pass_tie":"XXXXXXXX/--------/--------/--------/--------/--------/--------/OOOOOOOO","double_pass_win":"XXXXXXXX/XXXXXXXX/XXXXXXXX/XXXXXXXX/XXXXXXXX/XXXXXXXX/XX------/XXXXXXXX"},
+  "native_ab_roots":"three generated and two constructed, both turns; identity only for comparative node table, no 12-empty or FFO positions",
+  "native_ab_queries_disc":[[-65,65],[-40,-39],[-12,-11],[-1,0],[0,1],[11,12],[39,40]],
+  "native_ab_change":"Original e86 solve_endgame_exact, with all other code left in both arms, stable-cut SC_THRESHOLD changed to 99 for E5/E6 only in OFF; no new pruning at any depth, E4 and below unchanged; same cold E<=6 table behavior. Native search count includes stock's *nodes+=1 and reports separately one root call.",
+  "invariants":["original and transformed/relabelled reachable positions weighed by independent exhaustive rules oracle","every native-certified stable bit remains unchanged through all continuations at the root","negating a sound single bound on a line swaps direction not exactness; no full-root witness from one edge","raw bounds and masks have D4, side-swap/color relabel identities","window-gated intervals and NWS direction sound, boundary inclusive, censored value no equal-score requirement","full-width same native score and oracle, directional null-window return contains oracle; terminal/pass edge cases"]
+}
