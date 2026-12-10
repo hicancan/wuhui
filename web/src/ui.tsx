@@ -4,6 +4,7 @@ import tokens from '../../design/tokens.json';
 import product from '../../product.json';
 import mark from './wordmark.json';
 import { moveName, type Seat, type Side, type PositionView, type GameView } from './types';
+import { discText } from './display';
 export { tokens, product };
 export const t = (key: string, args: Record<string, string | number> = {}) =>
   ((words as Record<string, string>)[key] ?? '').replace(/\{(\w+)\}/g, (_, k) => String(args[k] ?? ''));
@@ -14,15 +15,14 @@ export const name = (s: Seat, side: Side = 'black') =>
     : s.kind === 'remote'
       ? t('seat.remote')
       : t('seat.verum', { level: t('level.' + s.level) });
-export const signed = (n: number, exact: boolean) =>
-  (exact ? '' : '≈') + (n > 0 ? '+' : n < 0 ? '−' : '') + Math.abs(n / 100).toFixed(exact ? 0 : 1);
+export const signed = (n: number, exact: boolean) => discText(n / 100, !exact, true);
 export const lead = (n: number | null, exact: boolean) =>
   n === null
     ? '—'
     : n === 0
       ? t(exact ? 'play.sure.draw' : 'play.lead.even')
       : t((exact ? 'play.sure.' : 'play.lead.') + (n > 0 ? 'black' : 'white') + (exact ? '_wins' : ''), {
-          discs: Math.abs(n / 100).toFixed(exact ? 0 : 1),
+          discs: discText(Math.abs(n / 100)),
         });
 export const resultText = (g: GameView) => {
   const r = g.result;

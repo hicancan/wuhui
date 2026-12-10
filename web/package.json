@@ -9,7 +9,7 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "prebuild": "node tokens.mjs",
     "predev": "node tokens.mjs",
-    "test": "node --test contract.test.mjs"
+    "test": "node --test contract.test.mjs display.test.mjs"
   },
   "dependencies": {
     "react": "^19.1.0",

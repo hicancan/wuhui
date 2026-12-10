@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { discText } from '../display';
 import { Board } from './Board';
 import { name, t, Icon, type Prefs } from '../ui';
 import type { Seat, Side } from '../types';
@@ -59,7 +60,11 @@ export function SeriesPage({
             ))}
           </div>
           {series?.disc_margin != null && (
-            <p>{t('series.margin_per_game', { discs: series.disc_margin.toFixed(1) })}</p>
+            <p>
+              {t('series.margin_per_game', {
+                discs: discText(series.disc_margin),
+              })}
+            </p>
           )}
         </div>
         {contender(b, 1)}

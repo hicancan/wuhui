@@ -17,9 +17,8 @@ input[type='number'] {
   border-radius: var(--r-control);
 }
 .insp {
-  align-self: center;
+  align-self: flex-start;
   padding-top: var(--s-xxl);
-  min-height: 480px;
 }
 .chart {
   height: 210px;
@@ -211,10 +210,21 @@ input[type='number'] {
   }
 }
 @media (max-width: 719px) {
+  :root {
+    --nav-gap: var(--s-m);
+    --nav-bottom: calc(var(--nav-gap) + env(safe-area-inset-bottom, 0px));
+    --nav-inset: calc(var(--size-tab-bar) + var(--nav-bottom) + var(--s-l));
+    scroll-padding-bottom: var(--nav-inset);
+  }
+  .tabbar {
+    bottom: var(--nav-bottom);
+    height: var(--size-tab-bar);
+  }
   .insp,
   .page {
-    padding-bottom: calc(var(--size-tab-bar) + 44px + env(safe-area-inset-bottom));
+    padding-bottom: var(--nav-inset);
   }
+
   .insp {
     min-height: 0;
     padding-top: 22px;
@@ -321,5 +331,39 @@ input[type='number'] {
   }
   .stage {
     --board: min(var(--size-board-max), calc(100vh - 230px), calc(100vw - var(--size-inspector) - 184px));
+  }
+}
+
+.loss-cards {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s-m);
+  margin: 0 0 var(--s-l);
+}
+.loss-card {
+  background: var(--surface);
+  border-radius: var(--r-card);
+  padding: var(--s-l);
+  display: grid;
+  gap: var(--s-s);
+}
+.loss-card b,
+.played-move {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s-s);
+}
+.loss-card b {
+  font: var(--t-label);
+}
+.loss-card span {
+  font: var(--t-heading);
+}
+@media (max-width: 719px) {
+  .loss-card {
+    padding: var(--s-m);
+  }
+  .loss-card span {
+    font: var(--t-body);
   }
 }

@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { Board } from './Board';
 import { ScoreGraph } from './ScoreGraph';
-import { t, name, sq, signed, resultText, Icon, type Prefs } from '../ui';
+import { t, name, sq, resultText, Icon, type Prefs } from '../ui';
+import { discText, lossesBySide } from '../display';
 import type { View } from '../types';
 import { Table } from '../table';
 export function Review({
@@ -26,6 +27,7 @@ export function Review({
     return () => table.endAudit();
   }, [table, n, g.positions[0].position]);
   const errors = [...view.audits].filter((a) => a.regret > 0).sort((a, b) => b.regret - a.regret),
+    totals = lossesBySide(errors),
     selected = errors.find((e) => e.ply === idx);
   async function download() {
     const bytes = await table.export(),
@@ -123,29 +125,45 @@ export function Review({
             </section>
             <section className="audit">
               <h2>{t('review.mistakes')}</h2>
+              <div className="loss-cards">
+                {(['black', 'white'] as const).map((side) => (
+                  <div className="loss-card" key={side} data-side={side}>
+                    <b>
+                      <i aria-hidden="true" className={'mini-disc ' + side[0]} />
+                      {t('side.' + side)}
+                    </b>
+                    <span>
+                      {t('review.total_lost', {
+                        discs: discText(totals[side].cents / 100, totals[side].estimated),
+                        count: totals[side].count,
+                      })}
+                    </span>
+                  </div>
+                ))}
+              </div>
               {view.audited < n ? (
                 <p role="status">
                   {t('review.analyzing')} {view.audited}/{n}
                 </p>
               ) : (
-                <p role="status">
-                  {!errors.length
-                    ? t('review.none')
-                    : t('review.total_lost', {
-                        discs: (errors.reduce((a, b) => a + b.regret, 0) / 100).toFixed(1),
-                        count: errors.length,
-                      })}
-                </p>
+                !errors.length && <p role="status">{t('review.none')}</p>
               )}
               <ul className="regrets">
                 {errors.map((e) => (
                   <li key={e.ply}>
                     <button className={'rg-row ' + (e.ply === idx ? 'on' : '')} onClick={() => step(e.ply)}>
                       <span className="k">{t('play.move_number', { n: e.ply + 1 })}</span>
-                      <b>{sq(e.played)}</b>
+                      <b className="played-move">
+                        <i
+                          aria-label={t('side.' + e.side)}
+                          role="img"
+                          className={'mini-disc ' + e.side[0]}
+                        />
+                        {sq(e.played)}
+                      </b>
                       <span className="alt">{t('review.better', { move: sq(e.best) })}</span>
                       <span className="loss">
-                        {t('review.mistake', { discs: signed(e.regret, e.exact).replace('+', '') })}
+                        {t('review.mistake', { discs: discText(e.regret / 100, !e.exact) })}
                       </span>
                     </button>
                   </li>

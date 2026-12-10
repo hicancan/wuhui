@@ -150,9 +150,10 @@ a { color: inherit; text-decoration: none; }
 .tl-cursor { stroke: var(--ink); opacity: 0.3; }
 .tl-point { fill: var(--ink); stroke: var(--paper); stroke-width: 2; }
 
-.moves { display: grid; grid-template-columns: repeat(auto-fill, minmax(62px, 1fr)); gap: 2px 4px; }
+.moves { display: grid; grid-template-columns: repeat(auto-fill, minmax(80px, 1fr)); gap: 2px 4px; }
 .mv { display: flex; align-items: center; gap: 6px; height: 28px; padding: 0 8px; border-radius: var(--r-tile); font: 500 13px/1 var(--font-text); color: var(--ink); background: none; border: 0; cursor: pointer; position: relative; }
 .mv:hover { background: var(--surface); }
+.mv > span { white-space: nowrap; }
 .mv .n { color: var(--muted); font-weight: 400; font-size: 11px; min-width: 15px; text-align: right; }
 .mv.on { background: var(--ink); color: var(--paper); }
 .mv.on .n { color: color-mix(in srgb, var(--paper) 60%, transparent); }

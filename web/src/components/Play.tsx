@@ -132,7 +132,6 @@ export function Play({
           </div>
           <div className="readout">
             <b>{lead(black, exact)}</b>
-            <span>{at ? sq(g.plies[at - 1].mv) : t('review.start')}</span>
           </div>
           <div className="toolbar">
             <button
