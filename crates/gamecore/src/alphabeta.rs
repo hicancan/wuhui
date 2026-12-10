@@ -14,6 +14,29 @@ use std::sync::{Condvar, Mutex};
 #[path = "numeric_proof_tests.rs"]
 mod numeric_proof_tests;
 
+/// A completed shallower bound is only a move-order hint, never a proof at
+/// the requested depth. Negation swaps interval endpoints on an opponent turn.
+#[inline]
+fn shallow_order_endpoint(lo: Score, hi: Score, same: bool, alpha: Score, beta: Score) -> Option<Score> {
+    if lo > hi { return None; }
+    let (lower, upper) = if same { (lo, hi) } else { (-hi, -lo) };
+    if lower > -SCORE_INF && lower >= beta { Some(lower) }
+    else if upper < SCORE_INF && upper <= alpha { Some(upper) }
+    else { None }
+}
+
+#[cfg(test)]
+#[test]
+fn shallow_order_hint_obeys_perspective_and_open_endpoints() {
+    assert_eq!(shallow_order_endpoint(240, SCORE_INF, true, 199, 200), Some(240));
+    assert_eq!(shallow_order_endpoint(-SCORE_INF, -240, false, 199, 200), Some(240));
+    assert_eq!(shallow_order_endpoint(-SCORE_INF, 199, true, 199, 200), Some(199));
+    assert_eq!(shallow_order_endpoint(-199, SCORE_INF, false, 199, 200), Some(199));
+    assert_eq!(shallow_order_endpoint(190, 220, true, 199, 200), None);
+    assert_eq!(shallow_order_endpoint(-SCORE_INF, SCORE_INF, false, -1, 0), None);
+    assert_eq!(shallow_order_endpoint(3, 2, false, -1, 0), None);
+}
+
 const MAX_PLY: usize = 128;
 #[cfg(not(target_arch = "wasm32"))]
 const YBWC_MIN_DEPTH: u8 = 8;
@@ -2287,7 +2310,16 @@ impl<G: Game> AlphaBetaEngine<G> {
             scores[i] = if Some(a) == tt_move1 {
                 10_000_000
             } else if is_endgame_solve {
-                if use_shallow_sort && tt_endgame_tier == 0 {
+                if use_shallow_sort && tt_endgame_tier == 0 && !is_pv
+                    && let Some(ce) = probe_ce
+                    && ce.depth >= sort_d && ce.selectivity >= SEL_FULL_WIDTH
+                    && let Some(hint) = shallow_order_endpoint(ce.lower, ce.upper,
+                        G::current_player(&nxt) == cur_player, alpha, beta)
+                {
+                    // Reuse supporting full-width shallow evidence *only* in
+                    // this ordering slot. ETC, gates, returned values, and TT writes stay unchanged.
+                    hint * 4 + eval.order_move_score(state, a, &nxt, depth)
+                } else if use_shallow_sort && tt_endgame_tier == 0 {
                     let sign = if G::current_player(&nxt) == cur_player {
                         1
                     } else {
