@@ -1,0 +1,17 @@
+[package]
+name = "verum-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "verum_py"
+crate-type = ["cdylib"]
+# The extension runs only inside Python; its checks live in `train/`.
+test = false
+doctest = false
+
+[dependencies]
+verum = { workspace = true }
+pyo3 = { workspace = true }
+numpy = { workspace = true }
