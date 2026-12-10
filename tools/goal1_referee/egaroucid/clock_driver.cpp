@@ -20,7 +20,7 @@ int main(int argc, char** argv) {
     Board_info game;
     init_console(opts, bin);
     init_board(&game, &opts, &st);
-    std::cout << "ready goal1-ega-ms-v1 " << opts.n_threads << " " << EGAROUCID_VERSION << std::endl;
+    std::cout << "ready goal1-ega-ms-v2 " << opts.n_threads << " " << EGAROUCID_VERSION << std::endl;
     std::string line;
     while (std::getline(std::cin, line)) {
         std::istringstream in(line);
@@ -32,6 +32,9 @@ int main(int argc, char** argv) {
         uint64_t ms = 0;
         auto parsed = std::from_chars(ms_text.data(), ms_text.data()+ms_text.size(), ms);
         if (parsed.ec != std::errc{} || parsed.ptr != ms_text.data()+ms_text.size()) return 65;
+        // setup 0 is a position-only synchronization, never a search.
+        // An unrepresentable decision budget must never reach stock time management.
+        if (id != "setup" && ms == 0) return 65;
         setboard(&game, &opts, &st, cells + " " + side);
         if (game.board.to_str(game.player) != cells + " " + side) return 65;
         if (id == "setup") { std::cout << "setup " << game.board.to_str(game.player) << std::endl; continue; }

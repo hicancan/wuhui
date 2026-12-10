@@ -18,10 +18,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from goal1_referee.protocol import encode_hello, parse_ready, encode_turn, parse_reply
+from goal1_referee.protocol import encode_hello, parse_ready, encode_turn, parse_decision, parse_phase_fault, ProtocolError
 from goal1_referee.rules import Board
 
-now = time.monotonic_ns
+now = time.perf_counter_ns
 COLORS = ("black", "white")
 SIDE = {"black": "X", "white": "O"}
 MAX_LINE = 4096
@@ -40,6 +40,16 @@ def jsonfile(path, val):
     with path.open("x", encoding="utf-8") as f:
         json.dump(val, f, ensure_ascii=True, allow_nan=False, indent=2)
         f.write("\n")
+
+
+def clock_metadata():
+    info = time.get_clock_info("perf_counter")
+    first, second = now(), now()
+    if not info.monotonic or info.adjustable or not 0 < info.resolution < 1 or second < first:
+        raise ValueError("non-monotonic or invalid performance-counter clock")
+    return {"source": "perf_counter_ns", "implementation": info.implementation,
+            "resolution_seconds": info.resolution, "monotonic": info.monotonic,
+            "adjustable": info.adjustable}
 
 
 class Fault(Exception):
@@ -74,8 +84,9 @@ def validate(cfg):
 
 
 class Seat:
-    def __init__(self, color, argv, root, events):
+    def __init__(self, color, argv, root, events, observation_lock):
         self.color, self.events, self.root = color, events, root
+        self.observation_lock = observation_lock
         self.writer_q, self.threads = queue.Queue(), []
         self.eof_seen_at = None
         self.job=None
@@ -114,27 +125,34 @@ class Seat:
             raise
 
     def emit(self, kind, **fields):
-        self.events.put((now(),self.color,kind,fields))
+        with self.observation_lock:
+            self.events.put((now(),self.color,kind,fields))
 
     def read(self):
-        # Retain every output byte, including malformed, partial and post-fault data.
+        # Each native read is one capture batch. Stamp and publish every complete
+        # frame in that batch under the terminal gate's lock. Do not hold it over
+        # blocking OS reads or raw-file writes.
         buf=bytearray()
         reported=False
+        batch=0
         try:
             while True:
                 chunk=os.read(self.p.stdout.fileno(),65536)
                 if not chunk: break
-                t=now()
+                batch+=1
+                if not reported:
+                    with self.observation_lock:
+                        t=now()
+                        buf.extend(chunk)
+                        while True:
+                            end=buf.find(b"\n")
+                            if end>=MAX_LINE or (end<0 and len(buf)>=MAX_LINE):
+                                self.events.put((t,self.color,"oversize",{"capture_batch":batch}))
+                                reported=True;buf.clear();break
+                            if end<0: break
+                            line=bytes(buf[:end+1]); del buf[:end+1]
+                            self.events.put((t,self.color,"line",{"line":line,"capture_batch":batch}))
                 self.outfile.write(chunk)
-                if reported: continue
-                buf.extend(chunk)
-                while True:
-                    end=buf.find(b"\n")
-                    if end>=MAX_LINE or (end<0 and len(buf)>=MAX_LINE):
-                        self.events.put((t,self.color,"oversize",{}));reported=True;buf.clear();break
-                    if end<0: break
-                    line=bytes(buf[:end+1]); del buf[:end+1]
-                    self.events.put((t,self.color,"line",{"line":line}))
             if buf and not reported: self.emit("partial",length=len(buf))
             self.emit("eof")
         except (OSError,ValueError) as e:
@@ -178,25 +196,31 @@ class Game:
         self.game=secrets.token_hex(16)
         self.seats={}
         self.events=queue.Queue()
+        self.observation_lock=threading.Lock()
+        self.clock=clock_metadata()
         self.log=(root/"events.jsonl").open("x",encoding="utf-8",buffering=1)
         self.banks={c:cfg["clock_ms"]*1_000_000 for c in COLORS}
         self.history=list(cfg["opening"])
         self.replies=0
         self.exit_seen={}
+        self.hello_sent=set()
+        self.ready=set()
         self.cleaning=False
         self.record("start",game=self.game,utc=utc(),platform=platform.platform(),
-                    monotonic_clock=time.get_clock_info("monotonic").implementation)
+                    monotonic_clock=self.clock["implementation"],clock=self.clock)
 
     def record(self, event, **data):
         self.log.write(json.dumps({"seen_ns":now(),"event":event,**data},separators=(",",":"))+"\n")
 
-    def event(self, item, deadline):
+    def event(self, item, deadline, *, defer_exit=False, active=None):
         t,c,k,f=item
         self.record("io",kind=k,color=c,at_ns=t,**({a:v for a,v in f.items() if a!="line"}),
                     **({"line_bytes":len(f["line"])} if k=="line" else {}))
         if k=="exit": self.exit_seen[c]=(t,f["code"])
         if k=="eof": self.seats[c].eof_seen_at=t
-        if self.cleaning: return
+        if self.cleaning or (defer_exit and k=="exit"): return
+        if k=="line":
+            self.phase_fault(item,deadline,active)
         if k in ("oversize","partial"): raise Fault("protocol_error",k,c)
         if k=="capture_error": raise Fault("observer_invalid",k,c,**f)
         if k in ("exit","eof","write_error"):
@@ -207,32 +231,71 @@ class Game:
                 except subprocess.TimeoutExpired: pass
             rc=p.poll()
             if rc is not None:
-                status="abnormal_exit" if t<=deadline else "observer_invalid"
-                raise Fault(status,"adapter exited before natural terminal" if status=="abnormal_exit"
-                            else "exit/deadline order unresolved",c,exit_code=rc,observation=k,at_ns=t)
+                status=("setup_error" if c not in self.ready else
+                        ("abnormal_exit" if t<=deadline else "observer_invalid"))
+                reason={"setup_error":"adapter exited before ready",
+                        "abnormal_exit":"adapter exited before natural terminal",
+                        "observer_invalid":"exit/deadline order unresolved"}[status]
+                raise Fault(status,reason,c,exit_code=rc,observation=k,at_ns=t)
             raise Fault("protocol_error","adapter "+k+" while live",c,at_ns=t)
+
+    def phase_fault(self,item,deadline,active):
+        t,c,_,fields=item
+        try: native=parse_phase_fault(fields["line"],self.game)
+        except ProtocolError: return  # continue to the ordinary syntax/ownership gate
+        if native is None: return
+        phase=native["phase"]
+        if phase=="setup" and (c not in self.hello_sent or c in self.ready):
+            raise Fault("protocol_error","unexpected setup fault phase",c)
+        if phase=="idle" and c not in self.ready:
+            raise Fault("protocol_error","idle fault before ready",c)
+        status={"native_exit":"abnormal_exit","native_illegal_move":"illegal_move",
+                "native_protocol_error":"protocol_error","native_adapter_error":"observer_invalid"}[native["kind"]]
+        overlap=phase=="idle" and active is not None and active[0]==c and t>=active[1]
+        if phase=="setup":
+            status="setup_error"
+        elif overlap or t>deadline:
+            # A dispatched turn need not have reached the adapter. Preserve the
+            # fault provenance, but don't certify either phase or a clock flag.
+            status="observer_invalid"
+        self.record("native_fault",color=c,at_ns=t,dispatch_overlap=overlap,**native)
+        raise Fault(status,native["detail"],c,native_fault=native,at_ns=t,dispatch_overlap=overlap)
 
     def receive(self,c,start,deadline,setup=False):
         while True:
             try:
-                item=self.events.get(timeout=max(0,deadline-now())/1e9)
+                # A process exit notification can beat the stdout reader to
+                # bytes the process already wrote. Keep reading through EOF or a
+                # bounded grace period; this never extends a valid move deadline.
+                exit_end=min((t+50_000_000 for t, _ in self.exit_seen.values()),default=deadline)
+                wake=min(deadline,exit_end)
+                item=self.events.get(timeout=max(0,wake-now())/1e9)
             except queue.Empty:
                 # One final queue inspection *before* consulting process liveness. An exited
                 # child with no timely observation is not proof of a clock flag.
                 try: item=self.events.get_nowait()
                 except queue.Empty:
                     check=now()
+                    if self.exit_seen and check>=wake:
+                        name,(t,rc)=min(self.exit_seen.items(),key=lambda x:x[1][0])
+                        if t<=deadline:
+                            status="abnormal_exit" if name in self.ready else "setup_error"
+                            raise Fault(status,"adapter exited before a complete decision" if name in self.ready
+                                        else "adapter exited before ready",name,exit_code=rc,observation="exit",at_ns=t)
+                    if check<deadline: continue
                     for name,s in self.seats.items():
                         if s.p.poll() is not None:
-                            raise Fault("observer_invalid","exit/deadline order unresolved",name,
-                                        exit_code=s.p.returncode,deadline_ns=deadline,observed_ns=check)
+                            status="observer_invalid" if name in self.ready else "setup_error"
+                            raise Fault(status,"exit/deadline order unresolved" if name in self.ready
+                                        else "adapter exited before ready",name,exit_code=s.p.returncode,
+                                        deadline_ns=deadline,observed_ns=check)
                     if check-deadline>self.cfg["observer_lag_ms"]*1_000_000:
                         raise Fault("observer_invalid","deadline observer late",c,deadline_ns=deadline,observed_ns=check)
                     raise Fault("setup_error" if setup else "timeout",
                                 "readiness deadline (unscored)" if setup else "live adapter exceeded its bank",
                                 c,deadline_ns=deadline,observed_ns=check)
             t,name,k,f=item
-            self.event(item,deadline)
+            self.event(item,deadline,defer_exit=True,active=None if setup else (c,start))
             if k!="line": continue
             if name!=c or t<start:
                 raise Fault("protocol_error","unsolicited adapter output",name)
@@ -268,25 +331,51 @@ class Game:
         except (ValueError,TypeError,KeyError) as e: raise Fault("protocol_error",str(e),c) from e
 
     def freeze(self,board):
-        # Linearization point: persistence of the legal board precedes every advisory
-        # send/close. No result observed after this record can change this board verdict.
-        frozen={"game":self.game,"at_ns":now(),"utc":utc(),"wdl":board.wdl(),
+        # Establish the ordering cutoff with the same lock as batch capture;
+        # bytes becoming observable later (including events in the same clock
+        # tick) cannot cross it. Drain already-observed events before committing.
+        with self.observation_lock:
+            cutoff=now()
+            pending=[]
+            while True:
+                try: pending.append(self.events.get_nowait())
+                except queue.Empty: break
+        self.record("terminal_gate",at_ns=cutoff,pending=len(pending))
+        fault=None
+        for item in pending:
+            try:
+                self.event(item,cutoff)
+                if item[2]=="line":
+                    raise Fault("protocol_error","unsolicited adapter output before terminal cutoff",item[1],
+                                at_ns=item[0],cutoff_ns=cutoff,capture_batch=item[3]["capture_batch"])
+            except Fault as e:
+                if fault is None: fault=e
+        if fault is not None: raise fault
+        # receive() may have deferred an exit to read its buffered decision.
+        # A valid move is not permission for that adapter to exit before cutoff.
+        if self.exit_seen:
+            color,(at,rc)=min(self.exit_seen.items(),key=lambda x:x[1][0])
+            raise Fault("abnormal_exit","adapter exited before terminal cutoff",color,
+                        exit_code=rc,observation="exit",at_ns=at,cutoff_ns=cutoff)
+        frozen={"game":self.game,"at_ns":cutoff,"utc":utc(),"wdl":board.wdl(),
                 "discs":list(board.discs()),"obf":board.obf(),"history":list(self.history),
                 "formal_eligible":False}
         path=self.root/"terminal.json"
         with path.open("x",encoding="utf-8") as f:
             json.dump(frozen,f,separators=(",",":")); f.write("\n");f.flush();os.fsync(f.fileno())
-        self.record("terminal_frozen",at_ns=frozen["at_ns"],wdl=frozen["wdl"],discs=frozen["discs"])
+        self.record("terminal_frozen",at_ns=frozen["at_ns"],persisted_ns=now(),wdl=frozen["wdl"],discs=frozen["discs"])
 
     def play(self,board):
         cfg=self.cfg
         for c in COLORS:
-            try: self.seats[c]=Seat(c,cfg[c],self.root,self.events)
+            try: self.seats[c]=Seat(c,cfg[c],self.root,self.events,self.observation_lock)
             except Exception as e: raise Fault("setup_error",str(e),c) from e
             self.record("spawn",color=c,pid=self.seats[c].p.pid,argv=cfg[c])
         for c in COLORS:
+            self.hello_sent.add(c)
             self.exchange(c,encode_hello(self.game,SIDE[c],self.banks[c],cfg["threads"],self.history),
                           lambda line:parse_ready(line,self.game),setup=True)
+            self.ready.add(c)
         while not board.natural_terminal():
             c="black" if board.side=="X" else "white"
             if not board.legal_moves():
@@ -295,8 +384,18 @@ class Game:
                 self.record("forced_pass",color=c,ply=len(self.history),board=board.obf())
             else:
                 seq=self.replies
+                if self.banks[c]==0:
+                    self.record("clock_exhausted",color=c,seq=seq,ply=len(self.history),budget_before_ns=0)
+                    raise Fault("timeout","zero bank before required placement",c,
+                                budget_before_ns=0,deadline_policy="no_turn_dispatched")
                 mv=self.exchange(c,encode_turn(self.game,seq,board,self.banks[c],self.history),
-                                 lambda line:parse_reply(line,self.game,seq))
+                                 lambda line:parse_decision(line,self.game,seq))
+                if isinstance(mv,dict):
+                    status={"native_exit":"abnormal_exit","native_illegal_move":"illegal_move",
+                            "native_protocol_error":"protocol_error",
+                            "native_adapter_error":"observer_invalid"}[mv["kind"]]
+                    self.record("native_fault",color=c,seq=seq,**mv)
+                    raise Fault(status,mv["detail"],c,native_fault=mv)
                 self.replies+=1
             try: updated=board.play(mv)
             except (ValueError,TypeError) as e: raise Fault("illegal_move",str(e),c,move=mv) from e
@@ -305,7 +404,7 @@ class Game:
         self.freeze(board)
         return board
 
-    def cleanup(self,board):
+    def cleanup(self,board,*,native_fault=False):
         natural=board is not None
         self.cleaning=True
         unexpected=[]
@@ -323,9 +422,13 @@ class Game:
                 except Exception as e:
                     unexpected.append((color,"final_advisory_error",str(e)))
         for s in self.seats.values(): s.writer_q.put(None)
-        if not natural:
+        if not natural and not native_fault:
             for s in self.seats.values(): s.kill_tree()
-        end=now()+self.cfg["cleanup_ms"]*1_000_000
+        # A validated fault already ended the attempt without WDL. Let its
+        # bridge reap its child and flush sidecars before enforcing custody.
+        # This grace is untimed cleanup, unavailable to a live timed-out seat.
+        grace_ms = min(self.cfg["cleanup_ms"],1000) if native_fault else self.cfg["cleanup_ms"]
+        end=now()+grace_ms*1_000_000
         for c,s in self.seats.items():
             try: rc=s.p.wait(timeout=max(0,(end-now())/1e9))
             except subprocess.TimeoutExpired:
@@ -371,14 +474,14 @@ def run(cfg,root,board):
     if endboard is not None:
         result.update(wdl=endboard.wdl(),discs=list(endboard.discs()),final_obf=endboard.obf())
     try:
-        issues=game.cleanup(endboard)
+        issues=game.cleanup(endboard,native_fault="native_fault" in result.get("details",{}))
     except Exception as e:
         issues=[(None,"cleanup_error",repr(e))]
         for seat in game.seats.values():
             try:seat.kill_tree()
             except OSError:pass
     result.update(utc_end=utc(),banks_ns=game.banks,history=game.history,engine_replies=game.replies,
-                  cleanup_observations=issues,clock_note="Separate wall banks. Non-timeout failed exchanges have no completed charge; see exchange_fault.")
+                  cleanup_observations=issues,clock=game.clock,clock_note="Separate wall banks. Non-timeout failed exchanges have no completed charge; see exchange_fault.")
     game.record("result",status=result["status"],wdl=result["wdl"])
     game.log.close()
     result["artifacts"]={str(p.relative_to(root)):{"bytes":p.stat().st_size,"sha256":digest(p)}

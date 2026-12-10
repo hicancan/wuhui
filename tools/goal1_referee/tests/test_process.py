@@ -281,6 +281,21 @@ class ProcessCases(unittest.TestCase):
         self.assertTrue(any(x[:2] == ["black", "write_error"] for x in result["cleanup_observations"]),
                         result["cleanup_observations"])
 
+    def test_same_batch_duplicate_cannot_score_final_move(self):
+        history = opening_from_seed(0)
+        d, result = self.attempt("pre-freeze-atomic", opening=history[:-1],
+                                 white="duplicate-atomic")
+        self.assertEqual((result["status"], result["offender"], result["wdl"]),
+                         ("protocol_error", "white", None), result)
+        self.assertFalse((d / "terminal.json").exists())
+        self.assertEqual(len([x for x in array(d / "white.stdout.bin") if x["op"] == "move"]), 2)
+        events = array(d / "events.jsonl")
+        moves = [x for x in events if x.get("event") == "io" and x.get("kind") == "line"
+                 and x.get("color") == "white"][1:]
+        self.assertEqual(len(moves), 2)
+        self.assertEqual((moves[0]["at_ns"], moves[0]["capture_batch"]),
+                         (moves[1]["at_ns"], moves[1]["capture_batch"]))
+
     def test_natural_full_game_both_streams(self):
         n, counts = self.natural_replayed("natural-full", black="fragment-ok")
         self.assertGreaterEqual(n, 59)

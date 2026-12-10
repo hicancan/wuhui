@@ -8,13 +8,14 @@ import re
 import subprocess
 import sys
 from queue import Queue
-from threading import Thread
-from time import monotonic_ns
+from time import perf_counter_ns
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from tools.goal1_referee import protocol
-from tools.goal1_referee.rules import Board
+from tools.goal1_referee.adapter_input import AdapterInput
+from tools.goal1_referee.dispatch_clock import available_ns, clock_info
+from tools.goal1_referee.rules import Board, IllegalMove
 
 # Hash the release member, not its filename. Only the v3 stock binary is qualified
 # by each entry; no compilation, transparent CPU fallback or model substitution.
@@ -44,26 +45,48 @@ def seconds_field(ms):
     return f"{ms // 1000}.{ms % 1000:03d}"
 
 
+class NativeProtocolError(ValueError):
+    """A timely native message could not be used as a GTP response."""
+
+
+class NativeIllegalMove(ValueError):
+    """GTP returned a well-formed square/pass that is illegal on this board."""
+
+
+class NativeExit(ChildProcessError):
+    def __init__(self, detail, code):
+        super().__init__(detail)
+        self.code = code
+
+
+def detail(exc):
+    # Raw engine bytes remain untouched in their audit; the correlated fault is
+    # a small printable diagnosis, not a tunnel for native output.
+    return "".join(ch if 32 <= ord(ch) < 127 else " " for ch in str(exc)).strip()[:240] or type(exc).__name__
+
+
 def parse_board(lines):
     """Stock showboard: '*' black, O white, '-' or '.' empty ('.' legal move)."""
     if len(lines) != 10 or lines[0].split() != list("ABCDEFGH") or lines[-1].split() != list("ABCDEFGH"):
-        raise ValueError("incomplete GTP showboard")
+        raise NativeProtocolError("incomplete GTP showboard")
     cells = []
     side = None
     for rank, line in enumerate(lines[1:9], 1):
         t = line.split()
         if len(t) < 10 or t[0] != str(rank) or t[9] != str(rank):
-            raise ValueError("wrong GTP rank")
+            raise NativeProtocolError("wrong GTP rank")
+        if any(c not in ("*", "O", "-", ".") for c in t[1:9]):
+            raise NativeProtocolError("invalid GTP showboard cell")
         cells.extend({"*": "X", "O": "O", "-": "-", ".": "-"}[c] for c in t[1:9])
         if rank == 2:
             if len(t) != 13 or t[11:] != ["to", "move"] or t[10] not in ("*", "O"):
-                raise ValueError("missing GTP side")
+                raise NativeProtocolError("missing GTP side")
             side = {"*": "X", "O": "O"}[t[10]]
     return Board("".join(cells), side)
 
 
 class Edax:
-    def __init__(self, binary, weights, root, threads, inbox):
+    def __init__(self, root, inbox):
         self.root = root
         self.root.mkdir(parents=True, exist_ok=False)
         self.events = (root / "events.jsonl").open("x", buffering=1, encoding="utf-8")
@@ -72,35 +95,37 @@ class Edax:
         self.serial = 0
         self.native_chunks = Queue()
         self.activity = inbox
-        self.pending = bytearray()
         self.pump = None
         self.files_closed = False
         self.cwd = root / "native"
         self.cwd.mkdir()
         self.board = Board.initial()
         self.history = ()
-        try:
-            bh, wh = sha(binary), sha(weights)
-            self.event("identity", engine_sha256=bh, eval_sha256=wh, threads=threads)
-            if bh != STOCK.get(sys.platform) or wh != EVAL:
-                raise ValueError("stock executable or evaluation fingerprint mismatch")
-            (self.cwd / "empty.dat").write_bytes(EMPTY_BOOK)
-            # Upstream default hash table; disclose explicitly. -h is log2 entries,
-            # not MiB. No artificial weak depth, increment, book, pondering or GPU.
-            argv = [str(binary), "-gtp", "-n-tasks", str(threads), "-l", "60", "-ponder", "off",
-                    "-book-usage", "off", "-auto-store", "off", "-eval-file", str(weights),
-                    "-book-file", "empty.dat"]
-            self.event("launch", argv=argv, cwd=str(self.cwd), empty_book_sha256=sha(self.cwd / "empty.dat"))
-            self.tx, self.rx, self.err = [self._raw_file(name) for name in ("stdin.bin", "stdout.bin", "stderr.bin")]
-            # Must remain in the referee's process group/job. No detached child.
-            self.p = subprocess.Popen(argv, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                      stderr=self.err, bufsize=0)
-            self.event("spawn", native_pid=self.p.pid)
-            self.pump = Thread(target=self.collect_stdout, daemon=True)
-            self.pump.start()
-        except Exception:
-            self.close()
-            raise
+
+    def launch(self, binary, weights, threads):
+        # All prelaunch checks are after validated hello. Do not close this audit
+        # before the owner can send a correlated setup failure.
+        bh, wh = sha(binary), sha(weights)
+        self.event("identity", engine_sha256=bh, eval_sha256=wh, threads=threads)
+        if bh != STOCK.get(sys.platform):
+            raise ValueError("stock executable fingerprint mismatch")
+        if wh != EVAL:
+            raise ValueError("evaluation weights fingerprint mismatch")
+        (self.cwd / "empty.dat").write_bytes(EMPTY_BOOK)
+        # Upstream default hash table; disclose explicitly. -h is log2 entries,
+        # not MiB. No artificial weak depth, increment, book, pondering or GPU.
+        argv = [str(binary), "-gtp", "-n-tasks", str(threads), "-l", "60", "-ponder", "off",
+                "-book-usage", "off", "-auto-store", "off", "-eval-file", str(weights),
+                "-book-file", "empty.dat"]
+        self.event("launch", argv=argv, cwd=str(self.cwd), empty_book_sha256=sha(self.cwd / "empty.dat"))
+        self.tx, self.rx, self.err = [self._raw_file(name) for name in ("stdin.bin", "stdout.bin", "stderr.bin")]
+        # Must remain in the referee's process group/job. No detached child.
+        self.p = subprocess.Popen(argv, cwd=self.cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=self.err, bufsize=0)
+        self.event("spawn", native_pid=self.p.pid)
+        self.pump = AdapterInput(self.on_native_line, self.on_native_error, fd=self.p.stdout.fileno(),
+                                 max_line=16384, on_chunk=self.rx.write)
+        self.pump.start()
 
     def _raw_file(self, name):
         f = (self.root / name).open("xb", buffering=0)
@@ -108,46 +133,60 @@ class Edax:
         return f
 
     def event(self, event, **data):
-        self.events.write(json.dumps({"event": event, "mono_ns": monotonic_ns(), **data},
+        self.events.write(json.dumps({"event": event, "mono_ns": perf_counter_ns(), **data},
                                     separators=(",", ":")) + "\n")
 
-    def collect_stdout(self):
-        # Capture bytes before parsing (including a partial line/EOF). Also notify
-        # the idle main loop; a dead native process must not wait for next turn.
-        try:
-            while chunk := os.read(self.p.stdout.fileno(), 65536):
-                self.rx.write(chunk)
-                self.native_chunks.put(chunk)
-        finally:
-            self.native_chunks.put(None)
-            self.activity.put(("native_stdout_eof", None, monotonic_ns()))
+    def on_native_line(self, raw):
+        self.native_chunks.put(raw)
+        if not raw:
+            self.activity.put(("native_stdout_eof", None, perf_counter_ns()))
+
+    def on_native_error(self, exc):
+        # Preserve native raw bytes independently of bounded line parsing.
+        err = (NativeProtocolError(str(exc)) if isinstance(exc, ValueError)
+               else RuntimeError(f"native stdout capture: {exc}"))
+        self.native_chunks.put(err)
+        self.activity.put(("native_stdout_error", err, perf_counter_ns()))
+
+    def closed_stream(self, name):
+        # EOF is observable even when the child stays alive with a closed pipe.
+        # Reap an actual exit if available, never fabricate an exit code. A
+        # short bounded observation is NOT the match deadline or a timeout.
+        rc = self.p.poll()
+        if rc is None:
+            try:
+                rc = self.p.wait(timeout=0.003)
+            except subprocess.TimeoutExpired:
+                raise NativeProtocolError(f"native {name} closed without observed exit") from None
+        raise NativeExit(f"native {name} closed, process exited", rc)
 
     def read_line(self):
-        while b"\n" not in self.pending:
-            chunk = self.native_chunks.get()
-            if chunk is None:
-                raise ChildProcessError(f"native stdout EOF (exit={self.p.poll()})")
-            self.pending.extend(chunk)
-            if len(self.pending) > 16384 and b"\n" not in self.pending[:16384]:
-                raise ValueError("overlong native response")
-        line, _, self.pending = self.pending.partition(b"\n")
-        if len(line) > 16384:
-            raise ValueError("overlong native response")
-        return line.removesuffix(b"\r").decode("ascii")
+        raw = self.native_chunks.get()
+        if isinstance(raw, Exception):
+            raise raw
+        if not raw:
+            self.closed_stream("stdout")
+        try:
+            return raw.removesuffix(b"\n").removesuffix(b"\r").decode("ascii")
+        except UnicodeDecodeError:
+            raise NativeProtocolError("non-ASCII native GTP line") from None
 
     def cmd(self, msg, *, board=False):
         self.serial += 1
         tag = str(self.serial)
         frame = (f"{tag} {msg}\n").encode("ascii")
         self.tx.write(frame)
-        self.p.stdin.write(frame)
-        self.p.stdin.flush()
+        try:
+            self.p.stdin.write(frame)
+            self.p.stdin.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            self.closed_stream("stdin")
         # Native stdout is tiny/per-command and is never piped through a live
         # research observer. Neither these clocks nor engine stats award a result.
         first = self.read_line()
         marker = "= " + tag
         if first != marker and not first.startswith(marker + " "):
-            raise ValueError(f"unexpected native response for id {tag}: {first[:128]}")
+            raise NativeProtocolError(f"unexpected native response for id {tag}: {first[:128]}")
         data = first[len(marker):].strip()
         lines = []
         while True:
@@ -156,18 +195,18 @@ class Edax:
                 break
             lines.append(line)
             if len(lines) > 64:
-                raise ValueError("native response too long")
+                raise NativeProtocolError("native response too long")
         if board:
             if data:
-                raise ValueError("unexpected showboard header")
+                raise NativeProtocolError("unexpected showboard header")
             return parse_board(lines)
         if lines:
-            raise ValueError("unexpected multiline GTP response")
+            raise NativeProtocolError("unexpected multiline GTP response")
         return data
 
     def expect(self, msg, want=""):
         if self.cmd(msg) != want:
-            raise ValueError(f"native {msg.split()[0]} acknowledgement mismatch")
+            raise NativeProtocolError(f"native {msg.split()[0]} acknowledgement mismatch")
 
     def sync(self, history):
         if history[:len(self.history)] != self.history:
@@ -178,7 +217,7 @@ class Edax:
             self.board = after
         self.history = history
         if self.cmd("showboard", board=True) != self.board:
-            raise ValueError("native absolute board, side or coordinates disagree with replay")
+            raise NativeProtocolError("native absolute board, side or coordinates disagree with replay")
 
     def ready(self, clock_ns, opening):
         # Unmodified GTP uses integer seconds in time_settings, decimal in time_left.
@@ -196,18 +235,30 @@ class Edax:
             raise ValueError("turn OBF disagrees with native verified history or is terminal")
         # Subtract all elapsed adapter work after receipt, never refill on a move
         # or pass. The referee's end-to-end external deadline is authoritative.
-        sampled = monotonic_ns()
-        ms = max(0, (remaining_ns - max(0, sampled - received_ns)) // 1_000_000)
-        self.event("bank", side=board.side, seq=seq, frame_remaining_ns=remaining_ns,
-                   received_ns=received_ns, sampled_ns=sampled, native_milliseconds=ms)
-        self.expect(f"time_left {COLOR[board.side]} {seconds_field(ms)} 0")
+        sampled = perf_counter_ns()
+        ms = available_ns(remaining_ns, received_ns, sampled, 1_000_000) // 1_000_000
+        try:
+            if ms:
+                self.expect(f"time_left {COLOR[board.side]} {seconds_field(ms)} 0")
+        finally:
+            self.event("bank", side=board.side, seq=seq, frame_remaining_ns=remaining_ns,
+                       received_ns=received_ns, sampled_ns=sampled, native_milliseconds=ms,
+                       wire_quantum_ns=1_000_000)
+        before_genmove=perf_counter_ns()
+        if not ms or not available_ns(remaining_ns, received_ns, before_genmove, 1_000_000):
+            self.event("dispatch_suppressed",seq=seq,received_ns=received_ns,
+                       sampled_ns=before_genmove,time_left_sent=bool(ms))
+            return None  # no response; let the referee enforce its own deadline
         move = self.cmd("genmove " + COLOR[board.side]).lower()
         if not re.fullmatch(r"(?:[a-h][1-8]|pass)", move):
-            raise ValueError("unexpected native move")
-        self.board = board.play(move)
+            raise NativeProtocolError("unexpected native move")
+        try:
+            self.board = board.play(move)
+        except IllegalMove:
+            raise NativeIllegalMove(f"native returned illegal move {move}") from None
         self.history += (move,)
         if self.p.poll() is not None:
-            raise ChildProcessError(f"native exited before result: {self.p.returncode}")
+            raise NativeExit("native exited before result", self.p.returncode)
         return move
 
     def close(self):
@@ -241,35 +292,59 @@ class Edax:
                     self.p.kill()
                     self.p.wait(timeout=1.0)
                 if self.pump is not None:
-                    self.pump.join(timeout=1.0)
-                    clean = clean and not self.pump.is_alive()
+                    drained = self.pump.join(timeout=1.0)
+                    clean = clean and drained
+                    self.pump.stop()
                 self.p.stdout.close()
                 self.event("native_exit", returncode=self.p.returncode, graceful=clean)
                 clean = clean and self.p.returncode == 0
         finally:
+            if self.pump is not None:
+                self.pump.stop()
             for f in self.streams:
                 f.close()
             self.events.close()
         return clean
 
 
-def collect_requests(fd, inbox):
-    # FileIO avoids holding a BufferedReader lock at interpreter shutdown if
-    # native dies unexpectedly while the referee still owns its stdin pipe.
-    pending = bytearray()
+def fault_fields(exc):
+    if isinstance(exc, NativeExit):
+        return "native_exit", exc.code
+    if isinstance(exc, NativeIllegalMove):
+        return "native_illegal_move", None
+    if isinstance(exc, NativeProtocolError):
+        return "native_protocol_error", None
+    return "native_adapter_error", None
+
+
+def phase_fault(driver, send, game, phase, exc):
+    kind, code = fault_fields(exc)
+    send.write(protocol.encode_phase_fault(game, phase, kind, detail(exc), native_exit_code=code))
+    send.flush()
+    if driver is not None:
+        driver.event("phase_fault_sent", phase=phase, kind=kind, detail=detail(exc),
+                     **({"native_exit_code": code} if code is not None else {}))
+
+
+def timed_reply(driver, send, game, seq, board, history, bank, received):
     try:
-        while chunk := os.read(fd, 4096):
-            pending.extend(chunk)
-            while b"\n" in pending:
-                line, _, pending = pending.partition(b"\n")
-                inbox.put(("line", bytes(line) + b"\n", monotonic_ns()))
-            if len(pending) >= protocol.MAX_LINE_BYTES:
-                raise ValueError("adapter request exceeds line limit")
-        if pending:
-            raise ValueError("incomplete adapter request")
-        inbox.put(("input_eof", None, monotonic_ns()))
-    except (OSError, ValueError) as exc:
-        inbox.put(("input_error", str(exc), monotonic_ns()))
+        move = driver.choose(board, history, bank, received, seq)
+    except Exception as exc:
+        kind, code = fault_fields(exc)
+        # A correlated fault competes with the same external time boundary as a
+        # move. Publish it before any quit/wait/kill so cleanup cannot turn a
+        # timely bad native reply into a spurious timeout.
+        line = protocol.encode_fault(game, seq, kind, detail(exc), native_exit_code=code)
+        send.write(line)
+        send.flush()
+        driver.event("turn_fault_sent", kind=kind, seq=seq, detail=detail(exc),
+                     **({"native_exit_code": code} if code is not None else {}))
+        raise
+    if move is None:
+        return False
+    send.write(protocol.encode_reply(game, seq, move))
+    send.flush()
+    return True
 
 
 def main(argv=None):
@@ -280,28 +355,59 @@ def main(argv=None):
                     help="existing private game audit directory (or GOAL1_AUDIT_DIR); uses fresh per-seat subdir")
     args = ap.parse_args(argv)
     inbox = Queue()
-    Thread(target=collect_requests, args=(sys.stdin.fileno(), inbox), daemon=True).start()
+    def on_line(raw):
+        inbox.put(("line" if raw else "input_eof", raw, perf_counter_ns()))
+    def on_error(exc):
+        inbox.put(("input_error", detail(exc), perf_counter_ns()))
+    pump = AdapterInput(on_line, on_error, fd=sys.stdin.fileno(), max_line=protocol.MAX_LINE_BYTES)
+    pump.start()
+    try:
+        return run_adapter(args, inbox)
+    finally:
+        # Cancel/join even if the supervisor keeps its stdin write end OPEN
+        # after a timed fault, before hello, or following a final advisory.
+        pump.stop()
+
+
+def run_adapter(args, inbox):
     kind, raw, _ = inbox.get()
     if kind != "line":
         raise ValueError("missing hello frame")
     game, side, limit, threads, opening = protocol.parse_hello(raw)
-    parent = args.audit or (Path(os.environ["GOAL1_AUDIT_DIR"]) if "GOAL1_AUDIT_DIR" in os.environ else None)
-    if parent is None:
-        raise ValueError("an audit directory is required")
-    driver = Edax(args.bin.resolve(), args.eval.resolve(), parent.resolve() / f"edax-{game}-{side}", threads, inbox)
+    # Never send a phase fault on an unauthenticated/malformed hello.
+    driver = None
+    send = sys.stdout.buffer
+    phase = "setup"
     try:
+        parent = args.audit or (Path(os.environ["GOAL1_AUDIT_DIR"]) if "GOAL1_AUDIT_DIR" in os.environ else None)
+        if parent is None:
+            raise ValueError("an audit directory is required")
+        driver = Edax(parent.resolve() / f"edax-{game}-{side}", inbox)
+        driver.launch(args.bin.resolve(), args.eval.resolve(), threads)
+        driver.event("dispatch_clock", **clock_info())
         driver.ready(limit, opening)
-        send = sys.stdout.buffer
+        if driver.p.poll() is not None:
+            raise NativeExit("native exited before ready", driver.p.returncode)
+        phase = "ready_write"
         send.write(protocol.encode_ready(game))
         send.flush()
         prior_bank = limit
         prior_seq = -1
+        waiting_for_deadline = False
         while True:
+            phase = "idle"
             kind, raw, received = inbox.get()
+            if kind == "native_stdout_eof":
+                driver.closed_stream("stdout")  # raises with observed native rc if available
+            if kind == "native_stdout_error":
+                raise raw
+            phase = "controller_input"
             if kind == "input_eof":
                 break
             if kind != "line":
-                raise ChildProcessError(f"adapter input/native transport ended: {kind}")
+                raise ValueError(f"invalid controller input: {kind}")
+            if waiting_for_deadline:
+                raise ValueError("unexpected input after suppressed dispatch")
             # Post-commit notification only. No final reply or outcome handling.
             # The canonical parser below validates keys and duplicate fields.
             peek = json.loads(raw)
@@ -315,15 +421,18 @@ def main(argv=None):
             gid, seq, board, bank, history = protocol.parse_turn(raw)
             if (gid != game or seq <= prior_seq or board.side != side or bank > prior_bank):
                 raise ValueError("game, sequence, seat or bank mismatch")
-            move = driver.choose(board, history, bank, received, seq)
-            send.write(protocol.encode_reply(game, seq, move))
-            send.flush()
+            waiting_for_deadline = not timed_reply(driver, send, game, seq, board, history, bank, received)
             prior_bank, prior_seq = bank, seq
-    except BaseException as e:
-        driver.event("adapter_failure", error=type(e).__name__, detail=str(e)[:300])
+    except Exception as e:
+        # Timed faults have already been emitted with seq by timed_reply. No new
+        # fault after a committed final; activity in cleanup is diagnostics.
+        if phase in ("setup", "idle"):
+            phase_fault(driver, send, game, phase, e)
+        if driver is not None:
+            driver.event("adapter_failure", error=type(e).__name__, detail=detail(e))
         raise
     finally:
-        clean = driver.close()
+        clean = driver is None or driver.close()
     if not clean:
         raise ChildProcessError("native teardown failed (see audit)")
 

@@ -111,6 +111,10 @@ def run(mode):
         elif mode == "truncated-exit":
             os.write(1, b'{"v":1,"op":"move",')
             os._exit(23)
+        elif mode == "duplicate-atomic":
+            frame = json.dumps(reply).encode("ascii") + b"\n"
+            os.write(1, frame + frame)
+            continue
         elif mode == "duplicate":
             emit(reply)
             emit(reply)
