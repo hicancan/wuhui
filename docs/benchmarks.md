@@ -161,20 +161,40 @@ Auditing exact endgame proving speed separately from XOT match play (`1T`, `book
 
 ---
 
-### Joint review of v14 at `9da7251`
+### v14 convergence (2026-12-10)
 
-The public FFO census used one fresh Linux process per board, one search thread, a 64 MiB transposition table, the stock pattern weights and a disabled wipeout probe. A pass required both the published exact disc differential and an optimal legal move. The uniform 25-second run completed **52/59**, with zero completed wrong answers. Positions 50 and 53–58 timed out. A separately frozen 120-second follow-up on those seven positions solved 50, 53, 56 and 58. Positions 54, 55 and 57 remained censored. The longer run covered only seven positions.
+`main` now carries the seven-file endgame snapshot (`ab7e23d`: edge-stable lookup, AVX2 flip kernel, one-empty node dedup, EO-capable endgame ordering in `solve_global_nws`) together with attacker-only wipeout ordering (`537f869`). The defender keeps the ordinary `order_move_score`; only OR nodes of the opt-in proof probe use the cold-path ranking. 40 release tests pass and the `wasm32` crate builds.
 
-The external-engine pilot produced eight completed games from two paired openings. The formal match contributed **zero scored games**. The Linux control exceeded its 25 ms sampling limit, reaching 82.6 ms. The proposed Windows referee could misclassify abnormal process exits. Neither protocol was signed off. Independent review of 24 game-derived endings identified eight decisions by AlphaOthello, five proven to preserve win/draw/loss and three unresolved.
+**Ordinary exact endgames, FFO #40–#53.** Same Windows host (Core Ultra 9 275HX), `x86-64-v3` build, stock `pattern.bin` (SHA-256 `1d178b1b…`, no EO tail), 1 thread, 64 MiB TT, wipeout probe disabled, one process per run, order A-B-B-A.
 
-| Experimental source | Observation | Disposition |
+| Build | Correct | Total nodes | Total wall time (two runs) |
+| --- | ---: | ---: | ---: |
+| `e86a3c5` (previous `main`) | 14/14 ×2 | 6,190,682,243 | 140.8 s, 156.2 s |
+| converged `main` | 14/14 ×2 | **4,843,561,679 (−21.8%)** | **133.5 s, 128.5 s (−11.8%)** |
+
+Twelve of fourteen positions are faster. #52 is level. #51 regresses (6.10 s → 8.14 s, +14.2% nodes); with no EO tail loaded, the snapshot still applies its fallback pattern ordering at 14–15 empties, and a cloud ablation that disabled only that fallback cut #51 recursion by 32.5% while costing #40 1.68%. That gate is the next single-variable experiment. Midgame `bench` (12 positions, 1 s, 1T, five alternating pairs) showed no loss: 13.43/13.32/16.47/12.59/12.85 MNPS against 12.45/12.50/16.02/12.90/13.06 for the old build.
+
+**#59 certificate restored.** With `--wipeout-nodes 8192` the converged build answers `g8 +64` in 2,883 proof nodes; `train/verify_wipeout_certificate.py` independently verifies the certificate (210 positions, 106 attacker choices, 42 defense edges, 11 wipeout terminals). The regression test also keeps the reachable N17 proof inside 536 nodes.
+
+**Exact coverage.** FFO #55 was split by White's 14 legal first moves and every branch was searched to completion: the position is an exact draw and `g6` is an optimal move (the heaviest branch, `b7`, needed 6.626 G nodes to prove Black draws with `f8`; an independent recheck agreed). All 59 FFO positions now have exact values. Under the single-thread 180 s per-position protocol the best full run (`e70d4ac`) remains **58/59**, failing only #55.
+
+**Match evidence for the current engine (development controls, not scored).** No formal scored game has been played with the current engine; the Linux sampling control and the earlier Windows referee draft were both rejected. Natural-termination control games against Edax 4.7 / Egaroucid 7.8.2 (book off) were mixed: 1T 4+1 increment 10–2–4 vs both (16 games each, `e70d4ac`); 4T 4+1 3–8–5 vs Edax and 9–2–5 vs Egaroucid; 1T 15 s sudden death 1–4–3 vs Edax (Egaroucid lost all eight on time and they do not count); 60 s sudden death 1T/2T/4T roughly even on single opening families. The frozen v13 results in section D remain the only paired public-XOT wins.
+
+**Branch dispositions.** Every commit below is preserved by tag `archive/research-20261210`; the branches themselves were retired.
+
+| Commit | Content | Disposition |
 | --- | --- | --- |
-| Attacker-only wipeout ordering, `537f869d44f6d37f3fdda500068309b6a4d55fb3` | Certified all eight symmetries of public #59 and retained the 536-node proof on N17. Of 24 independent blind roots, 23 ruled out a forced wipeout and one remained unresolved. Neither version produced a certificate on that panel. | Keep as a candidate until a separately recruited, previously unseen proof-positive panel can distinguish policies. |
-| Seven-file endgame snapshot, `ab7e23d912ca9365e7c906d4aa48b50227b603da` | 39 tests passed. On six public FFO positions, both weight configurations returned a correct exact score and optimal move in all 12 runs (1T, TT128, probe disabled). EO16 reduced nodes on #34 and increased them on #8, #39 and #59. | Keep the snapshot reproducible. A gain across ordinary endgames has yet to be demonstrated. |
+| `ab7e23d` | Seven-file endgame snapshot | Merged |
+| `537f869` | Attacker-only wipeout ordering | Merged |
+| `304ab60` (on `86ebc0c`) | Single-game referee: native exit/timeout separation, monotonic per-seat banks, no-retry natural WDL; 44 Python regressions, independent Windows fault gate 50/50 | Candidate to replace `train/xot_gtp_bench.py` once it carries the opening and pairing layer and has produced a scored match |
+| `b428b0e`, `e25796f` | Pinned Edax 4.7 / Egaroucid 7.8.2 build material and clock drivers | Pending qualification with the referee |
+| `aae8f8f`, `d7225df`, `2ae1363` | Shared-clock absolute deadline (Linux only), per-move clock audit (max 0.457 ms advice error, 26 of 156 moves), match preflight (both 4T/4+1 cells fail for missing host evidence) | Referee tooling, pending |
+| `d8db16a`, `485d05d`, `2543e7a`, `d0457740` | Opt-in root result that never returns a stale root move after an interrupted iteration; its epoch model; legal-reserve budget; stop-trace classifier | Prototypes, no engine-level measurement yet |
+| `4c409da`, `d5069f5` | Stable-disc one-sided bound audit (60/60 same side, 1,759→1,693 nodes on narrow windows); single owner per pending batch state (duplicate evaluations 6→0) | Diagnostics |
+| `648fc0f` | Review of the baseline referee defects | Absorbed into the referee candidate |
+| `12681e3` | Full research ledger (`docs/goal1-ledger.md`) | Archived |
 
-For #55, the pending experiment separates finding a drawing witness from proving that every legal move scores at most a draw. Neither half has a measured result from this protocol.
-
-The local evidence directory is `alpha-othello-joint-research/joint-20261208T175623Z` under the research scratch root. The original 25-second ledger is `A/w6/ffo/final-ledger-ffo-01.tar.gz` (SHA-256 `ec379d95c95dfd1df4997b515e125537a4e9a2f64ee74045f36ef43c2d425ae5`). The seven follow-ups are recorded in `A/w6/ffo-ext120/summary.json`. The handoff archive `A/coord-001/patches-and-custody.tar.gz` contains eight distinct worktree diffs (archive SHA-256 `f39c9f022dc9b2f9cfd039ec4c785ea0a8f08af45c8f7c91e06aab3be2ab88a8`). Those diffs include diagnostic and test variants. Blind inputs, answers and raw transcripts stay outside Git.
+Results reported by the second research sandbox whose code has not been delivered yet: six-empty proof cache (6 FFO positions, 412 M → 387 M nodes, −5.98%, identical answers), four-empty proof reuse (−9.55% / −10.51% on the critical #55 / #54 subtrees), four-empty stable-disc upper bound (completed all 12 replies of a #54 20-empty subproblem inside 9.83 M nodes where the baseline left 3 open at 10 M), a node-batched clock check that skipped the 2,048-node poll (late moves >5 ms 17 → 3 on replay), and a last-four-empties kernel (−3.6% / −6.2% CPU on #38). Each must arrive as a commit and pass the A-B-B-A suite above before merging.
 
 ## 5. Refuted & Non-Pareto Hypotheses Archive (Measured & Rejected)
 
@@ -192,6 +212,12 @@ Every rejected design is documented with empirical evidence to prevent repeating
 - **Premature 8-ply horizon jump (`mid_end = h - 8` unconditionally) + `t = 1.10` on tighter MPC**: Caused `1T` late-midgame moves (`23..31` empties) to stall on unreachable terminal jumps; gating early jumps to `h <= 22` (`1T`) / `h <= 26` (`12T`) and calibrating `t = 1.20` yielded a **`+203 Elo` single-core jump** vs `Egaroucid 7.8.2`!
 - **Phase × Direction Adaptive Lazy-NNUE Margins vs Fixed `5.5` Discs (`41W - 41D - 38L`, `51.25%`, paired 95% CI `[45.83%, 56.67%]`, `-0.033` discs/game, `120` paired public XOT games at `15s/game 1T`)**: Calibrating stage- and direction-specific margins cut counterfactual leaf window-side skip errors on a fixed tree from `127/53,326 (0.238%)` to `20/48,861 (0.041%)` (`+4,465` extra NNUE invocations), but failed to produce a statistically significant or positive disc-diff gain under equal wall-clock play. Fixed `5.5` discs (`550` centi-discs) is retained as the sole clean production rule.
 
+- **Second distinct TT move in 10–11-empty narrow windows (`40070a5`)**: identical scores and nodes on three full-window positions; on a narrow synthetic window it skipped the fast path (2 → 4 nodes).
+- **Cold-table ordering variant (`3845c85`)**: 56 pairs on #53/#54 subtrees gave no new proof; of 7 pairs both finished, 1 fewer nodes, 1 equal, 5 more.
+- **Deferred interior PV split for 4T midgame (`cf1e76d`)**: −6.62% nodes at depth 10 but +0.28% at depth 12; paired control games did not favour it (2–0–0 → 1–1–0 on one family).
+- **EO16 learned ordering as a whole**: 12 completed positions moved from 5.668 M to 5.662 M nodes (−0.106%), 4 better / 4 equal / 4 worse.
+- **Ordering by whether the opponent can take a corner**: 0/6 new solves, unchanged from baseline.
+- **Shallow-search fallback as a move-selection rule**: rescued a lost Egaroucid game (theoretical −16 → +2 at move 36), but on 192 independent positions it saved none and turned 2 wins into losses.
 ---
 
 ## 6. Browser WASM & Web Workbench Verification

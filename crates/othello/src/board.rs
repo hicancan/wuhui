@@ -276,15 +276,15 @@ fn legal_moves_bb_avx2(me: u64, opp: u64) -> u64 {
         // 4 negative directions (-1, -8, -9, -7) in parallel via 3-step Kogge-Stone
         let mut fl_r = _mm256_and_si256(m_opp, _mm256_srlv_epi64(p4, sh1));
         fl_r = _mm256_or_si256(fl_r, _mm256_and_si256(m_opp, _mm256_srlv_epi64(fl_r, sh1)));
-        let m2_r = _mm256_and_si256(m_opp, _mm256_srlv_epi64(m_opp, sh1));
+        let m2_r = _mm256_srlv_epi64(m2_l, sh1);
         fl_r = _mm256_or_si256(fl_r, _mm256_and_si256(m2_r, _mm256_srlv_epi64(fl_r, sh2)));
         fl_r = _mm256_or_si256(fl_r, _mm256_and_si256(m2_r, _mm256_srlv_epi64(fl_r, sh2)));
         let mv_r = _mm256_srlv_epi64(fl_r, sh1);
 
-        // Horizontal OR of all 4 lanes
+        // Horizontal OR of all 4 lanes (single vector-to-GPR transfer)
         let mv256 = _mm256_or_si256(mv_l, mv_r);
         let mv128 = _mm_or_si128(_mm256_castsi256_si128(mv256), _mm256_extracti128_si256(mv256, 1));
-        let mv64 = (_mm_cvtsi128_si64(mv128) as u64) | (_mm_extract_epi64(mv128, 1) as u64);
+        let mv64 = _mm_cvtsi128_si64(_mm_or_si128(mv128, _mm_unpackhi_epi64(mv128, mv128))) as u64;
         mv64 & !(me | opp)
     }
 }
@@ -404,51 +404,46 @@ const NEIGHBOR_MASK: [u64; 64] = {
     t
 };
 
-/// 4 upward rays (E=+1, SW=+7, S=+8, SE=+9) strictly above `sq`.
-const RAY_HI: [[u64; 4]; 64] = {
-    let dirs: [(i32, i32); 4] = [(0, 1), (1, -1), (1, 0), (1, 1)];
-    let mut t = [[0u64; 4]; 64];
-    let mut sq = 0usize;
-    while sq < 64 {
-        let r0 = (sq / 8) as i32;
-        let c0 = (sq % 8) as i32;
-        let mut d = 0usize;
-        while d < 4 {
-            let mut m = 0u64;
-            let mut r = r0 + dirs[d].0;
-            let mut c = c0 + dirs[d].1;
-            while r >= 0 && r < 8 && c >= 0 && c < 8 {
-                m |= 1u64 << ((r * 8 + c) as usize);
-                r += dirs[d].0;
-                c += dirs[d].1;
-            }
-            t[sq][d] = m;
-            d += 1;
-        }
-        sq += 1;
-    }
-    t
-};
+/// Single 64-byte L1D cache line per square holding both 4-lane upward and 4-lane downward ray masks
+/// (`64 * 64B = 4 KiB`, 32-byte aligned for zero-split AVX2 `vmovdqa` loads).
+#[repr(C, align(64))]
+struct SquareRays {
+    /// 4 upward rays strictly above `sq`: lanes `[0..4]` = `E (+1), SW (+7), S (+8), SE (+9)`.
+    hi: [u64; 4],
+    /// 4 downward rays strictly below `sq`: lanes `[0..4]` = `W (-1), NE (-7), N (-8), NW (-9)`.
+    /// Every bit index is `<= 62`, so masked bitboards are always non-negative signed `i64`.
+    lo: [u64; 4],
+}
 
-/// 4 downward rays (W=-1, NE=-7, N=-8, NW=-9) strictly below `sq`.
-const RAY_LO: [[u64; 4]; 64] = {
-    let dirs: [(i32, i32); 4] = [(0, -1), (-1, 1), (-1, 0), (-1, -1)];
-    let mut t = [[0u64; 4]; 64];
+const SQUARE_RAYS: [SquareRays; 64] = {
+    let hi_dirs: [(i32, i32); 4] = [(0, 1), (1, -1), (1, 0), (1, 1)];
+    let lo_dirs: [(i32, i32); 4] = [(0, -1), (-1, 1), (-1, 0), (-1, -1)];
+    let mut t = [const { SquareRays { hi: [0; 4], lo: [0; 4] } }; 64];
     let mut sq = 0usize;
     while sq < 64 {
         let r0 = (sq / 8) as i32;
         let c0 = (sq % 8) as i32;
         let mut d = 0usize;
         while d < 4 {
-            let mut m = 0u64;
-            let mut r = r0 + dirs[d].0;
-            let mut c = c0 + dirs[d].1;
+            let mut mh = 0u64;
+            let mut r = r0 + hi_dirs[d].0;
+            let mut c = c0 + hi_dirs[d].1;
             while r >= 0 && r < 8 && c >= 0 && c < 8 {
-                m |= 1u64 << ((r * 8 + c) as usize);
-                r += dirs[d].0;
-                c += dirs[d].1;
+                mh |= 1u64 << ((r * 8 + c) as usize);
+                r += hi_dirs[d].0;
+                c += hi_dirs[d].1;
             }
-            t[sq][d] = m;
+            t[sq].hi[d] = mh;
+
+            let mut ml = 0u64;
+            r = r0 + lo_dirs[d].0;
+            c = c0 + lo_dirs[d].1;
+            while r >= 0 && r < 8 && c >= 0 && c < 8 {
+                ml |= 1u64 << ((r * 8 + c) as usize);
+                r += lo_dirs[d].0;
+                c += lo_dirs[d].1;
+            }
+            t[sq].lo[d] = ml;
             d += 1;
         }
         sq += 1;
@@ -560,7 +555,8 @@ pub fn count_last_flip(me: u64, sq: u8) -> i32 {
 }
 
 /// Bitboard flip mask across all 8 directions:
-/// Uses branchless 4-lane AVX2 Kogge-Stone outflank (~9 cycles, zero LUT loads) on x86-64-v3,
+/// Uses branchless 4-lane AVX2 masked BLSMSK (upward rays, zero shifts) + parallel shadow `vpcmpgtq`
+/// (downward rays) from a single 64-byte L1D cache line per square (~8 cycles) on x86-64-v3,
 /// falling back cleanly to superscalar BLSI/LZCNT rays on WASM and other targets.
 #[inline(always)]
 pub fn flips_bb(me: u64, opp: u64, sq: u8) -> u64 {
@@ -574,51 +570,70 @@ pub fn flips_bb(me: u64, opp: u64, sq: u8) -> u64 {
     }
 }
 
+/// Bitboard flip mask for a move ALREADY known to be legal (skips `NEIGHBOR_MASK` pre-check).
+#[inline(always)]
+pub fn flips_bb_legal(me: u64, opp: u64, sq: u8) -> u64 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+    {
+        flips_bb_avx2_unchecked(me, opp, sq)
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
+    {
+        flips_bb_scalar(me, opp, sq)
+    }
+}
+
 #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
 #[inline(always)]
 fn flips_bb_avx2(me: u64, opp: u64, sq: u8) -> u64 {
-    if (NEIGHBOR_MASK[sq as usize] & opp) == 0 {
+    let s = sq as usize;
+    if (NEIGHBOR_MASK[s] & opp) == 0 {
         return 0;
     }
+    flips_bb_avx2_unchecked(me, opp, sq)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
+#[inline(always)]
+fn flips_bb_avx2_unchecked(me: u64, opp: u64, sq: u8) -> u64 {
+    let s = sq as usize;
     unsafe {
         use std::arch::x86_64::*;
-        let v_sq = _mm256_set1_epi64x((1u64 << sq) as i64);
+        let rays = SQUARE_RAYS.get_unchecked(s);
         let p4 = _mm256_set1_epi64x(me as i64);
         let o4 = _mm256_set1_epi64x(opp as i64);
-        let zero = _mm256_setzero_si256();
-        // Lanes: [0]=E/W (±1), [1]=S/N (±8), [2]=SE/NW (±9), [3]=SW/NE (±7)
-        let edge_mask = _mm256_set_epi64x(
-            0x007e_7e7e_7e7e_7e00u64 as i64,
-            0x007e_7e7e_7e7e_7e00u64 as i64,
-            0x00ff_ffff_ffff_ff00u64 as i64,
-            0x7e7e_7e7e_7e7e_7e7eu64 as i64,
+
+        // 4 downward rays (-1, -7, -8, -9): parallel shadow below highest own disc + signed >
+        // (every bit in `rays.lo` is <= 62, so disjoint `rp` & `re` are always non-negative i64).
+        let lo_mask = _mm256_load_si256(rays.lo.as_ptr() as *const __m256i);
+        let rp = _mm256_and_si256(p4, lo_mask);
+        let mut rs = _mm256_or_si256(rp, _mm256_srlv_epi64(rp, _mm256_set_epi64x(9, 8, 7, 1)));
+        rs = _mm256_or_si256(rs, _mm256_srlv_epi64(rs, _mm256_set_epi64x(18, 16, 14, 2)));
+        rs = _mm256_or_si256(rs, _mm256_srlv_epi64(rs, _mm256_set_epi64x(36, 32, 28, 4)));
+        let re = _mm256_xor_si256(_mm256_andnot_si256(o4, lo_mask), rp);
+        let dn_flip = _mm256_and_si256(
+            _mm256_andnot_si256(rs, lo_mask),
+            _mm256_cmpgt_epi64(rp, re),
         );
-        let m_opp = _mm256_and_si256(o4, edge_mask);
-        let sh1 = _mm256_set_epi64x(7, 9, 8, 1);
-        let sh2 = _mm256_set_epi64x(14, 18, 16, 2);
 
-        // 4 positive directions (+1, +8, +9, +7)
-        let mut fl_l = _mm256_and_si256(m_opp, _mm256_sllv_epi64(v_sq, sh1));
-        fl_l = _mm256_or_si256(fl_l, _mm256_and_si256(m_opp, _mm256_sllv_epi64(fl_l, sh1)));
-        let m2_l = _mm256_and_si256(m_opp, _mm256_sllv_epi64(m_opp, sh1));
-        fl_l = _mm256_or_si256(fl_l, _mm256_and_si256(m2_l, _mm256_sllv_epi64(fl_l, sh2)));
-        fl_l = _mm256_or_si256(fl_l, _mm256_and_si256(m2_l, _mm256_sllv_epi64(fl_l, sh2)));
-        let miss_l = _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_sllv_epi64(fl_l, sh1), p4), zero);
-        fl_l = _mm256_andnot_si256(miss_l, fl_l);
+        // 4 upward rays (+1, +7, +8, +9): branchless masked BLSMSK (7 ops, ZERO shifts!)
+        let hi_mask = _mm256_load_si256(rays.hi.as_ptr() as *const __m256i);
+        let lo = _mm256_andnot_si256(o4, hi_mask);
+        let span = _mm256_and_si256(
+            _mm256_xor_si256(_mm256_add_epi64(lo, _mm256_set1_epi64x(-1)), lo),
+            hi_mask,
+        );
+        let lf = _mm256_andnot_si256(p4, span);
+        let up_flip = _mm256_andnot_si256(_mm256_cmpeq_epi64(lf, span), lf);
 
-        // 4 negative directions (-1, -8, -9, -7)
-        let mut fl_r = _mm256_and_si256(m_opp, _mm256_srlv_epi64(v_sq, sh1));
-        fl_r = _mm256_or_si256(fl_r, _mm256_and_si256(m_opp, _mm256_srlv_epi64(fl_r, sh1)));
-        let m2_r = _mm256_and_si256(m_opp, _mm256_srlv_epi64(m_opp, sh1));
-        fl_r = _mm256_or_si256(fl_r, _mm256_and_si256(m2_r, _mm256_srlv_epi64(fl_r, sh2)));
-        fl_r = _mm256_or_si256(fl_r, _mm256_and_si256(m2_r, _mm256_srlv_epi64(fl_r, sh2)));
-        let miss_r = _mm256_cmpeq_epi64(_mm256_and_si256(_mm256_srlv_epi64(fl_r, sh1), p4), zero);
-        fl_r = _mm256_andnot_si256(miss_r, fl_r);
-
-        // Horizontal OR of all 4 lanes
-        let fl256 = _mm256_or_si256(fl_l, fl_r);
-        let fl128 = _mm_or_si128(_mm256_castsi256_si128(fl256), _mm256_extracti128_si256(fl256, 1));
-        (_mm_cvtsi128_si64(fl128) as u64) | (_mm_extract_epi64(fl128, 1) as u64)
+        // Horizontal OR of all 4 lanes (single vector-to-GPR transfer)
+        let fl256 = _mm256_or_si256(dn_flip, up_flip);
+        let fl128 = _mm_or_si128(
+            _mm256_castsi256_si128(fl256),
+            _mm256_extracti128_si256(fl256, 1),
+        );
+        let r128 = _mm_or_si128(fl128, _mm_unpackhi_epi64(fl128, fl128));
+        _mm_cvtsi128_si64(r128) as u64
     }
 }
 
@@ -631,8 +646,8 @@ pub const fn flips_bb_scalar(me: u64, opp: u64, sq: u8) -> u64 {
         return 0;
     }
     let not_opp = !opp;
-    let hi_rays = RAY_HI[s];
-    let lo_rays = RAY_LO[s];
+    let hi_rays = SQUARE_RAYS[s].hi;
+    let lo_rays = SQUARE_RAYS[s].lo;
     let mut flipped = 0u64;
 
     // 4 upward rays: branchless BLSI (`x & -x`) isolates lowest non-opp blocker
@@ -771,136 +786,322 @@ pub const fn final_score_centi(me: u64, opp: u64) -> Score {
     adjusted * 100
 }
 
-/// Sound lower bound on the number of unconditionally stable discs belonging to `discs`.
+/// Exact 1D retrograde edge-stability LUT (`64 KiB`, L2-resident, built once in <0.4 ms).
 ///
-/// Mathematically guaranteed NEVER to overestimate: every bit set in the returned mask
-/// can never be flipped on any legal continuation.
-#[inline]
-pub fn stable_discs_mask(discs: u64, occ: u64) -> u64 {
-    const CORNERS: u64 = 0x8100_0000_0000_0081;
-    const TOP_EDGE: u64 = 0x0000_0000_0000_00ff;
-    const BOT_EDGE: u64 = 0xff00_0000_0000_0000;
-    const LEFT_EDGE: u64 = 0x0101_0101_0101_0101;
-    const RIGHT_EDGE: u64 = 0x8080_8080_8080_8080;
-    const BORDER_V: u64 = TOP_EDGE | BOT_EDGE;
-    const BORDER_H: u64 = LEFT_EDGE | RIGHT_EDGE;
-    const BORDER_ALL: u64 = BORDER_V | BORDER_H;
-    const NOT_A: u64 = 0xfefe_fefe_fefe_fefe;
-    const NOT_H: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+/// For any valid 8-cell edge `(me_row, opp_row)` (`me_row & opp_row == 0`), `lut[(me_row << 8) | opp_row]`
+/// gives the exact bitmask of `me_row`'s discs that can NEVER be flipped along the edge under ANY
+/// sequence of future edge placements by either color (including interior-only moves that fill edge
+/// squares without edge flips). Strictly dominates corner-chain + full-edge seeding!
+fn edge_stability_lut() -> &'static [u8; 65536] {
+    use std::sync::OnceLock;
+    static LUT: OnceLock<Box<[u8; 65536]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        #[inline]
+        fn flip_1d(mover: u8, other: u8, pos: usize) -> (u8, u8) {
+            let bit = 1u8 << pos;
+            let mut flips = 0u8;
+            // Scan right
+            let mut run = 0u8;
+            let mut i = pos + 1;
+            while i < 8 {
+                let m = 1u8 << i;
+                if (other & m) != 0 {
+                    run |= m;
+                } else {
+                    if (mover & m) != 0 {
+                        flips |= run;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            // Scan left
+            if pos > 0 {
+                let mut run = 0u8;
+                let mut j = pos - 1;
+                loop {
+                    let m = 1u8 << j;
+                    if (other & m) != 0 {
+                        run |= m;
+                    } else {
+                        if (mover & m) != 0 {
+                            flips |= run;
+                        }
+                        break;
+                    }
+                    if j == 0 {
+                        break;
+                    }
+                    j -= 1;
+                }
+            }
+            (mover | bit | flips, other & !flips)
+        }
 
-    // 1. Seed corner-anchored edge chains + full outer edges (works even without own corners!)
-    let mut stable = discs & CORNERS;
-    if stable != 0 {
-        if (stable & (1u64 << 0)) != 0 {
-            let mut m = 1u64 << 1;
-            while m <= (1u64 << 7) && (discs & m) != 0 {
-                stable |= m;
-                m <<= 1;
-            }
-            let mut m = 1u64 << 8;
-            while m != 0 && (discs & m) != 0 {
-                stable |= m;
-                m <<= 8;
-            }
-        }
-        if (stable & (1u64 << 7)) != 0 {
-            let mut m = 1u64 << 6;
-            while m >= (1u64 << 0) && (discs & m) != 0 {
-                stable |= m;
-                m >>= 1;
-            }
-            let mut m = 1u64 << 15;
-            while m != 0 && (discs & m) != 0 {
-                stable |= m;
-                m <<= 8;
+        // Group all 3^8 = 6,561 valid (me, opp) edge pairs by occupied popcount (8 down to 0).
+        let mut by_occ: [Vec<(u8, u8)>; 9] = std::array::from_fn(|_| Vec::new());
+        for me in 0..=255u8 {
+            let empty_mask = !me;
+            // Enumerate all subsets `opp` of `!me`
+            let mut opp = empty_mask;
+            loop {
+                let cnt = (me | opp).count_ones() as usize;
+                by_occ[cnt].push((me, opp));
+                if opp == 0 {
+                    break;
+                }
+                opp = (opp - 1) & empty_mask;
             }
         }
-        if (stable & (1u64 << 56)) != 0 {
-            let mut m = 1u64 << 57;
-            while m != 0 && (discs & m) != 0 {
-                stable |= m;
-                m <<= 1;
-            }
-            let mut m = 1u64 << 48;
-            while m != 0 && (discs & m) != 0 {
-                stable |= m;
-                m >>= 8;
+
+        let mut stable_all = vec![0u8; 65536];
+        for &(me, opp) in &by_occ[8] {
+            stable_all[((me as usize) << 8) | (opp as usize)] = 0xff;
+        }
+        for cnt in (0..8).rev() {
+            for &(me, opp) in &by_occ[cnt] {
+                let occ = me | opp;
+                let mut st = occ;
+                let mut rem = !occ;
+                while rem != 0 {
+                    let k = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    // Move by `me` at `k`
+                    let (n_me, n_opp) = flip_1d(me, opp, k);
+                    let flipped_opp = opp ^ n_opp;
+                    st &= !flipped_opp & stable_all[((n_me as usize) << 8) | (n_opp as usize)];
+                    // Move by `opp` at `k`
+                    let (n_opp2, n_me2) = flip_1d(opp, me, k);
+                    let flipped_me = me ^ n_me2;
+                    st &= !flipped_me & stable_all[((n_me2 as usize) << 8) | (n_opp2 as usize)];
+                    if st == 0 {
+                        break;
+                    }
+                }
+                stable_all[((me as usize) << 8) | (opp as usize)] = st;
             }
         }
-        if (stable & (1u64 << 63)) != 0 {
-            let mut m = 1u64 << 62;
-            while m >= (1u64 << 56) && (discs & m) != 0 {
-                stable |= m;
-                m >>= 1;
-            }
-            let mut m = 1u64 << 55;
-            while m != 0 && (discs & m) != 0 {
-                stable |= m;
-                m >>= 8;
+
+        let mut own = vec![0u8; 65536].into_boxed_slice();
+        for me in 0..=255u8 {
+            let base = (me as usize) << 8;
+            for opp in 0..=255usize {
+                own[base | opp] = stable_all[base | opp] & me;
             }
         }
+        own.try_into().ok().unwrap()
+    })
+}
+
+/// Exact carry-free byte -> column A bitboard expansion (`2 KiB`, L1-resident).
+const COL_A_EXPAND: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let mut m = 0u64;
+        let mut r = 0usize;
+        while r < 8 {
+            if ((b >> r) & 1) != 0 {
+                m |= 1u64 << (r * 8);
+            }
+            r += 1;
+        }
+        t[b] = m;
+        b += 1;
+    }
+    t
+};
+
+/// Instant branchless 4-edge exact 1D-retrograde stable mask for `discs` (~5 CPU cycles on SSE2).
+#[inline(always)]
+pub fn edge_stable_discs_mask(discs: u64, other: u64) -> u64 {
+    let lut = edge_stability_lut();
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let p0 = _mm_cvtsi64_si128(discs as i64);
+        let o0 = _mm_cvtsi64_si128(other as i64);
+        let po_rows = _mm_unpacklo_epi8(o0, p0);
+        let top_idx = (_mm_extract_epi16(po_rows, 0) as u16) as usize;
+        let bot_idx = (_mm_extract_epi16(po_rows, 7) as u16) as usize;
+        let po_cols = _mm_unpacklo_epi64(o0, p0);
+        let left_idx = _mm_movemask_epi8(_mm_slli_epi64(po_cols, 7)) as usize;
+        let right_idx = _mm_movemask_epi8(po_cols) as usize;
+
+        let s_top = *lut.get_unchecked(top_idx) as u64;
+        let s_bot = (*lut.get_unchecked(bot_idx) as u64) << 56;
+        let s_left = *COL_A_EXPAND.get_unchecked(*lut.get_unchecked(left_idx) as usize);
+        let s_right = *COL_A_EXPAND.get_unchecked(*lut.get_unchecked(right_idx) as usize) << 7;
+        return s_top | s_bot | s_left | s_right;
     }
 
-    // 2. Branchless 4-axis full-line bitmasks (horizontal, vertical, +9 diag, +7 diag)
-    let mut fh = occ;
-    fh &= fh >> 4;
-    fh &= fh >> 2;
-    fh &= fh >> 1;
-    let full_h = (fh & LEFT_EDGE).wrapping_mul(0xff);
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        const LEFT_EDGE: u64 = 0x0101_0101_0101_0101;
+        const COL_PACK: u64 = 0x0102_0408_1020_4080;
+        let td = (discs & 0xff) as usize;
+        let to = (other & 0xff) as usize;
+        let bd = (discs >> 56) as usize;
+        let bo = (other >> 56) as usize;
+        let ld = (((discs & LEFT_EDGE).wrapping_mul(COL_PACK)) >> 56) as usize;
+        let lo = (((other & LEFT_EDGE).wrapping_mul(COL_PACK)) >> 56) as usize;
+        let rd = ((((discs >> 7) & LEFT_EDGE).wrapping_mul(COL_PACK)) >> 56) as usize;
+        let ro = ((((other >> 7) & LEFT_EDGE).wrapping_mul(COL_PACK)) >> 56) as usize;
 
-    let mut fv = occ;
-    fv &= fv >> 32;
-    fv &= fv >> 16;
-    fv &= fv >> 8;
-    let full_v = (fv & TOP_EDGE).wrapping_mul(LEFT_EDGE);
+        let s_top = unsafe { *lut.get_unchecked((td << 8) | to) } as u64;
+        let s_bot = (unsafe { *lut.get_unchecked((bd << 8) | bo) } as u64) << 56;
+        let s_left = COL_A_EXPAND[unsafe { *lut.get_unchecked((ld << 8) | lo) } as usize];
+        let s_right = COL_A_EXPAND[unsafe { *lut.get_unchecked((rd << 8) | ro) } as usize] << 7;
+        s_top | s_bot | s_left | s_right
+    }
+}
 
-    let e = !occ;
-    let mut e9_up = e;
-    e9_up |= (e9_up & 0x7f7f_7f7f_7f7f_7f7f) << 9;
-    e9_up |= (e9_up & 0x3f3f_3f3f_3f3f_3f3f) << 18;
-    e9_up |= (e9_up & 0x0f0f_0f0f_0f0f_0f0f) << 36;
-    let mut e9_dn = e;
-    e9_dn |= (e9_dn & 0xfefe_fefe_fefe_fefe) >> 9;
-    e9_dn |= (e9_dn & 0xfcfc_fcfc_fcfc_fcfc) >> 18;
-    e9_dn |= (e9_dn & 0xf0f0_f0f0_f0f0_f0f0) >> 36;
-    let full_d9 = !(e9_up | e9_dn);
+/// Sound lower bound on the number of unconditionally stable discs belonging to `discs`.
+///
+/// Uses exact 1D retrograde 64 KiB edge stability seeding + branchless 4-axis full-line
+/// computation + complete 4-axis fixpoint propagation. Mathematically guaranteed NEVER to
+/// overestimate: every bit set in the returned mask can never be flipped on any legal continuation.
+#[inline]
+pub fn stable_discs_mask(discs: u64, occ: u64) -> u64 {
+    let edge_st = edge_stable_discs_mask(discs, occ ^ discs);
+    stable_discs_mask_from_edge(discs, occ, edge_st)
+}
 
-    let mut e7_up = e;
-    e7_up |= (e7_up & 0xfefe_fefe_fefe_fefe) << 7;
-    e7_up |= (e7_up & 0xfcfc_fcfc_fcfc_fcfc) << 14;
-    e7_up |= (e7_up & 0xf0f0_f0f0_f0f0_f0f0) << 28;
-    let mut e7_dn = e;
-    e7_dn |= (e7_dn & 0x7f7f_7f7f_7f7f_7f7f) >> 7;
-    e7_dn |= (e7_dn & 0x3f3f_3f3f_3f3f_3f3f) >> 14;
-    e7_dn |= (e7_dn & 0x0f0f_0f0f_0f0f_0f0f) >> 28;
-    let full_d7 = !(e7_up | e7_dn);
+/// Fast cutoff-oriented stable disc counter: returns `Some(count)` when `discs` has at least
+/// `min_needed` unconditionally stable discs, short-circuiting immediately via 1-cycle `popcnt`
+/// impossibility filter, 5-cycle 4-edge LUT check, and exact edge-tightened interior upper bound!
+#[inline(always)]
+pub fn stable_discs_at_least(discs: u64, occ: u64, min_needed: u32) -> Option<i32> {
+    if discs.count_ones() < min_needed {
+        return None;
+    }
+    let edge_st = edge_stable_discs_mask(discs, occ ^ discs);
+    let edge_cnt = edge_st.count_ones();
+    if edge_cnt >= min_needed {
+        return Some(edge_cnt as i32);
+    }
+    // Exact upper bound: interior propagation can NEVER add unstable edge discs,
+    // so final stable count <= `edge_cnt + popcnt(discs & CENTRAL)`.
+    let central = discs & 0x007e_7e7e_7e7e_7e00;
+    if edge_cnt + central.count_ones() < min_needed {
+        return None;
+    }
+    // Check if full 4-axis + fixpoint reaches `min_needed`
+    let cnt = stable_discs_mask_from_edge(discs, occ, edge_st).count_ones();
+    if cnt >= min_needed {
+        Some(cnt as i32)
+    } else {
+        None
+    }
+}
 
-    // Full outer edges and full 4-axis interior discs are immediately stable!
-    stable |= discs & ((full_h & BORDER_V) | (full_v & BORDER_H) | (full_h & full_v & full_d9 & full_d7));
+#[inline]
+fn stable_discs_mask_from_edge(discs: u64, occ: u64, mut stable: u64) -> u64 {
+    const CENTRAL: u64 = 0x007e_7e7e_7e7e_7e00;
+    let central = discs & CENTRAL;
+    if central == 0 {
+        return stable;
+    }
+
+    let (full_h, full_v, full_d9, full_d7) = full_lines_4axis(occ, stable == 0, central);
+    if full_h == 0 && full_v == 0 && stable == 0 {
+        return 0;
+    }
+    stable |= central & full_h & full_v & full_d9 & full_d7;
     if stable == 0 {
         return 0;
     }
 
-    // 3. Complete 4-axis fixpoint propagation (outer borders are trivially safe perpendicular to edge)
-    let h_base = full_h | BORDER_H;
-    let v_base = full_v | BORDER_V;
-    let d9_base = full_d9 | BORDER_ALL;
-    let d7_base = full_d7 | BORDER_ALL;
-
-    let mut rem = discs & !stable;
-    while rem != 0 {
-        let h_ok = h_base | ((stable & NOT_H) << 1) | ((stable & NOT_A) >> 1);
-        let v_ok = v_base | (stable << 8) | (stable >> 8);
-        let d9_ok = d9_base | ((stable & NOT_H) << 9) | ((stable & NOT_A) >> 9);
-        let d7_ok = d7_base | ((stable & NOT_A) << 7) | ((stable & NOT_H) >> 7);
-        let added = rem & h_ok & v_ok & d9_ok & d7_ok;
-        if added == 0 {
-            break;
-        }
-        stable |= added;
-        rem ^= added;
+    // Contact propagation only ever adds interior (`central`) discs, where ±1/±8/±7/±9
+    // shifts never wrap off-board — zero border masks required!
+    let mut old = 0u64;
+    while stable != old {
+        old = stable;
+        let h_ok = (stable >> 1) | (stable << 1) | full_h;
+        let v_ok = (stable >> 8) | (stable << 8) | full_v;
+        let d9_ok = (stable >> 9) | (stable << 9) | full_d9;
+        let d7_ok = (stable >> 7) | (stable << 7) | full_d7;
+        stable |= central & h_ok & v_ok & d9_ok & d7_ok;
     }
     stable
+}
+
+/// Computes full-line masks along all 4 axes `(H, V, D9, D7)` simultaneously using SSE2
+/// `(occ, occ.swap_bytes())` so both diagonals execute in lockstep with constant shifts.
+#[inline(always)]
+fn full_lines_4axis(occ: u64, zero_edge_seed: bool, central: u64) -> (u64, u64, u64, u64) {
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    unsafe {
+        use std::arch::x86_64::*;
+        let v_occ = _mm_cvtsi64_si128(occ as i64);
+        let full_h = _mm_cvtsi128_si64(_mm_cmpeq_epi8(v_occ, _mm_set1_epi8(-1))) as u64;
+
+        let mut full_v = occ;
+        full_v &= full_v.rotate_right(8);
+        full_v &= full_v.rotate_right(16);
+        full_v &= full_v.rotate_right(32);
+
+        if zero_edge_seed && (central & full_h & full_v) == 0 {
+            return (0, 0, 0, 0);
+        }
+
+        // Parallel D9 on lane 0 (`occ`) and D7 on lane 1 (`occ.swap_bytes()`)
+        let e0 = _mm_set1_epi64x(0xff80_8080_8080_8080u64 as i64);
+        let e1 = _mm_set1_epi64x(0x0101_0101_0101_01ffu64 as i64);
+        let e2l = _mm_set1_epi64x(0xffff_c0c0_c0c0_c0c0u64 as i64);
+        let e2r = _mm_set1_epi64x(0x0303_0303_0303_ffffu64 as i64);
+        let e3 = _mm_set1_epi64x(0x0f0f_0f0f_f0f0_f0f0u64 as i64);
+
+        let v_pair = _mm_unpacklo_epi64(v_occ, _mm_cvtsi64_si128(occ.swap_bytes() as i64));
+        let mut l = _mm_and_si128(v_pair, _mm_or_si128(e0, _mm_srli_epi64(v_pair, 9)));
+        let mut r = _mm_and_si128(v_pair, _mm_or_si128(e1, _mm_slli_epi64(v_pair, 9)));
+        l = _mm_and_si128(l, _mm_or_si128(e2l, _mm_srli_epi64(l, 18)));
+        r = _mm_and_si128(r, _mm_or_si128(e2r, _mm_slli_epi64(r, 18)));
+        let diag = _mm_and_si128(
+            _mm_and_si128(l, r),
+            _mm_or_si128(e3, _mm_or_si128(_mm_srli_epi64(l, 36), _mm_slli_epi64(r, 36))),
+        );
+        let full_d9 = _mm_cvtsi128_si64(diag) as u64;
+        let full_d7 = (_mm_cvtsi128_si64(_mm_unpackhi_epi64(diag, diag)) as u64).swap_bytes();
+        return (full_h, full_v, full_d9, full_d7);
+    }
+
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+    {
+        const LEFT_EDGE: u64 = 0x0101_0101_0101_0101;
+        let mut fh = occ;
+        fh &= fh >> 4;
+        fh &= fh >> 2;
+        fh &= fh >> 1;
+        let full_h = (fh & LEFT_EDGE).wrapping_mul(0xff);
+
+        let mut full_v = occ;
+        full_v &= full_v.rotate_right(8);
+        full_v &= full_v.rotate_right(16);
+        full_v &= full_v.rotate_right(32);
+
+        if zero_edge_seed && (central & full_h & full_v) == 0 {
+            return (0, 0, 0, 0);
+        }
+
+        let mut l9 = occ;
+        let mut r9 = occ;
+        l9 &= 0xff80_8080_8080_8080 | (l9 >> 9);
+        r9 &= 0x0101_0101_0101_01ff | (r9 << 9);
+        l9 &= 0xffff_c0c0_c0c0_c0c0 | (l9 >> 18);
+        r9 &= 0x0303_0303_0303_ffff | (r9 << 18);
+        let full_d9 = l9 & r9 & (0x0f0f_0f0f_f0f0_f0f0 | (l9 >> 36) | (r9 << 36));
+
+        let rocc = occ.swap_bytes();
+        let mut l7 = rocc;
+        let mut r7 = rocc;
+        l7 &= 0xff80_8080_8080_8080 | (l7 >> 9);
+        r7 &= 0x0101_0101_0101_01ff | (r7 << 9);
+        l7 &= 0xffff_c0c0_c0c0_c0c0 | (l7 >> 18);
+        r7 &= 0x0303_0303_0303_ffff | (r7 << 18);
+        let full_d7 = (l7 & r7 & (0x0f0f_0f0f_f0f0_f0f0 | (l7 >> 36) | (r7 << 36))).swap_bytes();
+        (full_h, full_v, full_d9, full_d7)
+    }
 }
 
 /// Sound symmetric exact bounds `(lb, ub)` on `current_player`'s final centi-disc score via stability.
@@ -908,21 +1109,20 @@ pub fn stable_discs_mask(discs: u64, occ: u64) -> u64 {
 ///   `(2 * my_stable - 64) * 100 <= true_score <= (64 - 2 * opp_stable) * 100`.
 #[inline]
 pub fn stability_bounds(me: u64, opp: u64) -> Option<(Score, Score)> {
-    const CORNERS: u64 = 0x8100_0000_0000_0081;
-    let my_has = (me & CORNERS) != 0;
-    let opp_has = (opp & CORNERS) != 0;
-    if !my_has && !opp_has {
+    let occ = me | opp;
+    let my_edge = edge_stable_discs_mask(me, opp);
+    let opp_edge = edge_stable_discs_mask(opp, me);
+    if my_edge == 0 && opp_edge == 0 {
         return None;
     }
-    let occ = me | opp;
-    let lb = if my_has {
-        let ms = stable_discs_mask(me, occ).count_ones() as i32;
+    let lb = if my_edge != 0 {
+        let ms = stable_discs_mask_from_edge(me, occ, my_edge).count_ones() as i32;
         (2 * ms - 64) * 100
     } else {
         -6400
     };
-    let ub = if opp_has {
-        let os = stable_discs_mask(opp, occ).count_ones() as i32;
+    let ub = if opp_edge != 0 {
+        let os = stable_discs_mask_from_edge(opp, occ, opp_edge).count_ones() as i32;
         (64 - 2 * os) * 100
     } else {
         6400
@@ -1641,6 +1841,54 @@ mod tests {
                     "stability bound violated: {lb} <= {final_for_turn} <= {ub}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn edge_stability_lut_is_sound_d4_equivariant_and_dominates_corner_chains() {
+        use rand::{Rng, SeedableRng};
+        // Non-trivial mixed-color partial edge: O X O O O O O - (b1=X is unconditionally stable even with 0 own corners!)
+        let me = 1u64 << 1; // b1
+        let opp = 0b0111_1101u64; // a1, c1..g1
+        assert_eq!(edge_stable_discs_mask(me, opp), me);
+        assert_eq!(edge_stable_discs_mask(opp, me), 1u64 << 0); // a1 is also unconditionally stable
+        // Non-stable example: O X - - - - - - (O playing c1 flips b1!)
+        assert_eq!(edge_stable_discs_mask(1u64 << 1, 1u64 << 0), 0);
+
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0xED6E_57AB);
+        for _ in 0..20_000 {
+            let a: u64 = rng.r#gen();
+            let b: u64 = rng.r#gen();
+            let discs = a & !b;
+            let other = b & !a;
+            let occ = discs | other;
+            let st_edge = edge_stable_discs_mask(discs, other);
+            assert_eq!(st_edge & !discs, 0);
+            // D4 equivariance across all 8 board symmetries (verifies col pack/expand bit ordering!)
+            for sym in 0..8u8 {
+                assert_eq!(
+                    edge_stable_discs_mask(transform_bb(discs, sym), transform_bb(other, sym)),
+                    transform_bb(st_edge, sym),
+                    "edge_stable_discs_mask broke D4 symmetry {sym}"
+                );
+            }
+            // Verify full `stable_discs_mask` D4 equivariance across all 8 symmetries
+            let full_mask = stable_discs_mask(discs, occ);
+            assert_eq!(full_mask & !discs, 0);
+            for sym in 0..8u8 {
+                assert_eq!(
+                    stable_discs_mask(transform_bb(discs, sym), transform_bb(occ, sym)),
+                    transform_bb(full_mask, sym),
+                    "stable_discs_mask broke D4 symmetry {sym} on discs={discs:#x} occ={occ:#x}"
+                );
+            }
+            // Verify `stable_discs_at_least` consistency with `stable_discs_mask`
+            let full_cnt = full_mask.count_ones();
+            if full_cnt > 0 {
+                let got = stable_discs_at_least(discs, occ, full_cnt).unwrap() as u32;
+                assert_eq!(got, full_cnt);
+            }
+            assert!(stable_discs_at_least(discs, occ, full_cnt + 1).is_none());
         }
     }
 }

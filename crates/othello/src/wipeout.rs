@@ -5,7 +5,10 @@
 //! opt-in OR/AND proof probe that emits an independently replayable strategy certificate.
 //! The evaluator is used solely for move ordering and never supplies a score bound.
 
-use crate::{Move, OthelloState, PatternEval, Side};
+use crate::{
+    HeuristicEval, Move, OthelloState, PatternEval, Side, corner_stability, odd_quadrant_mask,
+    potential_mobility, weighted_mobility,
+};
 use gamecore::Evaluator;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
@@ -27,6 +30,42 @@ struct Solver<'a> {
     nodes: u64,
     slice_limit: u64,
     attacker: Side,
+}
+
+/// Opt-in attacker-OR ordering only. This is a cost hint, not a bound: every legal
+/// edge remains eligible. The defender's original order and root schedule stay unchanged.
+#[cold]
+#[inline(never)]
+fn ranked_attacker_children(
+    eval: &PatternEval,
+    s: &OthelloState,
+    mut mask: u64,
+) -> Vec<(i32, Move, OthelloState)> {
+    let empty = !(s.black | s.white);
+    let odd = odd_quadrant_mask(empty);
+    let use_pattern = empty.count_ones() >= 16;
+    let mut moves = Vec::new();
+    while mask != 0 {
+        let mv = Move(mask.trailing_zeros() as u8);
+        mask &= mask - 1;
+        let next = s.apply_move(mv);
+        // A placement hands the move to the other player; passes are handled by the caller.
+        let (reply, mover) = next.me_opp();
+        let pattern = if use_pattern {
+            -2 * eval.evaluate_endgame_order_fast(reply, mover, next.ply())
+        } else {
+            0
+        };
+        let key = -32768 * weighted_mobility(reply, mover)
+            + 2048 * corner_stability(mover)
+            - 32 * potential_mobility(reply, mover)
+            + 128 * ((odd >> mv.square()) & 1) as i32
+            + pattern
+            + HeuristicEval.move_order_hint(s, mv);
+        moves.push((-key, mv, next));
+    }
+    moves.sort_by_key(|x| x.0);
+    moves
 }
 
 impl Solver<'_> {
@@ -64,17 +103,22 @@ impl Solver<'_> {
         if !is_attacker && (mask & CORNERS) != 0 {
             return Outcome::No;
         }
-        let mut moves = Vec::new();
-        while mask != 0 {
-            let mv = Move(mask.trailing_zeros() as u8);
-            mask &= mask - 1;
-            let nxt = s.apply_move(mv);
-            let key = self
-                .eval
-                .order_move_score(&s, mv, &nxt, s.empty_count() as u8);
-            moves.push((-key, mv, nxt));
-        }
-        moves.sort_by_key(|x| x.0);
+        let moves = if is_attacker {
+            ranked_attacker_children(self.eval, &s, mask)
+        } else {
+            let mut moves = Vec::new();
+            while mask != 0 {
+                let mv = Move(mask.trailing_zeros() as u8);
+                mask &= mask - 1;
+                let nxt = s.apply_move(mv);
+                let key = self
+                    .eval
+                    .order_move_score(&s, mv, &nxt, s.empty_count() as u8);
+                moves.push((-key, mv, nxt));
+            }
+            moves.sort_by_key(|x| x.0);
+            moves
+        };
 
         let mut unsure = false;
         for (_, mv, nxt) in moves {
@@ -319,6 +363,21 @@ mod tests {
             black: nb,
             white: nw,
             turn: s.turn,
+        }
+    }
+
+    #[test]
+    fn attacker_only_order_replays_two_disclosed_cap_controls() {
+        // Public FFO #59 and historical reachable N17. These are regressions, not a blind cohort.
+        let weights = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../weights/pattern.bin");
+        let ev = crate::decode_pattern(&std::fs::read(weights).unwrap()).unwrap();
+        for (s, cap) in [
+            (OthelloState { black: 0x8ccc_f080_0000_0000, white: 0x2030_0f7c_7c80_0000, turn: Side::Black }, 8192),
+            (OthelloState { black: 0x0000_1020_4000_0000, white: 0x2032_241c_38f8_0800, turn: Side::White }, 536),
+        ] {
+            let (p, visits) = prove(&s, &ev, cap);
+            assert!((1..=cap).contains(&visits));
+            verify_proof_independent(s, &p.expect("expected a complete bounded strategy"));
         }
     }
 

@@ -1198,7 +1198,7 @@ impl<G: Game> AlphaBetaEngine<G> {
                                 self.negamax(&next, depth - 1, alpha, alpha + 1, 1, eval)
                             };
                             let ps = sign * probe_s;
-                            let (score, child_exact) = if !self.aborted && ps > alpha {
+                            let (score, child_exact) = if !self.aborted && ps > alpha && ps < beta {
                                 let (full_s, full_ex) = if sign == -1 {
                                     self.negamax(&next, depth - 1, -beta, -alpha, 1, eval)
                                 } else {
@@ -2295,7 +2295,9 @@ impl<G: Game> AlphaBetaEngine<G> {
                     };
                     self.in_ordering = true;
                     let saved_mpc = self.use_mpc;
+                    let saved_ex = self.exact_solve_pass;
                     self.use_mpc = false;
+                    self.exact_solve_pass = false;
                     let lo_w = (alpha - 1000).max(-G::MAX_SCORE);
                     let hi_w = (alpha + 1000).min(G::MAX_SCORE);
                     let (ss, _) = if sign == -1 {
@@ -2304,6 +2306,7 @@ impl<G: Game> AlphaBetaEngine<G> {
                         self.negamax(&nxt, sort_d, lo_w, hi_w, ply + 1, eval)
                     };
                     self.use_mpc = saved_mpc;
+                    self.exact_solve_pass = saved_ex;
                     self.in_ordering = false;
                     if self.aborted {
                         return (0, false);

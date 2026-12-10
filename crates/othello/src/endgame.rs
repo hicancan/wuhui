@@ -10,13 +10,16 @@
 //!   eliminates `LocalTt` capacity thrashing, and shares exact bounds across all YBWC threads!).
 
 use crate::board::{
-    Move, Othello, Side, count_last_flip, final_score_centi, flips_bb, hash_planes,
-    legal_moves_bb, odd_quadrant_mask, stable_discs_mask,
+    Move, Othello, Side, count_last_flip, final_score_centi, flips_bb, flips_bb_legal, hash_planes,
+    legal_moves_bb, odd_quadrant_mask, stable_discs_at_least, stable_discs_mask,
 };
+use crate::pattern::{EndOrderEval, Eo16Vec, eo16_apply_move, extract_eo16_features};
 use gamecore::{Bound, Certainty, SCORE_INF, SEL_EXACT, Score, TranspositionTable};
 use std::cell::RefCell;
 
 const GLOBAL_TT_MIN_E: u32 = 10;
+const EO_MIN_E: u32 = 14;
+const CENTER16_MASK: u64 = 0x0000_3c3c_3c3c_0000;
 
 const CORNERS: u64 = 0x8100_0000_0000_0081;
 const NOT_A: u64 = 0xfefe_fefe_fefe_fefe;
@@ -118,24 +121,8 @@ pub fn corner_stability(discs: u64) -> i32 {
     s.count_ones() as i32
 }
 
-const FULL_EDGES_CHECK: [u64; 4] = [
-    0x0000_0000_0000_00ff,
-    0xff00_0000_0000_0000,
-    0x0101_0101_0101_0101,
-    0x8080_8080_8080_8080,
-];
-
-#[inline(always)]
-fn may_have_stable(discs: u64, occ: u64) -> bool {
-    (discs & CORNERS) != 0
-        || ((occ & FULL_EDGES_CHECK[0]) == FULL_EDGES_CHECK[0] && (discs & FULL_EDGES_CHECK[0]) != 0)
-        || ((occ & FULL_EDGES_CHECK[1]) == FULL_EDGES_CHECK[1] && (discs & FULL_EDGES_CHECK[1]) != 0)
-        || ((occ & FULL_EDGES_CHECK[2]) == FULL_EDGES_CHECK[2] && (discs & FULL_EDGES_CHECK[2]) != 0)
-        || ((occ & FULL_EDGES_CHECK[3]) == FULL_EDGES_CHECK[3] && (discs & FULL_EDGES_CHECK[3]) != 0)
-}
-
 /// Window-aware exact stability bounds in centi-discs (`gamecore` Evaluator hook).
-/// Skips expensive `stable_discs_mask` calls whenever the window cannot possibly cut.
+/// Skips expensive interior propagation via 1-cycle `popcnt` and 8-cycle 4-edge LUT short-circuit!
 #[inline]
 pub fn stability_bounds_windowed(
     me: u64,
@@ -146,8 +133,24 @@ pub fn stability_bounds_windowed(
     let occ = me | opp;
     let empties = (!occ).count_ones() as usize;
     let thr = SC_THRESHOLD[empties] * 100;
-    let check_ub = alpha_centi >= thr && may_have_stable(opp, occ);
-    let check_lb = beta_centi <= -thr && may_have_stable(me, occ);
+    let is_nws = beta_centi <= alpha_centi + 100;
+    if is_nws {
+        if alpha_centi >= thr {
+            let min_os = ((6400 - alpha_centi + 199).max(0) / 200) as u32;
+            if let Some(os) = stable_discs_at_least(opp, occ, min_os) {
+                return Some((-6400, (64 - 2 * os) * 100));
+            }
+        }
+        if beta_centi <= -thr {
+            let min_ms = ((6400 + beta_centi + 199).max(0) / 200) as u32;
+            if let Some(ms) = stable_discs_at_least(me, occ, min_ms) {
+                return Some(((2 * ms - 64) * 100, 6400));
+            }
+        }
+        return None;
+    }
+    let check_ub = alpha_centi >= thr;
+    let check_lb = beta_centi <= -thr;
     if !check_ub && !check_lb {
         return None;
     }
@@ -182,29 +185,33 @@ fn final_score_disc(me: u64, opp: u64) -> i32 {
 }
 
 /// Fast NWS stability cutoff (`beta = alpha + 1`) in integer discs.
+/// Checks `opp`'s stability (`alpha >= thr`, the side that just moved and gained stable discs),
+/// plus `me`'s stability ONLY in the thin threshold band `[thr[e], thr[e+1])` where `me` was not
+/// already checked as `opp` at the parent ply!
 #[inline(always)]
 fn sc_cutoff_nws(me: u64, opp: u64, empties: usize, alpha: i32) -> Option<i32> {
     let thr = SC_THRESHOLD[empties];
     let occ = me | opp;
-    if alpha >= thr && may_have_stable(opp, occ) {
-        let ub = 64 - 2 * (stable_discs_mask(opp, occ).count_ones() as i32);
-        if ub <= alpha {
-            return Some(ub);
+    if alpha >= thr {
+        let min_os = ((65 - alpha).max(0) as u32) >> 1;
+        if let Some(os) = stable_discs_at_least(opp, occ, min_os) {
+            return Some(64 - 2 * os);
         }
     }
-    if alpha + 1 <= -thr && may_have_stable(me, occ) {
-        let lb = 2 * (stable_discs_mask(me, occ).count_ones() as i32) - 64;
-        if lb > alpha {
-            return Some(lb);
+    let neg_beta = -(alpha + 1);
+    if neg_beta >= thr && neg_beta < SC_THRESHOLD[empties + 1] {
+        let min_ms = ((66 + alpha).max(0) as u32) >> 1;
+        if let Some(ms) = stable_discs_at_least(me, occ, min_ms) {
+            return Some(2 * ms - 64);
         }
     }
     None
 }
 
 /// 1-empty NWS solver with 14-cycle `count_last_flip` + lazy pass-skip!
+/// Callers count entering this 1-empty node; only a pass-to-opponent leaf adds +1 node here.
 #[inline(always)]
 fn solve_1_nws(me: u64, opp: u64, alpha: i32, sq: u8, nodes: &mut u64) -> i32 {
-    *nodes += 1;
     let my_cnt = me.count_ones() as i32;
     let f = count_last_flip(me, sq);
     if f > 0 {
@@ -443,7 +450,10 @@ fn solve_shallow_nws(
 ) -> i32 {
     match empties {
         0 => return final_score_disc(me, opp),
-        1 => return solve_1_nws(me, opp, alpha, empty.trailing_zeros() as u8, nodes),
+        1 => {
+            *nodes += 1;
+            return solve_1_nws(me, opp, alpha, empty.trailing_zeros() as u8, nodes);
+        }
         2 => {
             let sq1 = empty.trailing_zeros() as u8;
             let sq2 = (empty & (empty - 1)).trailing_zeros() as u8;
@@ -655,8 +665,8 @@ struct ScoredEndMove {
     score: i32,
 }
 
-/// 7..12 empty NWS solver with 2-way 64B-aligned L2 hash, `tt_move`-first cutoff before sibling
-/// scoring, child ETC + proven-loser skipping (`e >= 9`), and fastest-first weighted-mobility ordering.
+/// 7..9 empty NWS solver with 2-way 64B-aligned L2 hash, `tt_move`-first cutoff before sibling
+/// scoring, and fastest-first weighted-mobility ordering.
 fn solve_local_nws(
     me: u64,
     opp: u64,
@@ -755,7 +765,7 @@ fn solve_local_nws(
     while rem != 0 {
         let sq = rem.trailing_zeros() as u8;
         rem &= rem - 1;
-        let f = flips_bb(me, opp, sq);
+        let f = flips_bb_legal(me, opp, sq);
         if f == opp {
             return 64;
         }
@@ -953,7 +963,7 @@ fn solve_local_pvs(
     while rem != 0 {
         let sq = rem.trailing_zeros() as u8;
         rem &= rem - 1;
-        let f = flips_bb(me, opp, sq);
+        let f = flips_bb_legal(me, opp, sq);
         if f == opp {
             return 64;
         }
@@ -1037,8 +1047,9 @@ fn solve_local_pvs(
 /// Zero-allocation bitboard exact NWS solver (`empties >= GLOBAL_TT_MIN_E`) directly backed by the
 /// shared 4-way lock-free `TranspositionTable<Othello>`.
 ///
-/// Bridges midgame/MPC TT hints (`move0/move1`), child ETC + proven-loser pruning, instant terminal
-/// recognition, and cross-thread YBWC exact-bound sharing at full bitboard speed!
+/// Bridges midgame/MPC TT hints (`move0/move1`), child ETC + proven-loser pruning, post-ETC `tt_m0`
+/// fast-path before sibling scoring, value-guided fastest-first ordering (`e >= 12`), instant
+/// terminal recognition, and cross-thread YBWC exact-bound sharing at full bitboard speed!
 #[allow(clippy::too_many_arguments)]
 fn solve_global_nws(
     me: u64,
@@ -1053,6 +1064,9 @@ fn solve_global_nws(
     should_stop: &mut dyn FnMut(u64) -> bool,
     local_tt: &mut LocalTt,
     global_tt: &TranspositionTable<Othello>,
+    order_eval: Option<&crate::pattern::PatternEval>,
+    eo: Option<&EndOrderEval>,
+    eo_in: Option<(&Eo16Vec, i32)>,
 ) -> i32 {
     if empties < GLOBAL_TT_MIN_E {
         return solve_local_nws(me, opp, empty, empties, alpha, passed, nodes, local_tt);
@@ -1067,6 +1081,7 @@ fn solve_global_nws(
 
     let moves_bb = legal_moves_bb(me, opp);
     let beta = alpha + 1;
+    let is_black = matches!(turn, Side::Black);
 
     if moves_bb == 0 {
         if passed {
@@ -1086,17 +1101,43 @@ fn solve_global_nws(
             should_stop,
             local_tt,
             global_tt,
+            order_eval,
+            eo,
+            eo_in,
         );
     }
 
     // Single legal move: skip TT & ordering completely!
     if (moves_bb & (moves_bb - 1)) == 0 {
         let sq = moves_bb.trailing_zeros() as u8;
-        let f = flips_bb(me, opp, sq);
+        let f = flips_bb_legal(me, opp, sq);
         if f == opp {
             return 64;
         }
         *nodes += 1;
+        if empties > EO_MIN_E
+            && let (Some(eoe), Some((ev, esum))) = (eo, eo_in)
+        {
+            let nv = eo16_apply_move(*ev, is_black, sq, f);
+            let nsum = eoe.diff_sum(esum, ev, &nv);
+            return -solve_global_nws(
+                opp ^ f,
+                me | (1u64 << sq) | f,
+                empty ^ (1u64 << sq),
+                empties - 1,
+                turn.opp(),
+                -beta,
+                false,
+                nodes,
+                aborted,
+                should_stop,
+                local_tt,
+                global_tt,
+                order_eval,
+                eo,
+                Some((&nv, nsum)),
+            );
+        }
         return -solve_global_nws(
             opp ^ f,
             me | (1u64 << sq) | f,
@@ -1110,6 +1151,9 @@ fn solve_global_nws(
             should_stop,
             local_tt,
             global_tt,
+            order_eval,
+            eo,
+            None,
         );
     }
 
@@ -1144,7 +1188,7 @@ fn solve_global_nws(
     // Fast path (`e <= 12`): try `tt_m0` BEFORE probing/scoring siblings to skip ~75% of ETC probes!
     let pre_etc = empties >= 13;
     if !pre_etc && tt_m0 < 64 && ((moves_bb >> tt_m0) & 1) != 0 {
-        let f = flips_bb(me, opp, tt_m0);
+        let f = flips_bb_legal(me, opp, tt_m0);
         if f == opp {
             global_tt.store(
                 key,
@@ -1159,20 +1203,47 @@ fn solve_global_nws(
             return 64;
         }
         *nodes += 1;
-        let sc = -solve_global_nws(
-            opp ^ f,
-            me | (1u64 << tt_m0) | f,
-            empty ^ (1u64 << tt_m0),
-            empties - 1,
-            turn.opp(),
-            -beta,
-            false,
-            nodes,
-            aborted,
-            should_stop,
-            local_tt,
-            global_tt,
-        );
+        let sc = -if empties > EO_MIN_E
+            && let (Some(eoe), Some((ev, esum))) = (eo, eo_in)
+        {
+            let nv = eo16_apply_move(*ev, is_black, tt_m0, f);
+            let nsum = eoe.diff_sum(esum, ev, &nv);
+            solve_global_nws(
+                opp ^ f,
+                me | (1u64 << tt_m0) | f,
+                empty ^ (1u64 << tt_m0),
+                empties - 1,
+                turn.opp(),
+                -beta,
+                false,
+                nodes,
+                aborted,
+                should_stop,
+                local_tt,
+                global_tt,
+                order_eval,
+                eo,
+                Some((&nv, nsum)),
+            )
+        } else {
+            solve_global_nws(
+                opp ^ f,
+                me | (1u64 << tt_m0) | f,
+                empty ^ (1u64 << tt_m0),
+                empties - 1,
+                turn.opp(),
+                -beta,
+                false,
+                nodes,
+                aborted,
+                should_stop,
+                local_tt,
+                global_tt,
+                order_eval,
+                eo,
+                None,
+            )
+        };
         if *aborted {
             return 0;
         }
@@ -1195,25 +1266,24 @@ fn solve_global_nws(
         rem &= !(1u64 << tt_m0);
     }
 
-    // Child ETC (`e >= 12`) + MLP batch prefetch + proven-loser skipping + instant terminal + fastest-first ordering
-    let odd_mask = odd_quadrant_mask(empty);
+    // Pass 1: generate legal children & issue parallel L3/DRAM prefetches for all child TT keys!
     let do_etc = empties >= 12;
     let n_turn = turn.opp();
 
+    // Compact 24-byte raw child (reconstructs n_me/n_opp in 2 ALU cycles to keep stack frame < 2 KiB!).
     #[derive(Clone, Copy)]
     struct RawChild {
-        sq: u8,
         flipped: u64,
-        n_me: u64,
-        n_opp: u64,
         key: u64,
+        tt_bonus: i32,
+        sq: u8,
     }
     let mut raw = [std::mem::MaybeUninit::<RawChild>::uninit(); 32];
     let mut n_raw = 0usize;
     while rem != 0 {
         let sq = rem.trailing_zeros() as u8;
         rem &= rem - 1;
-        let f = flips_bb(me, opp, sq);
+        let f = flips_bb_legal(me, opp, sq);
         if f == opp {
             global_tt.store(
                 key,
@@ -1227,36 +1297,28 @@ fn solve_global_nws(
             );
             return 64;
         }
-        let n_me = opp ^ f;
-        let n_opp = me | (1u64 << sq) | f;
         let ckey = if do_etc {
-            let k = hash_planes(n_me, n_opp, n_turn);
+            let k = hash_planes(opp ^ f, me | (1u64 << sq) | f, n_turn);
             global_tt.prefetch(k);
             k
         } else {
             0
         };
         raw[n_raw].write(RawChild {
-            sq,
             flipped: f,
-            n_me,
-            n_opp,
             key: ckey,
+            tt_bonus: 0,
+            sq,
         });
         n_raw += 1;
     }
 
-    let mut list = [std::mem::MaybeUninit::<ScoredEndMove>::uninit(); 32];
-    let mut n_moves = 0usize;
-
+    // Pass 2A: Child ETC & proven-loser filtering BEFORE scoring any sibling!
+    let mut live_n = 0usize;
+    let mut m0_live_idx: Option<usize> = None;
+    let min_hint_d = (empties as u8).saturating_sub(5);
     for idx in 0..n_raw {
-        let c = unsafe { raw[idx].assume_init() };
-        let sq = c.sq;
-        let f = c.flipped;
-        let n_me = c.n_me;
-        let n_opp = c.n_opp;
-        let mut child_tt_bonus: i32 = 0;
-
+        let mut c = unsafe { raw[idx].assume_init() };
         if do_etc && let Some(ce) = global_tt.probe(c.key) {
             if ce.certainty == Certainty::Exact {
                 if ce.upper < SCORE_INF && -ce.upper >= beta_c {
@@ -1264,7 +1326,7 @@ fn solve_global_nws(
                     let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
                     global_tt.store(
                         key,
-                        Some(Move(sq)),
+                        Some(Move(c.sq)),
                         ret * 100,
                         empties as u8,
                         Bound::Lower,
@@ -1278,20 +1340,222 @@ fn solve_global_nws(
                     let ub = (-ce.lower + 99).div_euclid(100).max(-64);
                     if ub > best {
                         best = ub;
-                        best_sq = sq;
+                        best_sq = c.sq;
                     }
                     continue;
                 }
             }
-            // Proof-tree `p_i / c_i` ordering bonus from child TT bounds (cheaper predicted cuts first)
-            let pred_cut = ce.upper < SCORE_INF && -ce.upper >= beta_c;
-            let pred_fail_low = ce.lower > -SCORE_INF && -ce.lower < beta_c;
-            if pred_cut {
-                child_tt_bonus = 2_000_000 + (32 - ce.cost.min(32) as i32) * 8192;
-            } else if pred_fail_low {
-                child_tt_bonus = -1_500_000;
+            if ce.certainty == Certainty::Exact || (ce.depth >= min_hint_d && ce.selectivity >= 1) {
+                let pred_cut = ce.upper < SCORE_INF && -ce.upper >= beta_c;
+                let pred_fail_low = ce.lower > -SCORE_INF && -ce.lower < beta_c;
+                let child_est = if ce.lower == ce.upper {
+                    ce.lower
+                } else if pred_cut {
+                    ce.upper
+                } else if ce.lower > -SCORE_INF {
+                    ce.lower
+                } else {
+                    ce.upper
+                };
+                let child_val = -child_est;
+                if pred_cut {
+                    c.tt_bonus = 2_000_000 + (32 - ce.cost.min(32) as i32) * 8192 + child_val * 16;
+                } else if pred_fail_low {
+                    c.tt_bonus = -1_500_000 + child_val * 8;
+                }
             }
         }
+        if pre_etc && c.sq == tt_m0 {
+            m0_live_idx = Some(live_n);
+        }
+        raw[live_n].write(c);
+        live_n += 1;
+    }
+
+    // Post-ETC `tt_m0` fast-path for `e >= 13`: try `tt_m0` BEFORE computing mobility/pattern eval on siblings!
+    if let Some(pos) = m0_live_idx {
+        let c0 = unsafe { raw[pos].assume_init() };
+        live_n -= 1;
+        if pos < live_n {
+            raw[pos].write(unsafe { raw[live_n].assume_init() });
+        }
+        let c0_me = opp ^ c0.flipped;
+        let c0_opp = me | (1u64 << c0.sq) | c0.flipped;
+        *nodes += 1;
+        let sc = -if empties > EO_MIN_E
+            && let (Some(eoe), Some((ev, esum))) = (eo, eo_in)
+        {
+            let nv = eo16_apply_move(*ev, is_black, c0.sq, c0.flipped);
+            let nsum = eoe.diff_sum(esum, ev, &nv);
+            solve_global_nws(
+                c0_me,
+                c0_opp,
+                empty ^ (1u64 << c0.sq),
+                empties - 1,
+                n_turn,
+                -beta,
+                false,
+                nodes,
+                aborted,
+                should_stop,
+                local_tt,
+                global_tt,
+                order_eval,
+                eo,
+                Some((&nv, nsum)),
+            )
+        } else {
+            solve_global_nws(
+                c0_me,
+                c0_opp,
+                empty ^ (1u64 << c0.sq),
+                empties - 1,
+                n_turn,
+                -beta,
+                false,
+                nodes,
+                aborted,
+                should_stop,
+                local_tt,
+                global_tt,
+                order_eval,
+                eo,
+                None,
+            )
+        };
+        if *aborted {
+            return 0;
+        }
+        if sc > best {
+            best = sc;
+            best_sq = c0.sq;
+            if best >= beta {
+                let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
+                global_tt.store(
+                    key,
+                    Some(Move(c0.sq)),
+                    best * 100,
+                    empties as u8,
+                    Bound::Lower,
+                    Certainty::Exact,
+                    SEL_EXACT,
+                    cost,
+                );
+                return best;
+            }
+        }
+    }
+
+    // Pass 2B: Instant terminal check + LAZY L2 incremental EndOrderEval (`e >= EO_MIN_E`) or fallback (`e >= 14`)
+    if live_n == 1 {
+        let c = unsafe { raw[0].assume_init() };
+        let c_me = opp ^ c.flipped;
+        let c_opp = me | (1u64 << c.sq) | c.flipped;
+        *nodes += 1;
+        let sc = -if empties > EO_MIN_E
+            && let (Some(eoe), Some((ev, esum))) = (eo, eo_in)
+        {
+            let nv = eo16_apply_move(*ev, is_black, c.sq, c.flipped);
+            let nsum = eoe.diff_sum(esum, ev, &nv);
+            solve_global_nws(
+                c_me,
+                c_opp,
+                empty ^ (1u64 << c.sq),
+                empties - 1,
+                n_turn,
+                -beta,
+                false,
+                nodes,
+                aborted,
+                should_stop,
+                local_tt,
+                global_tt,
+                order_eval,
+                eo,
+                Some((&nv, nsum)),
+            )
+        } else {
+            solve_global_nws(
+                c_me,
+                c_opp,
+                empty ^ (1u64 << c.sq),
+                empties - 1,
+                n_turn,
+                -beta,
+                false,
+                nodes,
+                aborted,
+                should_stop,
+                local_tt,
+                global_tt,
+                order_eval,
+                eo,
+                None,
+            )
+        };
+        if *aborted {
+            return 0;
+        }
+        if sc > best {
+            best = sc;
+            best_sq = c.sq;
+        }
+        let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
+        let (bound, store_mv) = if best >= beta {
+            (Bound::Lower, Some(Move(best_sq)))
+        } else {
+            (Bound::Upper, None)
+        };
+        global_tt.store(
+            key,
+            store_mv,
+            best * 100,
+            empties as u8,
+            bound,
+            Certainty::Exact,
+            SEL_EXACT,
+            cost,
+        );
+        return best;
+    }
+
+    let odd_mask = odd_quadrant_mask(empty);
+    let use_eo = empties >= EO_MIN_E && eo.is_some();
+    let keep_eo_child = empties > EO_MIN_E && eo.is_some();
+    let use_val_order = !use_eo && empties >= 14 && order_eval.is_some();
+    let child_ply = 60u16.saturating_sub(empties.saturating_sub(1) as u16);
+
+    // Lazily materialize `(eo_v, eo_sum)` ONLY here (live_n >= 2, past TT/SC/ETC/tt_m0 cutoffs!).
+    let mut lazy_v = Eo16Vec::default();
+    let (eo_v, eo_sum) = if use_eo {
+        if let Some((ev, esum)) = eo_in {
+            (ev, esum)
+        } else {
+            let eoe = eo.unwrap();
+            let (b, w) = if is_black { (me, opp) } else { (opp, me) };
+            lazy_v = extract_eo16_features(b, w);
+            (&lazy_v, eoe.full_sum(&lazy_v))
+        }
+    } else {
+        (&lazy_v, 0)
+    };
+
+    #[derive(Clone, Copy)]
+    struct ScoredGlobalMove {
+        flipped: u64,
+        score: i32,
+        eo_sum: i32,
+        sq: u8,
+    }
+    let mut list = [std::mem::MaybeUninit::<ScoredGlobalMove>::uninit(); 32];
+    let mut n_moves = 0usize;
+
+    for idx in 0..live_n {
+        let c = unsafe { raw[idx].assume_init() };
+        let sq = c.sq;
+        let f = c.flipped;
+        let n_me = opp ^ f;
+        let n_opp = me | (1u64 << sq) | f;
 
         let opp_moves = legal_moves_bb(n_me, n_opp);
         if opp_moves == 0 && legal_moves_bb(n_opp, n_me) == 0 {
@@ -1317,26 +1581,69 @@ fn solve_global_nws(
             continue;
         }
 
-        let sc = if sq == tt_m0 {
-            1 << 29
-        } else if sq == tt_m1 {
+        let mut csum = eo_sum;
+        let sc = if sq == tt_m1 {
+            if keep_eo_child {
+                let eoe = eo.unwrap();
+                let nv = eo16_apply_move(*eo_v, is_black, sq, f);
+                csum = eoe.diff_sum(eo_sum, eo_v, &nv);
+            }
             1 << 28
+        } else if use_eo {
+            let eoe = eo.unwrap();
+            let nv = eo16_apply_move(*eo_v, is_black, sq, f);
+            csum = eoe.diff_sum(eo_sum, eo_v, &nv);
+            let dd = (n_opp.count_ones() as i32) - (n_me.count_ones() as i32);
+            let c16 = ((n_opp & CENTER16_MASK).count_ones() as i32)
+                - ((n_me & CENTER16_MASK).count_ones() as i32);
+            let pat = (if is_black { csum } else { -csum }) + eoe.w_dd * dd + eoe.w_c16 * c16;
+            let opp_mob = (opp_moves.count_ones() + (opp_moves & CORNERS).count_ones()) as i32;
+            let pot_mob = potential_mobility(n_me, n_opp);
+            let c_stab = corner_stability(n_opp);
+            let par = if ((odd_mask >> sq) & 1) != 0 { 128 } else { 0 };
+            let mob_w = if empties >= 14 { 420 } else { 580 };
+            c.tt_bonus
+                + pat
+                + (36 - opp_mob) * mob_w
+                + c_stab * 120
+                + (36 - pot_mob) * 20
+                + par
+                + SQ_PRIORITY[sq as usize] * 8
+        } else if use_val_order {
+            let pe = order_eval.unwrap();
+            let opp_mob = (opp_moves.count_ones() + (opp_moves & CORNERS).count_ones()) as i32;
+            let pot_mob = potential_mobility(n_me, n_opp);
+            let c_stab = corner_stability(n_opp);
+            let par = if ((odd_mask >> sq) & 1) != 0 { 128 } else { 0 };
+            let pat = if opp_moves == 0 {
+                pe.evaluate_endgame_order_fast(n_opp, n_me, child_ply)
+            } else {
+                -pe.evaluate_endgame_order_fast(n_me, n_opp, child_ply)
+            };
+            c.tt_bonus
+                + pat
+                + (36 - opp_mob) * 450
+                + c_stab * 120
+                + (36 - pot_mob) * 20
+                + par
+                + SQ_PRIORITY[sq as usize] * 8
         } else {
             let opp_mob = (opp_moves.count_ones() + (opp_moves & CORNERS).count_ones()) as i32;
             let pot_mob = potential_mobility(n_me, n_opp);
             let c_stab = corner_stability(n_opp);
             let par = if ((odd_mask >> sq) & 1) != 0 { 16 } else { 0 };
-            child_tt_bonus
+            c.tt_bonus
                 + (36 - opp_mob) * 32768
                 + c_stab * 2048
                 + (36 - pot_mob) * 32
                 + par
                 + SQ_PRIORITY[sq as usize]
         };
-        list[n_moves].write(ScoredEndMove {
-            sq,
+        list[n_moves].write(ScoredGlobalMove {
             flipped: f,
             score: sc,
+            eo_sum: csum,
+            sq,
         });
         n_moves += 1;
     }
@@ -1356,20 +1663,44 @@ fn solve_global_nws(
         }
         let mv = unsafe { list[i].assume_init() };
         *nodes += 1;
-        let sc = -solve_global_nws(
-            opp ^ mv.flipped,
-            me | (1u64 << mv.sq) | mv.flipped,
-            empty ^ (1u64 << mv.sq),
-            empties - 1,
-            n_turn,
-            -beta,
-            false,
-            nodes,
-            aborted,
-            should_stop,
-            local_tt,
-            global_tt,
-        );
+        let sc = -if keep_eo_child {
+            let nv = eo16_apply_move(*eo_v, is_black, mv.sq, mv.flipped);
+            solve_global_nws(
+                opp ^ mv.flipped,
+                me | (1u64 << mv.sq) | mv.flipped,
+                empty ^ (1u64 << mv.sq),
+                empties - 1,
+                n_turn,
+                -beta,
+                false,
+                nodes,
+                aborted,
+                should_stop,
+                local_tt,
+                global_tt,
+                order_eval,
+                eo,
+                Some((&nv, mv.eo_sum)),
+            )
+        } else {
+            solve_global_nws(
+                opp ^ mv.flipped,
+                me | (1u64 << mv.sq) | mv.flipped,
+                empty ^ (1u64 << mv.sq),
+                empties - 1,
+                n_turn,
+                -beta,
+                false,
+                nodes,
+                aborted,
+                should_stop,
+                local_tt,
+                global_tt,
+                order_eval,
+                eo,
+                None,
+            )
+        };
         if *aborted {
             return 0;
         }
@@ -1425,11 +1756,13 @@ fn solve_global_pvs(
     should_stop: &mut dyn FnMut(u64) -> bool,
     local_tt: &mut LocalTt,
     global_tt: &TranspositionTable<Othello>,
+    order_eval: Option<&crate::pattern::PatternEval>,
 ) -> i32 {
     if beta <= alpha + 1 || (beta == alpha + 2 && (alpha & 1) == 0) {
+        let eo = order_eval.and_then(|pe| pe.end_order.as_ref());
         return solve_global_nws(
             me, opp, empty, empties, turn, alpha, passed, nodes, aborted, should_stop, local_tt,
-            global_tt,
+            global_tt, order_eval, eo, None,
         );
     }
     if empties < GLOBAL_TT_MIN_E {
@@ -1442,7 +1775,7 @@ fn solve_global_pvs(
 
     let thr = SC_THRESHOLD[empties as usize];
     let occ = me | opp;
-    if alpha >= thr && may_have_stable(opp, occ) {
+    if alpha >= thr {
         let ub = 64 - 2 * (stable_discs_mask(opp, occ).count_ones() as i32);
         if ub <= alpha {
             return ub;
@@ -1451,7 +1784,7 @@ fn solve_global_pvs(
             beta = ub;
         }
     }
-    if beta <= -thr && may_have_stable(me, occ) {
+    if beta <= -thr {
         let lb = 2 * (stable_discs_mask(me, occ).count_ones() as i32) - 64;
         if lb >= beta {
             return lb;
@@ -1461,9 +1794,10 @@ fn solve_global_pvs(
         }
     }
     if beta <= alpha + 1 || (beta == alpha + 2 && (alpha & 1) == 0) {
+        let eo = order_eval.and_then(|pe| pe.end_order.as_ref());
         return solve_global_nws(
             me, opp, empty, empties, turn, alpha, passed, nodes, aborted, should_stop, local_tt,
-            global_tt,
+            global_tt, order_eval, eo, None,
         );
     }
 
@@ -1487,6 +1821,7 @@ fn solve_global_pvs(
             should_stop,
             local_tt,
             global_tt,
+            order_eval,
         );
     }
 
@@ -1535,7 +1870,7 @@ fn solve_global_pvs(
     while rem != 0 {
         let sq = rem.trailing_zeros() as u8;
         rem &= rem - 1;
-        let f = flips_bb(me, opp, sq);
+        let f = flips_bb_legal(me, opp, sq);
         if f == opp {
             global_tt.store(
                 key,
@@ -1591,17 +1926,18 @@ fn solve_global_pvs(
         let sc = if i == 0 {
             -solve_global_pvs(
                 n_me, n_opp, n_emp, empties - 1, n_turn, -beta, -alpha, false, nodes, aborted,
-                should_stop, local_tt, global_tt,
+                should_stop, local_tt, global_tt, order_eval,
             )
         } else {
+            let eo = order_eval.and_then(|pe| pe.end_order.as_ref());
             let ps = -solve_global_nws(
                 n_me, n_opp, n_emp, empties - 1, n_turn, -alpha - 1, false, nodes, aborted,
-                should_stop, local_tt, global_tt,
+                should_stop, local_tt, global_tt, order_eval, eo, None,
             );
             if !*aborted && ps > alpha && ps < beta {
                 -solve_global_pvs(
                     n_me, n_opp, n_emp, empties - 1, n_turn, -beta, -alpha, false, nodes, aborted,
-                    should_stop, local_tt, global_tt,
+                    should_stop, local_tt, global_tt, order_eval,
                 )
             } else {
                 ps
@@ -1671,6 +2007,7 @@ pub fn solve_endgame_exact_tt(
     alpha_centi: Score,
     beta_centi: Score,
     global_tt: &TranspositionTable<Othello>,
+    order_eval: Option<&crate::pattern::PatternEval>,
     nodes: &mut u64,
     aborted: &mut bool,
     should_stop: &mut dyn FnMut(u64) -> bool,
@@ -1692,6 +2029,7 @@ pub fn solve_endgame_exact_tt(
             let mut local_tt = cell.borrow_mut();
             if is_nws {
                 if empties >= GLOBAL_TT_MIN_E {
+                    let eo = order_eval.and_then(|pe| pe.end_order.as_ref());
                     solve_global_nws(
                         me,
                         opp,
@@ -1705,6 +2043,9 @@ pub fn solve_endgame_exact_tt(
                         should_stop,
                         &mut local_tt,
                         global_tt,
+                        order_eval,
+                        eo,
+                        None,
                     )
                 } else {
                     solve_local_nws(me, opp, empty, empties, a_d, false, nodes, &mut local_tt)
@@ -1724,6 +2065,7 @@ pub fn solve_endgame_exact_tt(
                     should_stop,
                     &mut local_tt,
                     global_tt,
+                    order_eval,
                 )
             } else {
                 solve_local_pvs(me, opp, empty, empties, a_d, b_d, false, nodes, &mut local_tt)
@@ -1877,7 +2219,7 @@ mod tests {
             let mut aborted = false;
             let mut never_stop = |_: u64| false;
             let got_sc = solve_endgame_exact_tt(
-                me, opp, turn, -6400, 6400, &tt, &mut n_g, &mut aborted, &mut never_stop,
+                me, opp, turn, -6400, 6400, &tt, None, &mut n_g, &mut aborted, &mut never_stop,
             );
             assert!(!aborted);
             assert_eq!(got_sc, ref_sc, "Global-TT full-window mismatch on e={e}");
@@ -1886,14 +2228,14 @@ mod tests {
             let mut n_hi = 0u64;
             let mut ab_hi = false;
             let hi_sc = solve_endgame_exact_tt(
-                me, opp, turn, ref_sc - 1, ref_sc, &tt, &mut n_hi, &mut ab_hi, &mut never_stop,
+                me, opp, turn, ref_sc - 1, ref_sc, &tt, None, &mut n_hi, &mut ab_hi, &mut never_stop,
             );
             assert!(!ab_hi && hi_sc >= ref_sc, "Global-TT NWS fail-high violated: {hi_sc} < {ref_sc}");
 
             let mut n_lo = 0u64;
             let mut ab_lo = false;
             let lo_sc = solve_endgame_exact_tt(
-                me, opp, turn, ref_sc, ref_sc + 1, &tt, &mut n_lo, &mut ab_lo, &mut never_stop,
+                me, opp, turn, ref_sc, ref_sc + 1, &tt, None, &mut n_lo, &mut ab_lo, &mut never_stop,
             );
             assert!(!ab_lo && lo_sc <= ref_sc, "Global-TT NWS fail-low violated: {lo_sc} > {ref_sc}");
 
@@ -1904,7 +2246,7 @@ mod tests {
                 let mut ab = false;
                 let mut stop_now = |_: u64| true;
                 let _ = solve_endgame_exact_tt(
-                    me, opp, turn, -6400, 6400, &tt_fresh, &mut n_ab, &mut ab, &mut stop_now,
+                    me, opp, turn, -6400, 6400, &tt_fresh, None, &mut n_ab, &mut ab, &mut stop_now,
                 );
                 assert!(ab, "expected immediate abort at e=11");
                 assert!(

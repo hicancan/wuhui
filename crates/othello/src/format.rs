@@ -1,6 +1,7 @@
 use crate::pattern::{
-    MAX_STAGES, MOB_BINS, MpcEntry, NnueL2, NnueResidual, PATTERN_TABLE_STRIDE, PatternEval,
-    STAGE_STRIDE, canonical_packing,
+    EO16_NUM_INSTANCES, EO16_TABLE_LEN, EndOrderEval, MAX_STAGES, MOB_BINS, MpcEntry, NnueL2,
+    NnueResidual, OFF_BIAS, OFF_MY_MOB, OFF_OPP_MOB, PATTERN_TABLE_STRIDE, PatternEval,
+    bt_to_old_table, canonical_packing,
 };
 use crate::resnet::{ResNetEval, SeResBlock};
 
@@ -130,9 +131,8 @@ pub fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
         }
     }
     for st in 0..num_stages {
-        let base = st * STAGE_STRIDE;
         for &src in &pack.packed_sources {
-            out.extend_from_slice(&eval.weights[base + src as usize].to_le_bytes());
+            out.extend_from_slice(&eval.weight_old_at(st, src as usize).to_le_bytes());
         }
     }
     for &(stage, depth, e) in &eval.mpc_table {
@@ -145,10 +145,8 @@ pub fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
         out.extend_from_slice(&e.sigma.to_le_bytes());
     }
     if let Some(ref nnue) = eval.nnue {
-        let h = nnue.hidden;
         for &src in &pack.packed_sources[..packed_feat_stride] {
-            let off = (src as usize) * h;
-            for &v in &nnue.emb_old[off..off + h] {
+            for &v in nnue.emb_old_row(src as usize) {
                 out.push(v as u8);
             }
         }
@@ -171,6 +169,16 @@ pub fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
             for &v in &l2.l2_out_w {
                 out.extend_from_slice(&v.to_le_bytes());
             }
+        }
+    }
+    if let Some(ref eo) = eval.end_order {
+        out.extend_from_slice(b"EO01");
+        out.extend_from_slice(&(EO16_NUM_INSTANCES as u32).to_le_bytes());
+        out.extend_from_slice(&(EO16_TABLE_LEN as u32).to_le_bytes());
+        out.extend_from_slice(&eo.w_dd.to_le_bytes());
+        out.extend_from_slice(&eo.w_c16.to_le_bytes());
+        for &v in &eo.weights {
+            out.extend_from_slice(&v.to_le_bytes());
         }
     }
     out
@@ -208,15 +216,26 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
     if kind == KIND_PATTERN_NNUE_V4 && (nnue_hidden != 64 || nnue_l2 != 16) {
         return Err(FormatError::Truncated);
     }
+    let bt_to_old = bt_to_old_table();
     let packed = r.read_i16_vec(num_stages * packed_stride)?;
-    let mut weights = vec![0i16; num_stages * STAGE_STRIDE];
+    let mut weights_bt = vec![0i16; num_stages * PATTERN_TABLE_STRIDE];
+    let mut stage_tails = Vec::with_capacity(num_stages);
     for st in 0..num_stages {
         let p_base = st * packed_stride;
-        let w_base = st * STAGE_STRIDE;
-        for (i, &p_off) in pack.expand_from_packed.iter().enumerate() {
-            weights[w_base + i] = packed[p_base + p_off as usize];
+        let w_base = st * PATTERN_TABLE_STRIDE;
+        for i in 0..PATTERN_TABLE_STRIDE {
+            let p_off = pack.expand_from_packed[bt_to_old[i]] as usize;
+            weights_bt[w_base + i] = packed[p_base + p_off];
         }
+        let mut t = [0i16; 1 + 2 * MOB_BINS];
+        t[0] = packed[p_base + pack.expand_from_packed[OFF_BIAS] as usize];
+        for k in 0..MOB_BINS {
+            t[1 + k] = packed[p_base + pack.expand_from_packed[OFF_MY_MOB + k] as usize];
+            t[1 + MOB_BINS + k] = packed[p_base + pack.expand_from_packed[OFF_OPP_MOB + k] as usize];
+        }
+        stage_tails.push(t);
     }
+    drop(packed);
     let mut mpc_table = Vec::with_capacity(mpc_len);
     for _ in 0..mpc_len {
         let stage = r.read_u8()?;
@@ -239,15 +258,22 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
     }
     let nnue = if nnue_hidden > 0 {
         let packed_feat_stride = packed_stride - 1;
-        let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
         let packed_emb = r.read_i8_vec(packed_feat_stride * nnue_hidden)?;
-        let mut emb_old = vec![0i8; feat_space * nnue_hidden];
-        for i in 0..feat_space {
-            let p_off = pack.expand_from_packed[i] as usize;
+        let mut emb_bt = vec![0i8; PATTERN_TABLE_STRIDE * nnue_hidden];
+        for i in 0..PATTERN_TABLE_STRIDE {
+            let p_off = pack.expand_from_packed[bt_to_old[i]] as usize;
             let src = p_off * nnue_hidden;
             let dst = i * nnue_hidden;
-            emb_old[dst..dst + nnue_hidden].copy_from_slice(&packed_emb[src..src + nnue_hidden]);
+            emb_bt[dst..dst + nnue_hidden].copy_from_slice(&packed_emb[src..src + nnue_hidden]);
         }
+        let mut emb_mob = vec![0i8; 2 * MOB_BINS * nnue_hidden];
+        for k in 0..(2 * MOB_BINS) {
+            let p_off = pack.expand_from_packed[PATTERN_TABLE_STRIDE + k] as usize;
+            let src = p_off * nnue_hidden;
+            let dst = k * nnue_hidden;
+            emb_mob[dst..dst + nnue_hidden].copy_from_slice(&packed_emb[src..src + nnue_hidden]);
+        }
+        drop(packed_emb);
         let st_bias = r.read_i16_vec(num_stages * nnue_hidden)?;
         let out_w = r.read_i16_vec(num_stages * nnue_hidden)?;
         let out_b = r.read_i16_vec(num_stages)?;
@@ -264,10 +290,11 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
         } else {
             None
         };
-        Some(NnueResidual::new_with_l2(
+        Some(NnueResidual::from_bt(
             nnue_hidden,
             num_stages,
-            emb_old,
+            emb_bt,
+            emb_mob,
             st_bias,
             out_w,
             out_b,
@@ -276,7 +303,22 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
     } else {
         None
     };
-    Ok(PatternEval::new_with_nnue(weights, mpc_table, nnue))
+    let mut eval = PatternEval::from_bt(num_stages, weights_bt, stage_tails, mpc_table, nnue);
+    // Optional trailing L2-resident `EO01` standalone endgame move-ordering section
+    if r.pos + 4 <= r.buf.len() && &r.buf[r.pos..r.pos + 4] == b"EO01" {
+        let _magic = r.take(4)?;
+        let n_inst = r.read_u32()? as usize;
+        let tbl_len = r.read_u32()? as usize;
+        let w_dd = r.read_u32()? as i32;
+        let w_c16 = r.read_u32()? as i32;
+        if n_inst == EO16_NUM_INSTANCES && tbl_len == EO16_TABLE_LEN {
+            let eo_w = r.read_i16_vec(tbl_len)?;
+            eval.end_order = Some(EndOrderEval::new(eo_w, w_dd, w_c16));
+        } else {
+            return Err(FormatError::Truncated);
+        }
+    }
+    Ok(eval)
 }
 
 pub fn decode_resnet(bytes: &[u8]) -> Result<ResNetEval, FormatError> {
