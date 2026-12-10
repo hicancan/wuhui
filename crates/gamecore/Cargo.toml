@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 serde = { workspace = true }
-rand = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = { workspace = true }

@@ -15,7 +15,7 @@ pub struct MpcParams {
 }
 
 /// Evaluation interface mapping non-terminal states to the same unified score
-/// space as `Game::terminal`, plus optional policy priors, ordering, and exact bounds.
+/// space as `Game::terminal`, plus optional ordering and exact bounds.
 pub trait Evaluator<G: Game>: Send + Sync {
     /// Expected final score from the perspective of `G::current_player(state)`.
     fn evaluate(&self, state: &G::State) -> Score;
@@ -38,28 +38,6 @@ pub trait Evaluator<G: Game>: Send + Sync {
         } else {
             (self.evaluate(state), false)
         }
-    }
-
-    /// Optional action prior probabilities (must sum to ~1.0 over `actions`).
-    fn policy(&self, _state: &G::State, actions: &[G::Action], out_priors: &mut [f32]) {
-        if actions.is_empty() {
-            return;
-        }
-        let p = 1.0 / (actions.len() as f32);
-        for slot in out_priors.iter_mut().take(actions.len()) {
-            *slot = p;
-        }
-    }
-
-    /// Combined evaluation for dual-head neural networks (single forward pass).
-    fn evaluate_with_policy(
-        &self,
-        state: &G::State,
-        actions: &[G::Action],
-        out_priors: &mut [f32],
-    ) -> Score {
-        self.policy(state, actions, out_priors);
-        self.evaluate(state)
     }
 
     /// Fast static move-ordering priority (higher is searched earlier).
@@ -88,7 +66,7 @@ pub trait Evaluator<G: Game>: Send + Sync {
     }
 
     /// Bitmask controlling how often time budget is polled (`(nodes & mask) == 0`).
-    /// Fast evaluators poll every 2048 nodes; heavy neural evaluators override to e.g. `3`.
+    /// Defaults to every 2048 nodes; tests override it to poll on every node.
     #[inline]
     fn budget_check_mask(&self) -> u64 {
         2047

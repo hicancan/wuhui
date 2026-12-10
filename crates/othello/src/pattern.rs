@@ -6,7 +6,6 @@ use crate::endgame::{
     corner_stability, potential_mobility, solve_endgame_exact_tt, stability_bounds_windowed,
     weighted_mobility,
 };
-use crate::heuristic::HeuristicEval;
 use gamecore::{Evaluator, MpcParams, Score, TranspositionTable};
 use std::sync::OnceLock;
 
@@ -2399,6 +2398,38 @@ impl PatternEval {
     }
 }
 
+/// Classic static square priorities for fast move ordering (higher = better).
+#[rustfmt::skip]
+const ORDER_TABLE: [i32; 64] = [
+    120, -25,  20,  10,  10,  20, -25, 120,
+    -25, -45,  -5,  -5,  -5,  -5, -45, -25,
+     20,  -5,  15,   3,   3,  15,  -5,  20,
+     10,  -5,   3,   3,   3,   3,  -5,  10,
+     10,  -5,   3,   3,   3,   3,  -5,  10,
+     20,  -5,  15,   3,   3,  15,  -5,  20,
+    -25, -45,  -5,  -5,  -5,  -5, -45, -25,
+    120, -25,  20,  10,  10,  20, -25, 120,
+];
+
+/// Static square-priority move-ordering hint; X/C squares lose their penalty once the adjacent
+/// corner is occupied.
+#[inline]
+pub(crate) fn static_order_hint(state: &OthelloState, action: Move) -> i32 {
+    if action.is_pass() {
+        return -1000;
+    }
+    let sq = action.square();
+    let occ = state.black | state.white;
+    let bonus = match sq {
+        1 | 8 | 9 if (occ & (1u64 << 0)) != 0 => 65,
+        6 | 14 | 15 if (occ & (1u64 << 7)) != 0 => 65,
+        48 | 49 | 57 if (occ & (1u64 << 56)) != 0 => 65,
+        54 | 55 | 62 if (occ & (1u64 << 63)) != 0 => 65,
+        _ => 0,
+    };
+    ORDER_TABLE[sq] + bonus
+}
+
 impl Evaluator<Othello> for PatternEval {
     #[inline]
     fn evaluate(&self, state: &OthelloState) -> Score {
@@ -2439,43 +2470,9 @@ impl Evaluator<Othello> for PatternEval {
         )
     }
 
-    fn policy(&self, state: &OthelloState, actions: &[Move], out_priors: &mut [f32]) {
-        if actions.is_empty() {
-            return;
-        }
-        if actions.len() == 1 {
-            out_priors[0] = 1.0;
-            return;
-        }
-        let mut max_s = f32::NEG_INFINITY;
-        for (i, &act) in actions.iter().enumerate() {
-            let next = state.apply_move(act);
-            let s = if next.turn == state.turn {
-                self.evaluate(&next)
-            } else {
-                -self.evaluate(&next)
-            } as f32
-                / 600.0;
-            out_priors[i] = s;
-            if s > max_s {
-                max_s = s;
-            }
-        }
-        let mut sum = 0.0f32;
-        for p in out_priors.iter_mut().take(actions.len()) {
-            *p = (*p - max_s).exp();
-            sum += *p;
-        }
-        if sum > 0.0 {
-            for p in out_priors.iter_mut().take(actions.len()) {
-                *p /= sum;
-            }
-        }
-    }
-
     #[inline]
     fn move_order_hint(&self, state: &OthelloState, action: Move) -> i32 {
-        HeuristicEval.move_order_hint(state, action)
+        static_order_hint(state, action)
     }
 
     #[inline]
@@ -2493,7 +2490,7 @@ impl Evaluator<Othello> for PatternEval {
             let c_stab = corner_stability(n_opp);
             let odd_mask = odd_quadrant_mask(!(state.black | state.white));
             let parity_bonus = if ((odd_mask >> sq) & 1) != 0 { 128 } else { 0 };
-            let hint = HeuristicEval.move_order_hint(state, action);
+            let hint = static_order_hint(state, action);
             if empties <= 14 {
                 // Pure fastest-first ordering for tiny exact trees (`e <= 14`).
                 (36 - opp_mob) * 32768
@@ -2525,7 +2522,7 @@ impl Evaluator<Othello> for PatternEval {
                 + c_stab * 70
                 + if is_corner { 350 } else { 0 }
         } else {
-            HeuristicEval.move_order_hint(state, action)
+            static_order_hint(state, action)
         }
     }
 

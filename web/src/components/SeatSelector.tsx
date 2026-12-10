@@ -12,7 +12,7 @@ interface SeatSelectorProps {
 function seatToKey(seat: SeatKind): string {
   if (seat.kind === 'human') return 'human';
   if (seat.kind === 'remote_ws') return 'remote_ws';
-  return `${seat.engine}:${seat.search}`;
+  return 'local';
 }
 
 export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, models, onChange }) => {
@@ -28,8 +28,7 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, models, 
     } else if (val === 'remote_ws') {
       onChange({ kind: 'remote_ws', url: wsUrl });
     } else {
-      const [engine, search] = val.split(':') as ['pattern' | 'resnet' | 'heuristic', 'pvs' | 'mcts'];
-      onChange({ kind: 'local', engine, search });
+      onChange({ kind: 'local' });
     }
   };
 
@@ -39,7 +38,7 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, models, 
       const res = await pingRemoteEngine(wsUrl);
       setPingMsg({
         ok: true,
-        text: `已连通 ${res.engine}/${res.search} (${res.rttMs.toFixed(0)}ms)`,
+        text: `已连通 ${res.protocol} (${res.rttMs.toFixed(0)}ms)`,
       });
       onChange({ kind: 'remote_ws', url: wsUrl });
     } catch (e) {
@@ -57,13 +56,9 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, models, 
       </label>
       <select value={seatToKey(seat)} onChange={(e) => handleSelect(e.target.value)}>
         <option value="human">人类玩家（鼠标点击落子）</option>
-        <option value="pattern:pvs" disabled={!models.pattern}>
-          Othello-NNUE + PVS/MPC（端侧主力 WASM）{models.pattern ? '' : ' [未加载]'}
+        <option value="local" disabled={!models.pattern}>
+          Othello-NNUE + PVS/MPC（端侧 WASM）{models.pattern ? '' : ' [未加载]'}
         </option>
-        <option value="resnet:mcts" disabled={!models.resnet}>
-          SE-ResNet + MCTS（端侧神经网络）{models.resnet ? '' : ' [未加载]'}
-        </option>
-        <option value="heuristic:pvs">Heuristic + PVS（端侧基准）</option>
         <option value="remote_ws">外部 WebSocket JSON 引擎</option>
       </select>
 

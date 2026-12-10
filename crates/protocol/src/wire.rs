@@ -44,10 +44,6 @@ pub enum ClientMessage {
         #[serde(default)]
         legal_moves: Vec<String>,
         #[serde(default)]
-        engine: Option<String>,
-        #[serde(default)]
-        search: Option<String>,
-        #[serde(default)]
         budget: Option<WireBudget>,
     },
 }
@@ -60,10 +56,6 @@ pub struct WireMoveEval {
     pub col: Option<u8>,
     pub score: Score,
     pub certainty: Certainty,
-    #[serde(default)]
-    pub visits: u32,
-    #[serde(default)]
-    pub prior: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,8 +63,6 @@ pub struct WireMoveEval {
 pub enum EngineMessage {
     Pong {
         protocol: String,
-        engine: String,
-        search: String,
     },
     Move {
         #[serde(default)]
@@ -126,8 +116,6 @@ impl EngineMessage {
                 col: (!e.action.is_pass()).then_some(e.action.col()),
                 score: e.score,
                 certainty: e.certainty,
-                visits: e.visits,
-                prior: e.prior,
             })
             .collect();
         EngineMessage::Move {
@@ -151,8 +139,6 @@ pub fn make_think_request(
     id: impl Into<String>,
     state: &OthelloState,
     budget: WireBudget,
-    engine: Option<String>,
-    search: Option<String>,
 ) -> ClientMessage {
     let mut legal_moves = Vec::new();
     let mut mask = state.legal_mask();
@@ -170,8 +156,6 @@ pub fn make_think_request(
         board: state.to_grid(),
         turn: state.turn,
         legal_moves,
-        engine,
-        search,
         budget: Some(budget),
     }
 }
@@ -191,8 +175,6 @@ mod tests {
                 max_depth: None,
                 analyze_all_moves: true,
             },
-            Some("pattern".into()),
-            Some("pvs".into()),
         );
         let json = serde_json::to_string(&req).unwrap();
         let parsed: ClientMessage = serde_json::from_str(&json).unwrap();

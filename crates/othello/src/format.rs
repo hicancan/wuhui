@@ -3,17 +3,15 @@ use crate::pattern::{
     NnueResidual, OFF_BIAS, OFF_MY_MOB, OFF_OPP_MOB, PATTERN_TABLE_STRIDE, PatternEval,
     bt_to_old_table, canonical_packing,
 };
-use crate::resnet::{ResNetEval, SeResBlock};
 
 /// Normative binary weights contract (`weights.bin`).
 ///
 /// Header (8 bytes, little-endian):
 /// - `magic`: `[u8; 4] = *b"AOTH"`
 /// - `version`: `u16 = 1`
-/// - `kind`: `u16` (`2 = ResNetV1`, `3 = PatternV2` linear, `4 = PatternNnueV3` 1L-SCReLU, `5 = PatternNnueV4` 2L-vpmaddubsw)
+/// - `kind`: `u16` (`3 = PatternV2` linear, `4 = PatternNnueV3` 1L-SCReLU, `5 = PatternNnueV4` 2L-vpmaddubsw)
 pub const MAGIC: &[u8; 4] = b"AOTH";
 pub const FORMAT_VERSION: u16 = 1;
-pub const KIND_RESNET_V1: u16 = 2;
 pub const KIND_PATTERN_V2: u16 = 3;
 pub const KIND_PATTERN_NNUE_V3: u16 = 4;
 pub const KIND_PATTERN_NNUE_V4: u16 = 5;
@@ -57,25 +55,12 @@ impl<'a> Reader<'a> {
         Ok(self.take(1)?[0])
     }
 
-    fn read_u16(&mut self) -> Result<u16, FormatError> {
-        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
-    }
-
     fn read_u32(&mut self) -> Result<u32, FormatError> {
         Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
     }
 
     fn read_f32(&mut self) -> Result<f32, FormatError> {
         Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn read_f32_vec(&mut self, n: usize) -> Result<Vec<f32>, FormatError> {
-        let raw = self.take(n * 4)?;
-        let mut out = Vec::with_capacity(n);
-        for chunk in raw.chunks_exact(4) {
-            out.push(f32::from_le_bytes(chunk.try_into().unwrap()));
-        }
-        Ok(out)
     }
 
     fn read_i8_vec(&mut self, n: usize) -> Result<Vec<i8>, FormatError> {
@@ -319,71 +304,4 @@ pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
         }
     }
     Ok(eval)
-}
-
-pub fn decode_resnet(bytes: &[u8]) -> Result<ResNetEval, FormatError> {
-    let kind = peek_kind(bytes)?;
-    if kind != KIND_RESNET_V1 {
-        return Err(FormatError::UnexpectedKind {
-            expected: KIND_RESNET_V1,
-            actual: kind,
-        });
-    }
-    let mut r = Reader::new(&bytes[8..]);
-    let channels = r.read_u16()? as usize;
-    let num_blocks = r.read_u16()? as usize;
-    let se_channels = r.read_u16()? as usize;
-    let _reserved = r.read_u16()?;
-
-    let stem_w = r.read_f32_vec(channels * 3 * 9)?;
-    let stem_b = r.read_f32_vec(channels)?;
-    let mut blocks = Vec::with_capacity(num_blocks);
-    for _ in 0..num_blocks {
-        let conv1_w = r.read_f32_vec(channels * channels * 9)?;
-        let conv1_b = r.read_f32_vec(channels)?;
-        let conv2_w = r.read_f32_vec(channels * channels * 9)?;
-        let conv2_b = r.read_f32_vec(channels)?;
-        let se_fc1_w = r.read_f32_vec(se_channels * channels)?;
-        let se_fc1_b = r.read_f32_vec(se_channels)?;
-        let se_fc2_w = r.read_f32_vec(channels * se_channels)?;
-        let se_fc2_b = r.read_f32_vec(channels)?;
-        blocks.push(SeResBlock {
-            conv1_w,
-            conv1_b,
-            conv2_w,
-            conv2_b,
-            se_fc1_w,
-            se_fc1_b,
-            se_fc2_w,
-            se_fc2_b,
-        });
-    }
-    let pol_conv_w = r.read_f32_vec(2 * channels)?;
-    let pol_conv_b = r.read_f32_vec(2)?;
-    let pol_fc_w = r.read_f32_vec(65 * 128)?;
-    let pol_fc_b = r.read_f32_vec(65)?;
-    let val_conv_w = r.read_f32_vec(channels)?;
-    let val_conv_b = r.read_f32_vec(1)?;
-    let val_fc1_w = r.read_f32_vec(64 * 64)?;
-    let val_fc1_b = r.read_f32_vec(64)?;
-    let val_fc2_w = r.read_f32_vec(64)?;
-    let val_fc2_b = r.read_f32()?;
-
-    Ok(ResNetEval {
-        channels,
-        se_channels,
-        stem_w,
-        stem_b,
-        blocks,
-        pol_conv_w,
-        pol_conv_b,
-        pol_fc_w,
-        pol_fc_b,
-        val_conv_w,
-        val_conv_b,
-        val_fc1_w,
-        val_fc1_b,
-        val_fc2_w,
-        val_fc2_b,
-    })
 }

@@ -32,8 +32,6 @@ async def handle(ws):
             await ws.send(json.dumps({
                 "type": "pong",
                 "protocol": "open-othello-ws/1",
-                "engine": "python-corner-demo",
-                "search": "greedy",
             }))
         elif msg.get("type") == "think":
             legal = msg.get("legal_moves") or ["pass"]

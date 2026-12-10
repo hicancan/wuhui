@@ -24,7 +24,6 @@ name = "alpha-othello-wasm"
 version = "0.1.0"
 dependencies = [
  "gamecore",
- "getrandom 0.2.17",
  "othello",
  "protocol",
  "serde",
@@ -269,7 +268,6 @@ name = "gamecore"
 version = "0.1.0"
 dependencies = [
  "js-sys",
- "rand 0.8.8",
  "serde",
 ]
 
@@ -290,10 +288,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "wasi",
- "wasm-bindgen",
 ]
 
 [[package]]

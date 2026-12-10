@@ -802,8 +802,6 @@ impl<G: Game> AlphaBetaEngine<G> {
                     action: only,
                     score: sc,
                     certainty: cert,
-                    visits: 0,
-                    prior: 1.0,
                 }],
             };
         }
@@ -871,8 +869,6 @@ impl<G: Game> AlphaBetaEngine<G> {
                             action,
                             score,
                             certainty,
-                            visits: 0,
-                            prior: 0.0,
                         })
                         .collect();
                     return SearchResult {
@@ -1485,8 +1481,6 @@ impl<G: Game> AlphaBetaEngine<G> {
                 action,
                 score,
                 certainty,
-                visits: 0,
-                prior: 0.0,
             })
             .collect();
 

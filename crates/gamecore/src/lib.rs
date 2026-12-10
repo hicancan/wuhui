@@ -1,17 +1,13 @@
 pub mod alphabeta;
-pub mod arena;
 pub mod budget;
 pub mod eval;
 pub mod game;
-pub mod mcts;
 pub mod tt;
 
 pub use alphabeta::AlphaBetaEngine;
-pub use arena::{MatchStats, play_game};
 pub use budget::{MoveEval, SearchBudget, SearchResult, Stopwatch};
 pub use eval::{Evaluator, MpcParams};
 pub use game::{ActionBuf, Certainty, Game, SCORE_INF, Score};
-pub use mcts::MctsEngine;
 pub use tt::{Bound, NO_MOVE_CODE, SEL_EXACT, SEL_FULL_WIDTH, TranspositionTable};
 
 #[cfg(test)]
@@ -146,18 +142,6 @@ mod tests {
         let res = engine.search(&state, SearchBudget::depth(5), &ZeroEval);
         assert_eq!(res.certainty, Certainty::Exact);
         assert_eq!(res.score, 100);
-        assert_eq!(res.best_action, 8);
-    }
-
-    #[test]
-    fn mcts_solver_finds_forced_win_and_blocks_loss() {
-        // X: 0, 4; O: 1 -> O must play 8 to block immediate win
-        let mut state = TicTacToe::initial_state();
-        state = TicTacToe::apply(&state, 0); // X
-        state = TicTacToe::apply(&state, 1); // O
-        state = TicTacToe::apply(&state, 4); // X
-        let mcts = MctsEngine::<TicTacToe>::new();
-        let res = mcts.search(&state, SearchBudget::nodes(2000), &ZeroEval);
         assert_eq!(res.best_action, 8);
     }
 

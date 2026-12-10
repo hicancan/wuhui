@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 pub struct SearchBudget {
     /// Wall-clock time budget in milliseconds.
     pub max_time_ms: Option<u64>,
-    /// Maximum node/simulation count.
+    /// Maximum node count.
     pub max_nodes: Option<u64>,
     /// Maximum iterative deepening depth (for Alpha-Beta).
     pub max_depth: Option<u8>,
@@ -76,8 +76,6 @@ pub struct MoveEval<A> {
     pub action: A,
     pub score: Score,
     pub certainty: Certainty,
-    pub visits: u32,
-    pub prior: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

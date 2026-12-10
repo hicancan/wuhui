@@ -5,11 +5,12 @@
 //! opt-in OR/AND proof probe that emits an independently replayable strategy certificate.
 //! The evaluator is used solely for move ordering and never supplies a score bound.
 
+use crate::pattern::static_order_hint;
+use gamecore::Evaluator;
 use crate::{
-    HeuristicEval, Move, OthelloState, PatternEval, Side, corner_stability, odd_quadrant_mask,
+    Move, OthelloState, PatternEval, Side, corner_stability, odd_quadrant_mask,
     potential_mobility, weighted_mobility,
 };
-use gamecore::Evaluator;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -61,7 +62,7 @@ fn ranked_attacker_children(
             - 32 * potential_mobility(reply, mover)
             + 128 * ((odd >> mv.square()) & 1) as i32
             + pattern
-            + HeuristicEval.move_order_hint(s, mv);
+            + static_order_hint(s, mv);
         moves.push((-key, mv, next));
     }
     moves.sort_by_key(|x| x.0);

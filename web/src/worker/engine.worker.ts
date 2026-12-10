@@ -22,10 +22,7 @@ self.onmessage = async (ev: MessageEvent) => {
     if (cmd === 'init') {
       await init();
       engine = new WasmEngine();
-      const [patternBytes, resnetBytes] = await Promise.all([
-        tryLoadWeight('/weights/pattern.bin'),
-        tryLoadWeight('/weights/resnet.bin'),
-      ]);
+      const patternBytes = await tryLoadWeight('/weights/pattern.bin');
       const initial = JSON.parse(engine.initial_state_json());
       self.postMessage({
         reqId,
@@ -34,9 +31,7 @@ self.onmessage = async (ev: MessageEvent) => {
           initial,
           models: {
             pattern: patternBytes > 0,
-            resnet: resnetBytes > 0,
             patternBytes,
-            resnetBytes,
           },
         },
       });

@@ -1,8 +1,5 @@
-use gamecore::{AlphaBetaEngine, MctsEngine, SearchBudget};
-use othello::{
-    HeuristicEval, KIND_PATTERN_NNUE_V3, KIND_PATTERN_NNUE_V4, KIND_PATTERN_V2, KIND_RESNET_V1,
-    Move, OthelloState, PatternEval, ResNetEval, Side, decode_pattern, decode_resnet, peek_kind,
-};
+use gamecore::{AlphaBetaEngine, SearchBudget};
+use othello::{Move, OthelloState, PatternEval, Side, decode_pattern};
 use protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 use serde::Serialize;
 use wasm_bindgen::prelude::*;
@@ -59,9 +56,7 @@ fn snapshot_of(s: &OthelloState) -> StateSnapshot {
 #[wasm_bindgen]
 pub struct WasmEngine {
     ab: AlphaBetaEngine<othello::Othello>,
-    mcts: MctsEngine<othello::Othello>,
     pattern: Option<PatternEval>,
-    resnet: Option<ResNetEval>,
 }
 
 #[wasm_bindgen]
@@ -70,30 +65,16 @@ impl WasmEngine {
     pub fn new() -> Self {
         Self {
             ab: AlphaBetaEngine::new(16),
-            mcts: MctsEngine::new(),
             pattern: None,
-            resnet: None,
         }
     }
 
-    /// Load a binary `weights.bin` buffer (auto-detects PatternV1 or ResNetV1).
-    pub fn load_weights(&mut self, bytes: &[u8]) -> Result<String, JsValue> {
-        let kind = peek_kind(bytes).map_err(|e| JsValue::from_str(&format!("bad weights: {e}")))?;
-        match kind {
-            KIND_PATTERN_V2 | KIND_PATTERN_NNUE_V3 | KIND_PATTERN_NNUE_V4 => {
-                let eval = decode_pattern(bytes)
-                    .map_err(|e| JsValue::from_str(&format!("decode pattern: {e}")))?;
-                self.pattern = Some(eval);
-                Ok("pattern".to_string())
-            }
-            KIND_RESNET_V1 => {
-                let eval = decode_resnet(bytes)
-                    .map_err(|e| JsValue::from_str(&format!("decode resnet: {e}")))?;
-                self.resnet = Some(eval);
-                Ok("resnet".to_string())
-            }
-            other => Err(JsValue::from_str(&format!("unknown weight kind: {other}"))),
-        }
+    /// Load the pattern evaluator from a binary `weights.bin` buffer.
+    pub fn load_weights(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
+        let eval =
+            decode_pattern(bytes).map_err(|e| JsValue::from_str(&format!("bad weights: {e}")))?;
+        self.pattern = Some(eval);
+        Ok(())
     }
 
     /// Return canonical initial position snapshot as JSON.
@@ -131,65 +112,28 @@ impl WasmEngine {
         let reply = match serde_json::from_str::<ClientMessage>(request_json) {
             Ok(ClientMessage::Ping) => EngineMessage::Pong {
                 protocol: PROTOCOL_VERSION.to_string(),
-                engine: if self.pattern.is_some() {
-                    "pattern".into()
-                } else if self.resnet.is_some() {
-                    "resnet".into()
-                } else {
-                    "heuristic".into()
-                },
-                search: "pvs".into(),
             },
             Ok(ClientMessage::Think {
-                id,
-                board,
-                turn,
-                engine,
-                search,
-                budget,
-                ..
-            }) => match OthelloState::from_grid(&board, turn) {
-                None => EngineMessage::Error {
+                id, board, turn, budget, ..
+            }) => match (OthelloState::from_grid(&board, turn), self.pattern.as_ref()) {
+                (_, None) => EngineMessage::Error {
+                    id,
+                    message: "weights not loaded".into(),
+                },
+                (None, _) => EngineMessage::Error {
                     id,
                     message: "invalid board grid".into(),
                 },
-                Some(state) if state.is_terminal() => EngineMessage::Error {
+                (Some(state), _) if state.is_terminal() => EngineMessage::Error {
                     id,
                     message: "position is terminal".into(),
                 },
-                Some(state) => {
+                (Some(state), Some(eval)) => {
                     let sb = budget
                         .as_ref()
                         .map(SearchBudget::from)
                         .unwrap_or_else(|| SearchBudget::time_ms(600).with_analysis());
-                    let eng = engine.as_deref().unwrap_or(if self.pattern.is_some() {
-                        "pattern"
-                    } else {
-                        "heuristic"
-                    });
-                    let mode = search.as_deref().unwrap_or(if eng == "resnet" {
-                        "mcts"
-                    } else {
-                        "pvs"
-                    });
-
-                    let res = match (eng, mode) {
-                        ("pattern", "mcts") if self.pattern.is_some() => {
-                            self.mcts.search(&state, sb, self.pattern.as_ref().unwrap())
-                        }
-                        ("pattern", _) if self.pattern.is_some() => {
-                            self.ab.search(&state, sb, self.pattern.as_ref().unwrap())
-                        }
-                        ("resnet", "pvs") if self.resnet.is_some() => {
-                            self.ab.search(&state, sb, self.resnet.as_ref().unwrap())
-                        }
-                        ("resnet", _) if self.resnet.is_some() => {
-                            self.mcts.search(&state, sb, self.resnet.as_ref().unwrap())
-                        }
-                        (_, "mcts") => self.mcts.search(&state, sb, &HeuristicEval),
-                        _ => self.ab.search(&state, sb, &HeuristicEval),
-                    };
-                    EngineMessage::from_search_result(id, &res)
+                    EngineMessage::from_search_result(id, &self.ab.search(&state, sb, eval))
                 }
             },
             Err(e) => EngineMessage::Error {

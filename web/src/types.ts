@@ -18,8 +18,6 @@ export interface MoveEval {
   col: number | null;
   score: number; // centi-discs from mover's perspective
   certainty: Certainty;
-  visits: number;
-  prior: number;
 }
 
 export interface EngineMoveReply {
@@ -40,13 +38,11 @@ export interface EngineMoveReply {
 export interface EnginePongReply {
   type: 'pong';
   protocol: string;
-  engine: string;
-  search: string;
 }
 
 export type SeatKind =
   | { kind: 'human' }
-  | { kind: 'local'; engine: 'pattern' | 'resnet' | 'heuristic'; search: 'pvs' | 'mcts' }
+  | { kind: 'local' }
   | { kind: 'remote_ws'; url: string };
 
 export interface HistoryEntry {
@@ -68,7 +64,5 @@ export interface Blunder {
 
 export interface LoadedModels {
   pattern: boolean;
-  resnet: boolean;
   patternBytes: number;
-  resnetBytes: number;
 }

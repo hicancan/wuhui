@@ -2360,9 +2360,8 @@ mod tests {
 
     #[test]
     fn ybwc_14e_exact_audit_matches_1t_oracle() {
-        use crate::board::Othello;
+        use crate::board::{Othello, OthelloState};
         use crate::format::decode_pattern;
-        use crate::xot::generate_xot_openings;
         use gamecore::{ActionBuf, AlphaBetaEngine, Certainty, Game, SearchBudget};
 
         let wpath = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2373,7 +2372,16 @@ mod tests {
         let bytes = std::fs::read(&wpath).expect("read weights");
         let eval = decode_pattern(&bytes).expect("decode pattern");
 
-        let openings = generate_xot_openings(96, 2026);
+        let xot = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bench/xot.txt"),
+        )
+        .expect("read XOT openings");
+        let openings = xot.lines().take(96).map(|line| {
+            let line = line.trim();
+            (0..line.len()).step_by(2).fold(OthelloState::INITIAL, |s, i| {
+                Othello::apply(&s, Move::parse(&line[i..i + 2]).expect("XOT move"))
+            })
+        });
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x14E0_2026);
         let mut buf = ActionBuf::new();
         let mut boards = Vec::new();

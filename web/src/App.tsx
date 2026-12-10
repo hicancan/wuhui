@@ -61,20 +61,14 @@ export const App: React.FC = () => {
   const [ready, setReady] = useState(false);
   const [models, setModels] = useState<LoadedModels>({
     pattern: false,
-    resnet: false,
     patternBytes: 0,
-    resnetBytes: 0,
   });
 
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [cursor, setCursor] = useState(0);
 
   const [blackSeat, setBlackSeat] = useState<SeatKind>({ kind: 'human' });
-  const [whiteSeat, setWhiteSeat] = useState<SeatKind>({
-    kind: 'local',
-    engine: 'pattern',
-    search: 'pvs',
-  });
+  const [whiteSeat, setWhiteSeat] = useState<SeatKind>({ kind: 'local' });
 
   const [budgetMs, setBudgetMs] = useState(400);
   const [showHeatmap, setShowHeatmap] = useState(true);
@@ -93,9 +87,6 @@ export const App: React.FC = () => {
       .call<{ initial: StateSnapshot; models: LoadedModels }>('init')
       .then(({ initial, models: loaded }) => {
         setModels(loaded);
-        if (!loaded.pattern) {
-          setWhiteSeat({ kind: 'local', engine: 'heuristic', search: 'pvs' });
-        }
         setHistory([
           {
             snapshot: initial,
@@ -214,21 +205,12 @@ export const App: React.FC = () => {
             showHeatmap,
           );
         } else {
-          const eng =
-            activeSeat.kind === 'local'
-              ? activeSeat.engine
-              : models.pattern
-                ? 'pattern'
-                : 'heuristic';
-          const srch = activeSeat.kind === 'local' ? activeSeat.search : 'pvs';
           reply = await bridgeRef.current!.call<EngineMoveReply>('think', {
             type: 'think',
             id: `req-${token}`,
             board: snapshot.board,
             turn: snapshot.turn,
             legal_moves: snapshot.legal_moves,
-            engine: eng,
-            search: srch,
             budget: {
               max_time_ms: isHumanTurn ? Math.min(budgetMs, 450) : budgetMs,
               analyze_all_moves: showHeatmap,
@@ -272,7 +254,7 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [ready, snapshot, cursor, activeSeat, autoPlay, showHeatmap, budgetMs, models.pattern, blackSeat.kind, whiteSeat.kind, applyMove]);
+  }, [ready, snapshot, cursor, activeSeat, autoPlay, showHeatmap, budgetMs, blackSeat.kind, whiteSeat.kind, applyMove]);
 
   const handleReset = async () => {
     if (!bridgeRef.current) return;
@@ -324,25 +306,13 @@ export const App: React.FC = () => {
   const applyPreset = (mode: 'pve' | 'pvp' | 'ava') => {
     if (mode === 'pve') {
       setBlackSeat({ kind: 'human' });
-      setWhiteSeat({
-        kind: 'local',
-        engine: models.pattern ? 'pattern' : 'heuristic',
-        search: 'pvs',
-      });
+      setWhiteSeat({ kind: 'local' });
     } else if (mode === 'pvp') {
       setBlackSeat({ kind: 'human' });
       setWhiteSeat({ kind: 'human' });
     } else {
-      setBlackSeat({
-        kind: 'local',
-        engine: models.pattern ? 'pattern' : 'heuristic',
-        search: 'pvs',
-      });
-      setWhiteSeat({
-        kind: 'local',
-        engine: models.resnet ? 'resnet' : 'heuristic',
-        search: models.resnet ? 'mcts' : 'pvs',
-      });
+      setBlackSeat({ kind: 'local' });
+      setWhiteSeat({ kind: 'local' });
     }
     setAutoPlay(true);
   };
@@ -371,11 +341,6 @@ export const App: React.FC = () => {
           {models.pattern && (
             <span className="pill ok">
               Othello-NNUE {(models.patternBytes / 1024 / 1024).toFixed(1)} MB
-            </span>
-          )}
-          {models.resnet && (
-            <span className="pill ok">
-              SE-ResNet {(models.resnetBytes / 1024).toFixed(0)} KB
             </span>
           )}
           {isExact && (
@@ -430,7 +395,7 @@ export const App: React.FC = () => {
               ))}
             </div>
             <p style={{ fontSize: '11.5px', color: 'var(--text-dim)', marginTop: '10px', lineHeight: 1.5 }}>
-              预算驱动迭代加深搜索与 MCTS-Solver：剩余分支一旦在预算内自然触达终局叶子，即自动收敛为精确解 <code style={{ color: 'var(--gold)' }}>EXACT</code>。
+              预算驱动迭代加深搜索：剩余分支一旦在预算内自然触达终局叶子，即自动收敛为精确解 <code style={{ color: 'var(--gold)' }}>EXACT</code>。
             </p>
           </section>
         </aside>
@@ -444,7 +409,7 @@ export const App: React.FC = () => {
                   <span className="mini-disc black" />
                   <div>
                     <div className="disc-count">{snapshot.black_count}</div>
-                    <div className="side-label">黑方 · {blackSeat.kind === 'human' ? '人类' : blackSeat.kind === 'remote_ws' ? 'WS 引擎' : blackSeat.engine}</div>
+                    <div className="side-label">黑方 · {blackSeat.kind === 'human' ? '人类' : blackSeat.kind === 'remote_ws' ? 'WS 引擎' : 'NNUE'}</div>
                   </div>
                 </div>
 
@@ -462,7 +427,7 @@ export const App: React.FC = () => {
                 <div className={`side-badge right ${!snapshot.terminal && snapshot.turn === 'white' ? 'active' : ''}`}>
                   <div>
                     <div className="disc-count">{snapshot.white_count}</div>
-                    <div className="side-label">白方 · {whiteSeat.kind === 'human' ? '人类' : whiteSeat.kind === 'remote_ws' ? 'WS 引擎' : whiteSeat.engine}</div>
+                    <div className="side-label">白方 · {whiteSeat.kind === 'human' ? '人类' : whiteSeat.kind === 'remote_ws' ? 'WS 引擎' : 'NNUE'}</div>
                   </div>
                   <span className="mini-disc white" />
                 </div>
