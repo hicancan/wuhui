@@ -54,21 +54,55 @@ internal sealed partial class TableWindow : Window
         if(page==next)return;var old=page;page=next;
         if(next=="review"){_=table.Review();return;}if(old=="review"){table.Live();return;}Draw();
     }
+    readonly Grid dragRegion=new();
+    readonly StackPanel brandSlot=Stack(8,true),navSlot=Stack(4,true),settingsSlot=Stack(0,true);
+    static SolidColorBrush ClearBrush()=>new(Microsoft.UI.Colors.Transparent);
+    void Header(){
+        var style=(Dark,Narrow,page);
+        if(headerStyle==style)return;headerStyle=style;
+        if(header.ColumnDefinitions.Count==0){
+            foreach(var col in new[]{GridLength.Auto,GridLength.Auto,new GridLength(1,GridUnitType.Star),GridLength.Auto})header.ColumnDefinitions.Add(new(){Width=col});
+            var parts=new FrameworkElement[]{brandSlot,navSlot,dragRegion,settingsSlot};
+            for(int n=0;n<parts.Length;n++){Grid.SetColumn(parts[n],n);header.Children.Add(parts[n]);}
+            dragRegion.Background=ClearBrush();SetTitleBar(dragRegion);
+        }
+        header.Padding=new(N("space.l"),0,Math.Max(N("space.m"),AppWindow.TitleBar.RightInset/(root.XamlRoot?.RasterizationScale??1)),0);
+        header.BorderBrush=Ink("line");header.BorderThickness=new(0,0,0,1);
+        AppWindow.TitleBar.ButtonBackgroundColor=Microsoft.UI.Colors.Transparent;
+        AppWindow.TitleBar.ButtonInactiveBackgroundColor=Microsoft.UI.Colors.Transparent;
+        AppWindow.TitleBar.ButtonForegroundColor=ColorOf("color."+(Dark?"dark":"light")+".ink");
+        brandSlot.Children.Clear();navSlot.Children.Clear();settingsSlot.Children.Clear();
+        brandSlot.VerticalAlignment=VerticalAlignment.Center;brandSlot.Margin=new(0,0,N(Narrow?"space.xs":"space.xl"),0);
+        var mark=new Microsoft.UI.Xaml.Shapes.Path{Data=Wordmark,Fill=Ink("ink"),Stretch=Stretch.Uniform,Width=36,Height=26};
+        AutomationProperties.SetName(mark,T("app.name"));brandSlot.Children.Add(mark);if(!Narrow)brandSlot.Children.Add(Text(T("app.latin"),"label","muted"));
+        foreach(var key in new[]{"play","series","review","settings"}){
+            var btn=Button(T("nav."+key),()=>Go(key),"nav-"+key);Flat(btn);btn.Foreground=Ink(key==page?"ink":"muted");
+            var caption=Text(T("nav."+key),"body",key==page?"ink":"muted");if(key==page)caption.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+            btn.UseSystemFocusVisuals=false;btn.CornerRadius=new(0);btn.Content=caption;AutomationProperties.SetName(btn,T("nav."+key));
+            btn.GotFocus+=(_,_)=>caption.TextDecorations=btn.FocusState==FocusState.Keyboard?Windows.UI.Text.TextDecorations.Underline:Windows.UI.Text.TextDecorations.None;btn.LostFocus+=(_,_)=>caption.TextDecorations=Windows.UI.Text.TextDecorations.None;
+            (key=="settings"?settingsSlot:navSlot).Children.Add(btn);
+        }
+    }
+    void Flat(Button button){
+        button.Background=ClearBrush();button.BorderThickness=new(0);button.FocusVisualPrimaryThickness=new(0,0,0,1);
+        button.FocusVisualSecondaryThickness=new(0);button.FocusVisualPrimaryBrush=Ink("muted");
+    }
+    Microsoft.UI.Xaml.Shapes.Path Glyph(string glyph,Brush ink)=>new(){Data=(Geometry)Microsoft.UI.Xaml.Markup.XamlBindingHelper.ConvertValue(typeof(Geometry),At("glyph."+glyph).GetString()!),Stroke=ink,StrokeThickness=1.4,Stretch=Stretch.Uniform,Width=15,Height=15,VerticalAlignment=VerticalAlignment.Center};
+    Button Tool(string key,string glyph,Action action,string id,bool primary=false,bool selected=false){
+        var button=Button(T(key),action,id,primary);Flat(button);
+        if(primary)button.Background=Ink("action");else if(selected)button.Background=Ink("ink");
+        var ink=Ink(primary?"onAction":selected?"paper":"ink");var row=Stack(N("space.xs"),true);
+        var icon=Glyph(glyph,ink);
+        row.Children.Add(icon);row.Children.Add(Text(T(key),"label",primary?"onAction":selected?"paper":"ink"));button.Content=row;AutomationProperties.SetName(button,T(key));return button;
+    }
+    bool restorePlotFocus;
     bool paintingQueued; (bool dark,bool narrow,string page)? headerStyle;
     void Draw(){if(paintingQueued || !loaded)return; paintingQueued=true;DispatcherQueue.TryEnqueue(()=>{paintingQueued=false;if(loaded)Paint();});}
     void Paint(){
         if(table.View==null || root.ActualWidth<1)return;
-        root.Background=Ink("paper");var style=(Dark,Narrow,page);if(headerStyle!=style){headerStyle=style;
-        if(header.Children.Count==3){header.Children.RemoveAt(1);header.Children.RemoveAt(0);}
-        if(header.ColumnDefinitions.Count==0)
-        foreach(var col in new[]{GridLength.Auto,GridLength.Auto,new GridLength(1,GridUnitType.Star)})header.ColumnDefinitions.Add(new(){Width=col});
-        header.Padding=new(N("space.m"),0,0,0);header.BorderBrush=Ink("line");header.BorderThickness=new(0,0,0,1);
-        var brand=Stack(N("space.s"),true);brand.VerticalAlignment=VerticalAlignment.Center;
-        var mark=new Microsoft.UI.Xaml.Shapes.Path{Data=Wordmark,Fill=Ink("ink"),Stretch=Stretch.Uniform,Width=36,Height=26};AutomationProperties.SetName(mark,T("app.name"));brand.Children.Add(mark);if(!Narrow)brand.Children.Add(Text(T("app.latin"),"label","muted"));brand.Margin=new(N("space.s"),0,N("space.l"),0);header.Children.Insert(0,brand);
-        var nav=Stack(Narrow?0:N("space.s"),true);Grid.SetColumn(nav,1);header.Children.Insert(1,nav);
-        foreach(var key in new[]{"play","series","review","settings"}){var btn=Button(T("nav."+key),()=>Go(key),"nav-"+key);btn.Background=Ink(key==page?"surface":"paper");btn.Foreground=Ink(key==page?"ink":"muted");if(key==page)btn.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;nav.Children.Add(btn);}
-        if(header.Children.Count==2){var drag=new Grid{Background=new SolidColorBrush(Microsoft.UI.Colors.Transparent)};Grid.SetColumn(drag,2);header.Children.Add(drag);SetTitleBar(drag);}}
+        Header();
         body.Children.Clear();
+        if(page=="review"){body.Children.Add(Scroll(ReviewPage()));return;}
         if(page=="settings"){body.Children.Add(Scroll(Settings()));return;}
         if(page=="series" && table.Contest==null){var setup=Stack(N("space.l"));setup.Width=Math.Max(220,Math.Min(540,root.ActualWidth-2*N("space.xl")));setup.Margin=new(N("space.xl"));setup.HorizontalAlignment=HorizontalAlignment.Center;SeriesPanel(setup);body.Children.Add(Scroll(setup));return;}
         var wide=!Narrow;double space=N(wide?"space.xl":"space.m");
@@ -86,18 +120,21 @@ internal sealed partial class TableWindow : Window
         board.Draw(v,i,pref,Dark,hint,table.Heat);
         var value=ReadScore(v,i,hint);var bar=new Grid{Height=N("board.valueBar.height"),Background=Ink("surfaceSunken"),Margin=new(N("space.l"),0,0,0)};
         var fill=new Border{Width=Math.Max(1,(w-N("space.l"))*(.5+.5*Math.Tanh((value?.score??0)/2000.0))),HorizontalAlignment=HorizontalAlignment.Left,Background=Ink("ink")};bar.Children.Add(fill);stage.Children.Add(bar);
+        if(value is {} verdict){var lead=Text(Lead(verdict),"label");lead.Margin=new(N("space.l"),N("space.xs"),0,0);stage.Children.Add(lead);}
         var tools=Stack(N("space.xs"),true);tools.HorizontalAlignment=HorizontalAlignment.Center;
-        if(table.Preview!=null){tools.Children.Add(Button(T("action.back_to_game"),()=>{page="play";table.Live();},"back-live"));tools.Children.Add(Button(T("action.redo_here"),()=>{page="play";table.Branch();},"branch",true));}
-        else{tools.Children.Add(Button(T("action.undo"),table.Undo,"undo"));tools.Children.Add(Button(T("action.hint"),table.HintMode,"hint",table.Heat));tools.Children.Add(Button(T("action.new"),NewGame,"new",true));
-            if(v.Black is not Seat.Human && v.White is not Seat.Human || table.Paused)tools.Children.Add(Button(T(table.Paused?"action.resume":"action.pause"),table.Pause,"pause"));}
-        stage.Children.Add(tools);
+        tools.Children.Add(Tool("action.undo","undo",table.Undo,"undo"));
+        var branch=Tool("action.redo_here","branch",()=>{page="play";table.Branch();},"branch");branch.IsEnabled=table.Preview!=null;tools.Children.Add(branch);
+        var advice=Tool("action.hint","hint",table.HintMode,"hint",false,table.Heat);advice.IsEnabled=table.Preview==null;tools.Children.Add(advice);tools.Children.Add(Tool("action.new","new",NewGame,"new",true));stage.Children.Add(tools);
+        if(table.Preview!=null)stage.Children.Add(Button(T("action.back_to_game"),()=>{page="play";table.Live();},"back-live"));
+        else if(v.Black is not Seat.Human && v.White is not Seat.Human || table.Paused)stage.Children.Add(Button(T(table.Paused?"action.resume":"action.pause"),table.Pause,"pause"));
         if(table.Notice!=null && table.Preview==null && v.Result==null){var notice=Card(table.Notice);notice.VerticalAlignment=VerticalAlignment.Top;area.Children.Add(notice);}
         if(v.Result!=null && table.Preview==null && !table.Reviewing){var over=Stack(N("space.m"));over.Children.Add(Text(Table.Result(v),"title"));over.Children.Add(Button(T("play.over.review"),()=>Go("review"),"over-review"));over.Children.Add(Button(T("play.over.again"),NewGame,"again"));area.Children.Add(Card(over));}
         if(page=="series")SeriesPanel(inspect);
-        if(page=="review")ReviewPanel(inspect);
         if(page=="play"){
-            var suggestion=hint?.Reply.Best is {} best && pref.Suggest?T("play.suggest",("move",Table.Square(best))):T("play.move_number",("n",i+(v.Result==null?1:0)));inspect.Children.Add(Text(suggestion,"title"));
-            if(value!=null)inspect.Children.Add(Text(Lead(value.Value),"body","muted"));
+            if(hint?.Reply.Best is {} best && pref.Suggest){inspect.Children.Add(Text(T("play.suggest",("move","")).Trim(),"heading"));
+                var rec=Stack(N("space.m"),true);rec.Children.Add(Stone(p.Turn,34));var summary=Stack(0);summary.Children.Add(Text(Table.Square(best),"title"));
+                if(value!=null)summary.Children.Add(Text(Lead(value.Value),"label","muted"));rec.Children.Add(summary);inspect.Children.Add(rec);}
+            else inspect.Children.Add(Text(T("play.move_number",("n",i+(v.Result==null?1:0))),"heading"));
             if(pref.Details && hint!=null)inspect.Children.Add(Text(T("play.details",("seconds",(hint.ElapsedMs/1000).ToString("0.0"))),"caption","muted"));
         }
         Chart(inspect,v,i,iw);Moves(inspect,v,i);
@@ -105,36 +142,61 @@ internal sealed partial class TableWindow : Window
     }
     static ScrollViewer Scroll(UIElement e)=>new(){Content=e,HorizontalScrollMode=ScrollMode.Disabled,HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
     Border Card(object content)=>new(){Child=content is UIElement u?u:Text(content.ToString()!,"heading"),CornerRadius=new(N("radius.card")),Padding=new(N("space.l")),Margin=new(N("space.l")),Background=Ink("surfaceRaised"),HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Center,BorderBrush=Ink("line"),BorderThickness=new(1)};
-    Microsoft.UI.Xaml.Shapes.Ellipse Stone(Side side)=>new(){Width=15,Height=15,VerticalAlignment=VerticalAlignment.Center,Fill=new SolidColorBrush(ColorOf(side==Side.Black?"board.disc.black.mid":"board.disc.white.mid")),Stroke=Ink("faint"),StrokeThickness=.8};
+    Microsoft.UI.Xaml.Shapes.Ellipse Stone(Side side,double size=12)=>new(){Width=size,Height=size,VerticalAlignment=VerticalAlignment.Center,Fill=Board.Material(side==Side.Black?"black":"white"),Stroke=Ink("faint"),StrokeThickness=.55};
     Grid Seats(GameView v,PositionView p){
         var row=new Grid();foreach(var width in new[]{new GridLength(1,GridUnitType.Star),GridLength.Auto,new GridLength(1,GridUnitType.Star)})row.ColumnDefinitions.Add(new(){Width=width});
-        foreach(var side in new[]{Side.Black,Side.White}){bool black=side==Side.Black;var seat=black?v.Black:v.White;
-            var grp=Stack(0);var btn=Button(Table.Name(seat,!black && v.Black is Seat.Human),null,black?"black-seat":"white-seat");btn.Background=Ink("paper");btn.Click+=(_,_)=>Choose(btn,seat,x=>table.SeatAt(side,x));grp.Children.Add(btn);
-            var count=Text((black?p.BlackCount:p.WhiteCount).ToString(),"display",p.Turn==side?"ink":"muted");count.HorizontalAlignment=black?HorizontalAlignment.Left:HorizontalAlignment.Right;
-            var stripe=Stack(N("space.s"),true);stripe.HorizontalAlignment=black?HorizontalAlignment.Left:HorizontalAlignment.Right;
-            if(!black)stripe.Children.Add(count);if(black)stripe.Children.Add(Stone(side));stripe.Children.Add(grp);if(black)stripe.Children.Add(count);else stripe.Children.Add(Stone(side));
-            Grid.SetColumn(stripe,black?0:2);row.Children.Add(stripe);}
-        var ply=Text(T("play.move_number",("n",table.Index+(v.Result==null?1:0))),"label","muted");Grid.SetColumn(ply,1);row.Children.Add(ply);return row;
+        foreach(var side in new[]{Side.Black,Side.White}){
+            bool black=side==Side.Black,active=p.Turn==side && v.Result==null;var seat=black?v.Black:v.White;
+            var name=Table.Name(seat,!black && v.Black is Seat.Human);var labels=Stack(1);labels.VerticalAlignment=VerticalAlignment.Center;
+            var btn=Button(name+" ⌄",null,black?"black-seat":"white-seat");Flat(btn);btn.Padding=new(0);btn.MinHeight=0;btn.FontWeight=Microsoft.UI.Text.FontWeights.SemiBold;
+            btn.HorizontalAlignment=black?HorizontalAlignment.Left:HorizontalAlignment.Right;btn.Click+=(_,_)=>Choose(btn,seat,x=>table.SeatAt(side,x));labels.Children.Add(btn);
+            var status=Text(active?(seat is Seat.Human?T("play.turn.yours"):T("play.turn.side",("side",Table.SideName(side)))):T(black?"seat.plays_black":"seat.plays_white"),"caption",active?"action":"muted");
+            status.HorizontalAlignment=btn.HorizontalAlignment;labels.Children.Add(status);
+            var count=Text((black?p.BlackCount:p.WhiteCount).ToString(),"display",active?"ink":"muted");
+            double d=Narrow?24:32;var disc=new Border{Width=d+6,Height=d+6,CornerRadius=new(d),BorderThickness=new(active?1.7:0),BorderBrush=Ink("action"),Child=Stone(side,d),VerticalAlignment=VerticalAlignment.Center};
+            var stripe=Stack(N(Narrow?"space.xs":"space.s"),true);stripe.VerticalAlignment=VerticalAlignment.Center;stripe.HorizontalAlignment=black?HorizontalAlignment.Left:HorizontalAlignment.Right;
+            if(black){stripe.Children.Add(disc);stripe.Children.Add(labels);stripe.Children.Add(count);}else{stripe.Children.Add(count);stripe.Children.Add(labels);stripe.Children.Add(disc);}
+            Grid.SetColumn(stripe,black?0:2);row.Children.Add(stripe);
+        }
+        var ply=Text(T("play.move_number",("n",table.Index+(v.Result==null?1:0))),"label","ink");Grid.SetColumn(ply,1);row.Children.Add(ply);return row;
     }
     static (int score,bool exact)? ReadScore(GameView v,int i,Analysis? advice){if(advice?.Reply.Value is int h)return(h*(v.Positions[i].Turn==Side.Black?1:-1),advice.Reply.Exact);
         if(i==v.Plies.Length && v.Result?.BlackDiscs is int final)return(final*100,true);if(i<v.Plies.Length && v.Plies[i].Value is int value)return(value*(v.Positions[i].Turn==Side.Black?1:-1),v.Plies[i].Exact);return null;}
     static string Lead((int score,bool exact) v){var s=v.score;return T(v.exact?(s==0?"play.sure.draw":s>0?"play.sure.black_wins":"play.sure.white_wins"):(s==0?"play.lead.even":s>0?"play.lead.black":"play.lead.white"),("discs",Math.Abs(Discs(s))));}
     void Chart(StackPanel host,GameView v,int index,double width){
-        var title=Text(T("play.chart"),"heading");host.Children.Add(title);var c=new Canvas{Width=width,Height=180,Background=Ink("surface")};Identify(c,"chart");
-        double max=Math.Max(400,v.Plies.Select(p=>Math.Abs(p.Value??0)).DefaultIfEmpty().Max()),span=Math.Max(1,v.Plies.Length);
-        double X(int n)=>8+(width-16)*n/span;void Line(double x,double y,double xx,double yy,string col,double weight)=>c.Children.Add(new Line{X1=x,Y1=y,X2=xx,Y2=yy,Stroke=Ink(col),StrokeThickness=weight});
-        Line(0,90,width,90,"line",1);double? lx=null,ly=null;
-        for(int n=0;n<=v.Plies.Length;n++){if(ReadScore(v,n,null) is not {} sample)continue;double y=90-Math.Clamp(sample.score/max,-1,1)*62;
-            if(lx!=null)Line(lx.Value,ly!.Value,X(n),y,"ink",2);lx=X(n);ly=y;}Line(X(index),6,X(index),174,"action",1);
-        foreach(var (key,y) in new[]{("black",4d),("white",152d)}){var l=Text(T("play.chart."+key),"caption","muted");Canvas.SetLeft(l,8);Canvas.SetTop(l,y);c.Children.Add(l);}
-        c.PointerPressed+=(_,e)=>table.Inspect((int)Math.Round(Math.Clamp((e.GetCurrentPoint(c).Position.X-8)/(width-16),0,1)*span));host.Children.Add(c);
+        host.Children.Add(Text(T("play.chart"),"heading"));
+        var c=new Canvas{Width=width,Height=196,Background=ClearBrush()};Identify(c,"chart");
+        double max=Math.Max(400,Math.Max(v.Plies.Select(p=>Math.Abs(p.Value??0)).DefaultIfEmpty().Max(),Math.Abs(v.Result?.BlackDiscs??0)*100)),span=Math.Max(1,v.Plies.Length);
+        double X(int n)=>8+(width-16)*n/span;
+        void Line(double x,double y,double xx,double yy,string col,double weight)=>c.Children.Add(new Line{X1=x,Y1=y,X2=xx,Y2=yy,Stroke=Ink(col),StrokeThickness=weight,IsHitTestVisible=false});
+        var points=new List<Point>();for(int n=0;n<=v.Plies.Length;n++)if(ReadScore(v,n,null) is {} sample)points.Add(new Point(X(n),98-Math.Clamp(sample.score/max,-1,1)*65));
+        if(points.Count>1){var area=new Polygon{Fill=Ink("surfaceSunken"),Opacity=.46,IsHitTestVisible=false};
+            area.Points.Add(new Point(points[0].X,98));foreach(var pt in points)area.Points.Add(pt);area.Points.Add(new Point(points[^1].X,98));c.Children.Add(area);}
+        Line(0,98,width,98,"line",.7);
+        for(int n=1;n<points.Count;n++)Line(points[n-1].X,points[n-1].Y,points[n].X,points[n].Y,"ink",1.15);
+        Line(X(index),18,X(index),178,"faint",1);
+        if(ReadScore(v,index,null) is {} chosen){var marker=new Ellipse{Width=6,Height=6,Fill=Ink("ink"),IsHitTestVisible=false};Canvas.SetLeft(marker,X(index)-3);Canvas.SetTop(marker,95-Math.Clamp(chosen.score/max,-1,1)*65);c.Children.Add(marker);}
+        foreach(var (key,y) in new[]{("black",0d),("white",176d)}){var l=Text(T("play.chart."+key),"caption","muted");Canvas.SetTop(l,y);l.IsHitTestVisible=false;c.Children.Add(l);}
+        void Select(double x)=>table.Inspect((int)Math.Round(Math.Clamp((x-8)/(width-16),0,1)*span));
+        // The curve is the slider's visible track; the native peer supplies arrow keys and range access.
+        var scrub=new Slider{Width=width-16,Height=196,Minimum=0,Maximum=span,StepFrequency=1,Value=index,Opacity=.001,IsEnabled=v.Plies.Length>0};
+        Canvas.SetLeft(scrub,8);AutomationProperties.SetName(scrub,T("play.chart"));Identify(scrub,"chart-position");c.Children.Add(scrub);
+        bool dragging=false;
+        scrub.AddHandler(UIElement.PointerPressedEvent,new PointerEventHandler((_,_)=>dragging=true),true);
+        scrub.ValueChanged+=(_,e)=>{if(!dragging && (int)Math.Round(e.NewValue)!=table.Index){restorePlotFocus=scrub.FocusState==FocusState.Keyboard;table.Inspect((int)Math.Round(e.NewValue));}};
+        c.AddHandler(UIElement.PointerReleasedEvent,new PointerEventHandler((_,e)=>{dragging=false;Select(e.GetCurrentPoint(c).Position.X);}),true);
+        if(restorePlotFocus){restorePlotFocus=false;scrub.Loaded+=(_,_)=>scrub.Focus(FocusState.Keyboard);}host.Children.Add(c);
     }
     void Moves(StackPanel host,GameView v,int index){
-        host.Children.Add(Text(T("play.moves"),"heading"));var grid=new Grid{ColumnSpacing=3,RowSpacing=3};const int cols=4;
-        for(int i=0;i<cols;i++)grid.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});
-        Button? active=null;for(int j=0;j<v.Plies.Length;j++){if(j%cols==0)grid.RowDefinitions.Add(new(){Height=GridLength.Auto});int n=j+1;
-            var button=Button(n+"  "+Table.Square(v.Plies[j].Mv),()=>table.Inspect(n),"move-"+n,n==index);
-            button.FontSize=N("type.caption.size");button.Padding=new(3);button.HorizontalAlignment=HorizontalAlignment.Stretch;Grid.SetRow(button,j/cols);Grid.SetColumn(button,j%cols);grid.Children.Add(button);if(n==index)active=button;}
-        var scroll=Scroll(grid);scroll.MaxHeight=172;if(active!=null){int row=(index-1)/cols;scroll.Loaded+=(_,_)=>scroll.ChangeView(null,Math.Clamp((row+1)*(N("size.control")+3)-scroll.ViewportHeight,0,scroll.ScrollableHeight),null,true);}host.Children.Add(scroll);
+        var head=new Grid();head.Children.Add(Text(T("play.moves"),"heading"));var total=Text(v.Plies.Length.ToString(),"caption","muted");total.HorizontalAlignment=HorizontalAlignment.Right;head.Children.Add(total);host.Children.Add(head);
+        var grid=new Grid{ColumnSpacing=3,RowSpacing=2};const int cols=4;
+        for(int j=0;j<cols;j++)grid.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});
+        for(int j=0;j<v.Plies.Length;j++){if(j%cols==0)grid.RowDefinitions.Add(new(){Height=GridLength.Auto});int n=j+1;bool current=n==index;string name=Table.Square(v.Plies[j].Mv);
+            var b=Button(name,()=>table.Inspect(n),"move-"+n);Flat(b);b.Padding=new(4,1,4,1);b.MinHeight=28;b.CornerRadius=new(N("radius.tile"));b.HorizontalAlignment=HorizontalAlignment.Stretch;
+            if(current){b.Background=new SolidColorBrush(ColorOf("board.disc.black.mid"));if(Dark){b.BorderBrush=Ink("faint");b.BorderThickness=new(1);}}var row=Stack(N("space.xs"),true);
+            var ord=Text(n.ToString(),"caption","muted");var coord=Text(name,"label");if(current){ord.Foreground=new SolidColorBrush(ColorOf("color.dark.muted"));coord.Foreground=new SolidColorBrush(ColorOf("color.dark.ink"));}
+            row.Children.Add(ord);row.Children.Add(Stone(v.Positions[j].Turn,8));row.Children.Add(coord);b.Content=row;AutomationProperties.SetName(b,T("review.position",("n",n),("move",name)));
+            Grid.SetRow(b,j/cols);Grid.SetColumn(b,j%cols);grid.Children.Add(b);}
+        var scroll=Scroll(grid);scroll.MaxHeight=180;if(index>0){int row=(index-1)/cols;scroll.Loaded+=(_,_)=>scroll.ChangeView(null,Math.Clamp((row+1)*30-scroll.ViewportHeight,0,scroll.ScrollableHeight),null,true);}host.Children.Add(scroll);
     }
 }

@@ -24,30 +24,45 @@ internal sealed partial class TableWindow
         host.Children.Add(Text(T("series.title"),"title"));if(table.Contest==null){
             host.Children.Add(Text(T("series.setup"),"body","muted"));var row=Stack(N("space.s"),true);
             foreach(var first in new[]{true,false}){var btn=Button(Table.Name(first?a:b),null,first?"series-a":"series-b");btn.Click+=(_,_)=>Choose(btn,first?a:b,x=>{if(first)a=x;else b=x;Draw();});row.Children.Add(btn);}host.Children.Add(row);
-            var inputs=Stack(N("space.m"),true);var np=new NumberBox{Header=T("series.pairs"),Minimum=1,Maximum=VerumAppMethods.XotCount(),Value=pairs,Width=110,SpinButtonPlacementMode=NumberBoxSpinButtonPlacementMode.Compact};np.ValueChanged+=(_,e)=>{if(double.IsFinite(e.NewValue))pairs=(uint)Math.Max(1,e.NewValue);};inputs.Children.Add(np);
-            var limits=new ComboBox{Header=T("series.per_move")};foreach(var n in new[]{1,2,5,10,30})limits.Items.Add(T("unit.seconds",("n",n)));limits.SelectedIndex=Array.IndexOf(new[]{1,2,5,10,30},(int)seconds);limits.SelectionChanged+=(_,_)=>{if(limits.SelectedIndex>=0)seconds=new[]{1,2,5,10,30}[limits.SelectedIndex];};inputs.Children.Add(limits);host.Children.Add(inputs);
+            var inputs=Stack(N("space.m"),true);var np=new NumberBox{Header=T("series.pairs"),Minimum=1,Maximum=VerumAppMethods.XotCount(),Value=pairs,Width=110,SpinButtonPlacementMode=NumberBoxSpinButtonPlacementMode.Compact};Identify(np,"series-pairs");np.ValueChanged+=(_,e)=>{if(double.IsFinite(e.NewValue))pairs=(uint)Math.Max(1,e.NewValue);};inputs.Children.Add(np);
+            var limits=new ComboBox{Header=T("series.per_move")};Identify(limits,"series-time");foreach(var n in new[]{1,2,5,10,30})limits.Items.Add(T("unit.seconds",("n",n)));limits.SelectedIndex=Array.IndexOf(new[]{1,2,5,10,30},(int)seconds);limits.SelectionChanged+=(_,_)=>{if(limits.SelectedIndex>=0)seconds=new[]{1,2,5,10,30}[limits.SelectedIndex];};inputs.Children.Add(limits);host.Children.Add(inputs);
             host.Children.Add(Button(T("action.start"),()=>table.StartSeries(a,b,pairs,seconds),"start-series",true));
         }else{var s=table.Contest.View();host.Children.Add(Text(T("series.progress",("n",(s.Current??(uint)(s.Games.Length-1))+1),("total",s.Games.Length)),"body","muted"));
             host.Children.Add(Text($"{s.Wins} {T("series.win")}   {s.Draws} {T("series.draw")}   {s.Losses} {T("series.loss")}","heading"));
             if(s.DiscMargin is double d)host.Children.Add(Text(T("series.margin_per_game",("discs",Discs(d*100)))));
         }
     }
-    void ReviewPanel(StackPanel host){
-        host.Children.Add(Text(T("nav.review"),"title"));var row=Stack(N("space.s"),true);row.Children.Add(Button(T("action.import"),()=>_=FileIn(),"import"));row.Children.Add(Button(T("action.export"),()=>_=FileOut(),"export"));host.Children.Add(row);
-        if(table.View.Plies.Length==0){host.Children.Add(Text(T("review.empty"),"body","muted"));return;}
-        host.Children.Add(Text(T("review.mistakes"),"heading"));
-        if(table.Audited<table.View.Plies.Length){host.Children.Add(Text(T("review.analyzing"),"caption","muted"));host.Children.Add(new ProgressBar{Maximum=table.View.Plies.Length,Value=table.Audited});}
-        var cards=Stack(N("space.s"),true);
-        foreach(var side in new[]{Side.Black,Side.White}){
-            var lost=table.Losses.Where(x=>x.Side==side).ToArray();var group=Stack(N("space.xs"));var stats=Stack(N("space.xs"),true);
-            stats.Children.Add(Stone(side));stats.Children.Add(Text(Table.SideName(side),"label"));group.Children.Add(stats);group.Children.Add(Text(T("review.total_lost",("discs",(lost.Any(x=>!x.Exact)?"≈":"")+Discs(lost.Sum(x=>(long)x.Regret))),("count",lost.Length)),"label"));
-            cards.Children.Add(new Border{Child=group,Background=Ink("surface"),CornerRadius=new(N("radius.control")),Padding=new(N("space.s"))});}
-        host.Children.Add(cards);
-        var losses=table.Losses.OrderByDescending(l=>l.Regret).ToArray();var lossList=Stack(N("space.xs"));
-        if(losses.Length==0 && table.Audited>=table.View.Plies.Length)host.Children.Add(Text(T("review.none"),"body","muted"));
-        foreach(var l in losses){string title=T("review.position",("n",l.Ply+1),("move",Table.Square(l.Played)))+"   "+T("review.mistake",("discs",(l.Exact?"":"≈")+Discs(l.Regret)))+"\n"+T("review.better",("move",Table.Square(l.Best)));
-            var item=Button(title,()=>table.Inspect((int)l.Ply),"loss-"+l.Ply);var line=Stack(N("space.s"),true);line.Children.Add(Stone(l.Side));line.Children.Add(Text(title,"label","regret"));item.Content=line;lossList.Children.Add(item);}
-        if(losses.Length>0){var scroll=Scroll(lossList);scroll.MaxHeight=160;host.Children.Add(scroll);}
+    UIElement ReviewPage(){
+        var v=table.View;int i=table.Index;double gap=N(Narrow?"space.m":"space.xl");
+        double width=Math.Max(235,Math.Min(1120,root.ActualWidth-2*gap-14));var all=Stack(N("space.l"));all.Width=width;all.Margin=new(gap);all.HorizontalAlignment=HorizontalAlignment.Center;
+        var heading=new Grid();heading.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});heading.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+        var names=Stack(N("space.xs"));names.Children.Add(Text(T("nav.review"),"title"));var players=T("review.title",("black",Table.Name(v.Black)),("white",Table.Name(v.White,v.Black is Seat.Human)));
+        names.Children.Add(Text(players+(v.Result!=null?"    "+Table.Result(v):""),"body","muted"));heading.Children.Add(names);var files=Stack(N("space.s"),true);
+        files.Children.Add(Tool("action.import","import",()=>_=FileIn(),"import"));files.Children.Add(Tool("action.export","export",()=>_=FileOut(),"export"));
+        if(!Narrow){files.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(files,1);heading.Children.Add(files);}all.Children.Add(heading);if(Narrow)all.Children.Add(files);
+        if(v.Plies.Length==0){all.Children.Add(Text(T("review.empty"),"body","muted"));return all;}
+        Chart(all,v,i,width);var columns=Stack(gap,!Narrow);all.Children.Add(columns);
+        var play=Stack(N("space.s"));play.Width=Narrow?width:Math.Min(466,(width-gap)*.43);columns.Children.Add(play);
+        board=new(table);var area=new Grid{Width=play.Width,Height=play.Width};area.Children.Add(board);play.Children.Add(area);
+        var selected=table.Losses.FirstOrDefault(x=>x.Ply==i);board.Draw(v,i,pref,Dark,null,false,selected);
+        var steps=Stack(N("space.s"),true);steps.HorizontalAlignment=HorizontalAlignment.Center;
+        foreach(var (glyph,target) in new[]{("first",0),("prev",Math.Max(0,i-1)),("next",Math.Min(i+1,v.Plies.Length)),("last",v.Plies.Length)}){
+            var step=Button(T("play.move_number",("n",target)),()=>table.Inspect(target),"step-"+glyph);Flat(step);step.Content=Glyph(glyph,Ink("ink"));steps.Children.Add(step);}
+        play.Children.Add(steps);play.Children.Add(Tool("action.redo_here","branch",()=>{page="play";table.Branch();},"branch"));
+        var losses=Stack(N("space.m"));losses.Width=Narrow?width:width-play.Width-gap;columns.Children.Add(losses);losses.Children.Add(Text(T("review.mistakes"),"heading"));
+        if(table.Audited<v.Plies.Length){losses.Children.Add(Text(T("review.analyzing"),"caption","muted"));losses.Children.Add(new ProgressBar{Maximum=v.Plies.Length,Value=table.Audited});}
+        var cards=new Grid{ColumnSpacing=N("space.s")};foreach(var side in new[]{Side.Black,Side.White}){cards.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});
+            var lost=table.Losses.Where(x=>x.Side==side).ToArray();var group=Stack(N("space.s"));var name=Stack(N("space.xs"),true);name.Children.Add(Stone(side,11));name.Children.Add(Text(Table.SideName(side),"label"));group.Children.Add(name);
+            group.Children.Add(Text(T("review.total_lost",("discs",(lost.Any(x=>!x.Exact)?"≈":"")+Discs(lost.Sum(x=>(long)x.Regret))),("count",lost.Length)),"heading"));
+            var box=new Border{Child=group,Background=Ink("surface"),CornerRadius=new(N("radius.card")),Padding=new(N("space.m"))};Grid.SetColumn(box,side==Side.Black?0:1);cards.Children.Add(box);}losses.Children.Add(cards);
+        if(table.Losses.Count==0 && table.Audited==v.Plies.Length)losses.Children.Add(Text(T("review.none"),"body","muted"));
+        foreach(var l in table.Losses.OrderByDescending(x=>x.Regret)){
+            string played=Table.Square(l.Played),title=T("play.move_number",("n",l.Ply+1)),better=T("review.better",("move",Table.Square(l.Best))),lost=T("review.mistake",("discs",(l.Exact?"":"≈")+Discs(l.Regret)));
+            var item=Button(title,()=>table.Inspect((int)l.Ply),"loss-"+l.Ply);Flat(item);item.Padding=new(N("space.s"),N("space.xs"),N("space.s"),N("space.xs"));item.HorizontalAlignment=HorizontalAlignment.Stretch;item.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+            var row=new Grid();row.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
+            var left=Stack(N("space.xs"),true);left.Children.Add(Text(title,"caption","muted"));left.Children.Add(Stone(l.Side,10));left.Children.Add(Text(played,"label"));left.Children.Add(Text(better,"caption","muted"));row.Children.Add(left);
+            var delta=Text(lost,"label","regret");Grid.SetColumn(delta,1);row.Children.Add(delta);item.Content=row;AutomationProperties.SetName(item,title+" "+played+" "+better+" "+lost);losses.Children.Add(item);losses.Children.Add(new Border{Height=1,Background=Ink("line")});}
+        return all;
     }
     async Task FileIn(){
         var pick=new FileOpenPicker();WinRT.Interop.InitializeWithWindow.Initialize(pick,WinRT.Interop.WindowNative.GetWindowHandle(this));pick.FileTypeFilter.Add(".games");

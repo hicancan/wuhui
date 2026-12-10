@@ -110,7 +110,7 @@ internal sealed class Table
     public static string SideName(Side side)=>T(side==Side.Black?"side.black":"side.white");
     public static string Name(Seat seat,bool second=false)=> seat switch{
         Seat.Human=>T(second?"seat.opponent":"seat.you"), Seat.Verum v=>T("seat.verum",("level",T("level."+v.Level.ToString().ToLowerInvariant()))),_=>T("seat.remote")};
-    public static string Square(byte sq)=>sq==64?"—":VerumAppMethods.MoveName(sq).ToUpperInvariant();
+    public static string Square(byte sq)=>sq==64?T("move.pass_short"):VerumAppMethods.MoveName(sq).ToUpperInvariant();
     public static string Result(GameView v){
         var r=v.Result!;var p=v.Positions[^1];
         if(r.End is End.TimeForfeit t)return T("play.over.time",("side",SideName(t.Side)));
