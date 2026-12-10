@@ -79,8 +79,9 @@ uv run --with websockets python .\examples\external_ws_player.py --port 9002
 
 ```powershell
 cd train
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"  # uv sync builds the kernel bindings (crates/verum-py)
 uv sync
-.\.venv\Scripts\python.exe train_pattern.py --data data\gen6a_d12_pv.bin data\gen6b_d12_div.bin data\gen7a_d12_pv.bin data\gen7b_d12_div.bin data\gen11a_d12_pv.bin data\gen11b_d12_div.bin --out ..\weights\pattern.bin --stages 30 --iters 150 --nnue-hidden 64 --nnue-epochs 10 --mpc-csv data\mpc_v11_h64.csv
+.\.venv\Scripts\python.exe train.py --data data\gen6a_d12_pv.games data\gen6b_d12_div.games data\gen7a_d12_pv.games data\gen7b_d12_div.games data\gen11a_d12_pv.games data\gen11b_d12_div.games --out ..\weights\model.bin --iters 150 --nnue-epochs 10 --mpc-csv data\mpc.csv
 ```
 
 ## Documentation

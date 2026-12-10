@@ -4,7 +4,7 @@ pub mod audit;
 pub mod board;
 pub mod engine;
 pub mod game;
-mod model;
+pub mod model;
 mod search;
 
 pub use board::{Move, OthelloState, Score, Side, final_score_centi};

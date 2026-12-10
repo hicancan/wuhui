@@ -5,9 +5,10 @@
 //! - `b"VRMW"`, `u16` version `1`, `u16` number of Multi-ProbCut entries
 //! - `lin: [i16; STAGES * PACKED_STRIDE]`: per stage, the reduced pattern classes, 32 + 32
 //!   mobility bins and the bias (centi-discs)
-//! - `emb: [i8; (PACKED_STRIDE - 1) * HIDDEN]`: one residual embedding row per class and bin
-//! - `st_bias: [i16; STAGES * HIDDEN]` (scale 64), `out_w: [i16; STAGES * HIDDEN]` (SCReLU
-//!   scale 400), `out_b: [i16; STAGES]` (centi-discs)
+//! - `emb: [i8; (PACKED_STRIDE - 1) * HIDDEN]` (`ACT_SCALE`): one residual embedding row per
+//!   class and bin
+//! - `st_bias: [i16; STAGES * HIDDEN]` (`ACT_SCALE`), `out_w: [i16; STAGES * HIDDEN]`
+//!   (`OUT_SCALE`), `out_b: [i16; STAGES]` (centi-discs)
 //! - per Multi-ProbCut entry: `u8` stage, `u8` depth, `u8` shallow depth, `f32` a, b, sigma
 
 use crate::model::features::PACKED_STRIDE;
@@ -18,7 +19,7 @@ const VERSION: u16 = 1;
 const MPC_ENTRY_BYTES: usize = 15;
 
 /// The shipped model file.
-pub(crate) const EMBEDDED: &[u8] = include_bytes!(concat!(
+pub const EMBEDDED: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../weights/model.bin"
 ));

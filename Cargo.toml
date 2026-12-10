@@ -5,6 +5,14 @@ members = [
     "crates/verum-protocol",
     "crates/verum-cli",
     "crates/verum-wasm",
+    "crates/verum-py",
+]
+# The Python extension is built by maturin (`train/`); the plain build needs no Python.
+default-members = [
+    "crates/verum",
+    "crates/verum-protocol",
+    "crates/verum-cli",
+    "crates/verum-wasm",
 ]
 
 [workspace.package]
@@ -26,6 +34,8 @@ tokio-tungstenite = "0.26"
 futures-util = "0.3"
 wasm-bindgen = "0.2.130"
 js-sys = "0.3"
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+numpy = "0.30"
 
 [profile.release]
 opt-level = 3
