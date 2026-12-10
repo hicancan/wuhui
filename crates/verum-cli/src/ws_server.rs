@@ -3,8 +3,7 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
-use verum::search::AlphaBetaEngine;
-use verum::{Othello, OthelloState, PatternEval, SearchBudget};
+use verum::{Engine, OthelloState, PatternEval, SearchBudget};
 use verum_protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 
 pub async fn run_ws_server(
@@ -28,7 +27,7 @@ pub async fn run_ws_server(
             };
             println!("[ws] client connected: {peer}");
             let (mut write, mut read) = ws_stream.split();
-            let mut ab = AlphaBetaEngine::<Othello>::new(tt_mb);
+            let mut engine = Engine::new(eval, tt_mb, threads);
 
             while let Some(Ok(msg)) = read.next().await {
                 if !msg.is_text() {
@@ -62,8 +61,7 @@ pub async fn run_ws_server(
                                 .as_ref()
                                 .map(SearchBudget::from)
                                 .unwrap_or_else(|| SearchBudget::time_ms(800).with_analysis());
-                            let res = ab.search_parallel(&state, sb, eval.as_ref(), threads);
-                            EngineMessage::from_search_result(id, &res)
+                            EngineMessage::from_search_result(id, &engine.think(&state, sb))
                         }
                     },
                     Err(e) => EngineMessage::Error {

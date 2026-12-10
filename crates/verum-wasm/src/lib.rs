@@ -1,6 +1,6 @@
 use serde::Serialize;
-use verum::search::AlphaBetaEngine;
-use verum::{Move, Othello, OthelloState, PatternEval, SearchBudget, Side, decode_pattern, final_score_centi};
+use std::sync::Arc;
+use verum::{Engine, Move, OthelloState, SearchBudget, Side, decode_pattern, final_score_centi};
 use verum_protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 use wasm_bindgen::prelude::*;
 
@@ -55,25 +55,21 @@ fn snapshot_of(s: &OthelloState) -> StateSnapshot {
 /// Zero-server browser WASM engine & single source of truth for Othello rules.
 #[wasm_bindgen]
 pub struct WasmEngine {
-    ab: AlphaBetaEngine<Othello>,
-    pattern: Option<PatternEval>,
+    engine: Option<Engine>,
 }
 
 #[wasm_bindgen]
 impl WasmEngine {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
-        Self {
-            ab: AlphaBetaEngine::new(16),
-            pattern: None,
-        }
+        Self { engine: None }
     }
 
     /// Load the pattern evaluator from a binary `weights.bin` buffer.
     pub fn load_weights(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         let eval =
             decode_pattern(bytes).map_err(|e| JsValue::from_str(&format!("bad weights: {e}")))?;
-        self.pattern = Some(eval);
+        self.engine = Some(Engine::new(Arc::new(eval), 16, 1));
         Ok(())
     }
 
@@ -115,7 +111,7 @@ impl WasmEngine {
             },
             Ok(ClientMessage::Think {
                 id, board, turn, budget, ..
-            }) => match (OthelloState::from_grid(&board, turn), self.pattern.as_ref()) {
+            }) => match (OthelloState::from_grid(&board, turn), self.engine.as_mut()) {
                 (_, None) => EngineMessage::Error {
                     id,
                     message: "weights not loaded".into(),
@@ -128,12 +124,12 @@ impl WasmEngine {
                     id,
                     message: "position is terminal".into(),
                 },
-                (Some(state), Some(eval)) => {
+                (Some(state), Some(engine)) => {
                     let sb = budget
                         .as_ref()
                         .map(SearchBudget::from)
                         .unwrap_or_else(|| SearchBudget::time_ms(600).with_analysis());
-                    EngineMessage::from_search_result(id, &self.ab.search(&state, sb, eval))
+                    EngineMessage::from_search_result(id, &engine.think(&state, sb))
                 }
             },
             Err(e) => EngineMessage::Error {

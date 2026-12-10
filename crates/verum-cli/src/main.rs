@@ -9,10 +9,9 @@ use std::io::{BufRead, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use verum::search::AlphaBetaEngine;
 use verum::{
-    ActionBuf, Certainty, Evaluator, Game, Move, Othello, OthelloState, PatternEval, SearchBudget,
-    Side, Stopwatch, decode_pattern,
+    ActionBuf, Certainty, Engine, Evaluator, Game, Move, Othello, OthelloState, PatternEval,
+    SearchBudget, Side, Stopwatch, decode_pattern,
 };
 use ws_server::run_ws_server;
 
@@ -112,9 +111,9 @@ enum Cmd {
     },
 }
 
-fn load_eval(path: &Path) -> PatternEval {
+fn load_eval(path: &Path) -> Arc<PatternEval> {
     let bytes = fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    decode_pattern(&bytes).unwrap_or_else(|e| panic!("decode {}: {e}", path.display()))
+    Arc::new(decode_pattern(&bytes).unwrap_or_else(|e| panic!("decode {}: {e}", path.display())))
 }
 
 /// Binary sample record (24 bytes, packed little-endian):
@@ -138,7 +137,7 @@ fn cmd_selfplay(
         .into_par_iter()
         .flat_map(|g_idx| {
             let mut rng = StdRng::seed_from_u64(seed.wrapping_add((g_idx as u64).wrapping_mul(0x9e37_79b9)));
-            let mut ab = AlphaBetaEngine::<Othello>::new(8);
+            let mut engine = Engine::new(Arc::clone(&eval), 8, 1);
             let mut buf = ActionBuf::new();
             let mut state = OthelloState::INITIAL;
             let mut traj: Vec<(u64, u64, Side, u8, u8, u8, i16)> = Vec::with_capacity(60);
@@ -171,7 +170,7 @@ fn cmd_selfplay(
                 } else {
                     depth
                 };
-                let res = ab.search(&state, SearchBudget::depth(target_depth), &eval);
+                let res = engine.think(&state, SearchBudget::depth(target_depth));
 
                 let (me, opp) = state.me_opp();
                 let is_exact = if res.certainty == Certainty::Exact { 1u8 } else { 0u8 };
@@ -256,7 +255,8 @@ fn cmd_mpc_data(weights: &Path, out: &PathBuf, samples: usize, seed: u64) {
     let mut rng = StdRng::seed_from_u64(seed);
     let mut positions = Vec::with_capacity(samples);
     let mut buf = ActionBuf::new();
-    let mut ab_gen = AlphaBetaEngine::<Othello>::new(2).with_mpc(false);
+    let mut gen_engine = Engine::new(Arc::clone(&eval), 2, 1);
+    gen_engine.set_mpc(false);
     while positions.len() < samples {
         let mut s = OthelloState::INITIAL;
         let stop_ply = rng.gen_range(6..=46);
@@ -272,7 +272,7 @@ fn cmd_mpc_data(weights: &Path, out: &PathBuf, samples: usize, seed: u64) {
             let mv = if step < 8 || rng.gen_bool(0.25) {
                 acts[rng.gen_range(0..acts.len())]
             } else {
-                ab_gen.search(&s, SearchBudget::depth(2), &eval).best_action
+                gen_engine.think(&s, SearchBudget::depth(2)).best_action
             };
             s = Othello::apply(&s, mv);
         }
@@ -294,7 +294,8 @@ fn cmd_mpc_data(weights: &Path, out: &PathBuf, samples: usize, seed: u64) {
         .into_par_iter()
         .enumerate()
         .flat_map(|(pos_idx, s)| {
-            let mut ab = AlphaBetaEngine::<Othello>::new(8).with_mpc(false);
+            let mut engine = Engine::new(Arc::clone(&eval), 8, 1);
+            engine.set_mpc(false);
             let stage = eval.stage_for_ply(s.ply());
             let mut local = Vec::new();
             let mut cache = [0i32; 15];
@@ -306,7 +307,7 @@ fn cmd_mpc_data(weights: &Path, out: &PathBuf, samples: usize, seed: u64) {
             cache[0] = eval.evaluate(&s);
             computed[0] = true;
             for d in 1..=cap {
-                cache[d as usize] = ab.search(&s, SearchBudget::depth(d), &eval).score;
+                cache[d as usize] = engine.think(&s, SearchBudget::depth(d)).score;
                 computed[d as usize] = true;
             }
             for &(dd, sd) in &PAIRS {
@@ -407,8 +408,7 @@ fn cmd_gtp(
     game_time_sec: Option<f64>,
     tt_mb: usize,
 ) {
-    let eval = load_eval(weights);
-    let mut ab = AlphaBetaEngine::<Othello>::new(tt_mb);
+    let mut engine = Engine::new(load_eval(weights), tt_mb, threads);
     let mut state = OthelloState::INITIAL;
     let mut history: Vec<OthelloState> = Vec::with_capacity(64);
     let mut buf = ActionBuf::new();
@@ -492,7 +492,7 @@ fn cmd_gtp(
                 if args.first().and_then(|s| s.parse::<u32>().ok()) == Some(8) {
                     state = OthelloState::INITIAL;
                     history.clear();
-                    ab.clear_tt();
+                    engine.clear();
                     rem_ms = [init_game_ms, init_game_ms];
                     solved_exact = [false, false];
                     write_ok(&mut out, id, "");
@@ -504,7 +504,7 @@ fn cmd_gtp(
             "clear_board" => {
                 state = OthelloState::INITIAL;
                 history.clear();
-                ab.clear_tt();
+                engine.clear();
                 rem_ms = [init_game_ms, init_game_ms];
                 solved_exact = [false, false];
                 write_ok(&mut out, id, "");
@@ -622,23 +622,21 @@ fn cmd_gtp(
                         acts.len(),
                         solved_exact[side_idx],
                     );
-                    ab.set_mpc(true);
+                    engine.set_mpc(true);
                     let sw = Stopwatch::start_new();
-                    let res =
-                        ab.search_parallel(&state, SearchBudget::time_ms(ms), &eval, threads);
+                    let res = engine.think(&state, SearchBudget::time_ms(ms));
                     rem_ms[side_idx] = (rem_ms[side_idx] - sw.elapsed_ms()).max(20.0);
                     if res.certainty == Certainty::Exact {
                         solved_exact[side_idx] = true;
                     }
                     res.best_action
                 } else if let Some(ms) = per_move_ms {
-                    ab.set_mpc(true);
-                    ab.search_parallel(&state, SearchBudget::time_ms(ms), &eval, threads)
-                        .best_action
+                    engine.set_mpc(true);
+                    engine.think(&state, SearchBudget::time_ms(ms)).best_action
                 } else {
                     let (use_mpc, budget) = level_search_spec(fixed_level, empties);
-                    ab.set_mpc(use_mpc);
-                    ab.search_parallel(&state, budget, &eval, threads).best_action
+                    engine.set_mpc(use_mpc);
+                    engine.think(&state, budget).best_action
                 };
 
                 if commit {
@@ -747,9 +745,8 @@ fn parse_obf_line(line: &str) -> Option<(OthelloState, Option<(i32, Vec<Move>)>)
 }
 
 fn cmd_search(file: &PathBuf, weights: &Path, depth: Option<u8>, tt_mb: usize) {
-    let eval = load_eval(weights);
     let content = fs::read_to_string(file).expect("read suite");
-    let mut ab = AlphaBetaEngine::<Othello>::new(tt_mb).with_mpc(true);
+    let mut engine = Engine::new(load_eval(weights), tt_mb, 1);
     let (mut total, mut wrong, mut total_nodes, mut total_ms) = (0usize, 0usize, 0u64, 0.0f64);
     for raw in content.lines() {
         let Some((state, expected)) = parse_obf_line(raw) else {
@@ -757,9 +754,9 @@ fn cmd_search(file: &PathBuf, weights: &Path, depth: Option<u8>, tt_mb: usize) {
         };
         total += 1;
         let empties = state.empty_count();
-        ab.clear_tt();
+        engine.clear();
         let target = depth.unwrap_or((empties as u8).saturating_add(2));
-        let res = ab.search(&state, SearchBudget::depth(target), &eval);
+        let res = engine.think(&state, SearchBudget::depth(target));
         let verdict = match (&expected, depth) {
             (Some((score, moves)), None) => {
                 if res.certainty == Certainty::Exact
@@ -800,9 +797,8 @@ fn cmd_solve_obf(
     wipeout_nodes: u64,
     certificate_dir: Option<PathBuf>,
 ) {
-    let eval = load_eval(weights);
     let content = fs::read_to_string(file).expect("read obf file");
-    let mut ab = AlphaBetaEngine::<Othello>::new(tt_mb).with_mpc(true);
+    let mut engine = Engine::new(load_eval(weights), tt_mb, threads);
 
     let mut total_nodes = 0u64;
     let mut total_ms = 0.0f64;
@@ -815,11 +811,11 @@ fn cmd_solve_obf(
         };
         total += 1;
         let empties = state.empty_count();
-        ab.clear_tt();
+        engine.clear();
 
         let probe_start = std::time::Instant::now();
         let (proof, probe_nodes) = if wipeout_nodes != 0 {
-            verum::search::proof::prove(&state, &eval, wipeout_nodes)
+            engine.prove_wipeout(&state, wipeout_nodes)
         } else {
             (None, 0)
         };
@@ -839,12 +835,8 @@ fn cmd_solve_obf(
                 (p.best, 6400, Certainty::Exact, probe_nodes, probe_ms)
             }
             None => {
-                let res = ab.search_parallel(
-                    &state,
-                    SearchBudget::depth((empties as u8).saturating_add(2)),
-                    &eval,
-                    threads,
-                );
+                let res =
+                    engine.think(&state, SearchBudget::depth((empties as u8).saturating_add(2)));
                 (
                     res.best_action,
                     res.score,
@@ -942,7 +934,7 @@ async fn main() {
             tt_mb,
             threads,
         } => {
-            run_ws_server(&bind, Arc::new(load_eval(&weights)), tt_mb, threads)
+            run_ws_server(&bind, load_eval(&weights), tt_mb, threads)
                 .await
                 .expect("ws server error");
         }
