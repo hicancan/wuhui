@@ -804,6 +804,9 @@ fn parse_gtp_color(tok: &str) -> Option<Side> {
     }
 }
 
+// The special exact-endgame clock band ends here. Both decision policies use one boundary.
+const GTP_ENDGAME_BAND_HIGH: u32 = 27;
+
 fn allocate_gtp_budget_ms(rem_ms: f64, empties: u32, n_legal: usize, solved_exact: bool) -> u64 {
     if n_legal <= 1 {
         return 15;
@@ -812,7 +815,7 @@ fn allocate_gtp_budget_ms(rem_ms: f64, empties: u32, n_legal: usize, solved_exac
     if solved_exact {
         return (avail * 0.25).min(400.0).max(25.0) as u64;
     }
-    if (21..=27).contains(&empties) {
+    if (21..=GTP_ENDGAME_BAND_HIGH).contains(&empties) {
         return (avail * 0.46).min(3400.0).max(30.0) as u64;
     }
     let rem_my_moves = ((empties as f64 - 21.0).max(0.0) / 2.0 + 1.5).max(2.2);
@@ -870,7 +873,10 @@ fn run_gtp_search(
     threads: usize,
 ) -> gamecore::SearchResult<Move> {
     match eval {
-        LoadedEval::Pattern(p) => ab.search_parallel(state, budget, p.as_ref(), threads),
+        LoadedEval::Pattern(p) => ab.search_parallel_with_pv_deferral(
+            state, budget, p.as_ref(), threads,
+            budget.max_time_ms.is_some() && state.empty_count() > GTP_ENDGAME_BAND_HIGH,
+        ),
         LoadedEval::Heuristic(h) => ab.search_parallel(state, budget, h, threads),
         LoadedEval::ResNet(r) => ab.search(state, budget, r.as_ref()),
     }

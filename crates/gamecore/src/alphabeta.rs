@@ -255,6 +255,7 @@ struct YbwcPool<G: Game> {
     cv: Condvar,
     active_count: AtomicUsize,
     max_active: usize,
+    defer_shallow_pv: bool,
     global_stop: Arc<AtomicBool>,
     stopwatch: Stopwatch,
     max_time_ms: Option<f64>,
@@ -268,6 +269,7 @@ impl<G: Game> YbwcPool<G> {
             cv: Condvar::new(),
             active_count: AtomicUsize::new(0),
             max_active: (n_threads * 3).max(8),
+            defer_shallow_pv: false,
             global_stop,
             stopwatch: Stopwatch::start_new(),
             max_time_ms,
@@ -504,6 +506,16 @@ impl<G: Game> AlphaBetaEngine<G> {
         eval: &E,
         threads: usize,
     ) -> SearchResult<G::Action> {
+        self.search_parallel_with_pv_deferral(root, budget, eval, threads, false)
+    }
+
+    /// Match decision hint: finish short heuristic PV siblings serially, preserving the
+    /// root, null-window, deeper and full endgame search paths. Off for ordinary callers.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn search_parallel_with_pv_deferral<E: Evaluator<G>>(
+        &mut self, root: &G::State, budget: SearchBudget, eval: &E, threads: usize,
+        defer_shallow_pv: bool,
+    ) -> SearchResult<G::Action> {
         let n_threads = threads.max(1);
         if n_threads == 1 {
             return self.search(root, budget, eval);
@@ -513,11 +525,13 @@ impl<G: Game> AlphaBetaEngine<G> {
         let stop = Arc::new(AtomicBool::new(false));
         let extra_nodes = Arc::new(AtomicU64::new(0));
         let tt = Arc::clone(&self.tt);
-        let pool = Arc::new(YbwcPool::new(
+        let mut pool = YbwcPool::new(
             n_threads,
             Arc::clone(&stop),
             budget.max_time_ms.map(|m| m as f64),
-        ));
+        );
+        pool.defer_shallow_pv = defer_shallow_pv;
+        let pool = Arc::new(pool);
 
         let mut res = std::thread::scope(|s| {
             for _tid in 1..n_threads {
@@ -2429,6 +2443,8 @@ impl<G: Game> AlphaBetaEngine<G> {
             && remaining >= YBWC_MIN_MOVES
             && !self.in_ordering
             && let Some(pool) = self.ybwc.clone()
+            && !(pool.defer_shallow_pv && is_pv && self.use_mpc && !self.in_iid
+                && !is_endgame_solve && depth <= YBWC_MIN_DEPTH + 1)
             && pool.can_split()
         {
             let rem_moves: Vec<(G::Action, G::State)> = (loop_start..n_acts)
