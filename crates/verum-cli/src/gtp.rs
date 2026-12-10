@@ -1,11 +1,10 @@
 //! `gtp`: the engine seat behind the Go Text Protocol (v2) on stdin/stdout.
 
 use std::io::{BufRead, BufWriter, Write};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use verum::engine::{Engine, EngineSeat, Pace};
 use verum::game::{Clocks, GameRecord, Ply, Seat, TimeControl};
-use verum::{Move, OthelloState, PatternEval, Side};
+use verum::{Move, OthelloState, Side};
 
 const COMMANDS: &[&str] = &[
     "protocol_version",
@@ -67,14 +66,13 @@ impl Board {
 }
 
 pub fn run(
-    eval: Arc<PatternEval>,
     threads: usize,
     level: u8,
     time_ms: Option<u64>,
     game_time_sec: Option<f64>,
     tt_mb: usize,
 ) {
-    let mut seat = EngineSeat::new(Engine::new(eval, tt_mb, threads), Pace::Level(level));
+    let mut seat = EngineSeat::new(Engine::new(tt_mb, threads), Pace::Level(level));
     let mut board = Board::new();
     let mut clocks = Clocks::new(TimeControl {
         game: game_time_sec.map(Duration::from_secs_f64),

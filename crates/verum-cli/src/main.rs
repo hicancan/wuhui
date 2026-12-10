@@ -5,9 +5,6 @@ mod search;
 mod ws_server;
 
 use clap::{Parser, Subcommand};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use verum::{PatternEval, decode_pattern};
 
 #[derive(Parser)]
 #[command(
@@ -36,8 +33,6 @@ enum Cmd {
     Search(search::SearchArgs),
     /// Go Text Protocol (GTP v2) engine on stdin/stdout.
     Gtp {
-        #[arg(long, default_value = "weights/pattern.bin")]
-        weights: PathBuf,
         #[arg(short = 't', long, default_value_t = 1)]
         threads: usize,
         /// Strength level used when no clock is set.
@@ -56,18 +51,11 @@ enum Cmd {
     Serve {
         #[arg(long, default_value = "127.0.0.1:9001")]
         bind: String,
-        #[arg(long, default_value = "weights/pattern.bin")]
-        weights: PathBuf,
         #[arg(long, default_value_t = 64)]
         tt_mb: usize,
         #[arg(long, default_value_t = 1)]
         threads: usize,
     },
-}
-
-fn load_eval(path: &Path) -> Arc<PatternEval> {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-    Arc::new(decode_pattern(&bytes).unwrap_or_else(|e| panic!("decode {}: {e}", path.display())))
 }
 
 #[tokio::main]
@@ -76,31 +64,18 @@ async fn main() {
         Cmd::Match(args) => arena::run(args),
         Cmd::Search(args) => search::run(args),
         Cmd::Gtp {
-            weights,
             threads,
             level,
             time_ms,
             game_time_sec,
             tt_mb,
-        } => gtp::run(
-            load_eval(&weights),
-            threads,
-            level,
-            time_ms,
-            game_time_sec,
-            tt_mb,
-        ),
+        } => gtp::run(threads, level, time_ms, game_time_sec, tt_mb),
         Cmd::Serve {
             bind,
-            weights,
             tt_mb,
             threads,
-        } => run_serve(&bind, load_eval(&weights), tt_mb, threads).await,
+        } => ws_server::run_ws_server(&bind, tt_mb, threads)
+            .await
+            .expect("ws server error"),
     }
-}
-
-async fn run_serve(bind: &str, eval: Arc<PatternEval>, tt_mb: usize, threads: usize) {
-    ws_server::run_ws_server(bind, eval, tt_mb, threads)
-        .await
-        .expect("ws server error");
 }

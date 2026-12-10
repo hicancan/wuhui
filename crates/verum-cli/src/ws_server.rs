@@ -1,14 +1,12 @@
 use futures_util::{SinkExt, StreamExt};
-use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
-use verum::{Engine, OthelloState, PatternEval, SearchBudget};
+use verum::{Engine, OthelloState, SearchBudget};
 use verum_protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 
 pub async fn run_ws_server(
     bind: &str,
-    eval: Arc<PatternEval>,
     tt_mb: usize,
     threads: usize,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -19,7 +17,6 @@ pub async fn run_ws_server(
 
     loop {
         let (stream, peer) = listener.accept().await?;
-        let eval = Arc::clone(&eval);
         tokio::spawn(async move {
             let Ok(ws_stream) = accept_async(stream).await else {
                 eprintln!("[ws] handshake failed from {peer}");
@@ -27,7 +24,7 @@ pub async fn run_ws_server(
             };
             println!("[ws] client connected: {peer}");
             let (mut write, mut read) = ws_stream.split();
-            let mut engine = Engine::new(eval, tt_mb, threads);
+            let mut engine = Engine::new(tt_mb, threads);
 
             while let Some(Ok(msg)) = read.next().await {
                 if !msg.is_text() {

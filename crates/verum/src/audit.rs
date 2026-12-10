@@ -122,22 +122,9 @@ mod tests {
     use super::*;
     use crate::game::Ply;
 
-    fn engine() -> Engine {
-        let bytes = std::fs::read(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../weights/pattern.bin"
-        ))
-        .expect("weights/pattern.bin");
-        Engine::new(
-            std::sync::Arc::new(crate::decode_pattern(&bytes).unwrap()),
-            16,
-            1,
-        )
-    }
-
     #[test]
     fn exact_regret_is_zero_for_best_moves_and_positive_for_a_blunder() {
-        let mut e = engine();
+        let mut e = Engine::new(16, 1);
         // A 14-empty start reached by shallow self-play, then played out exactly.
         let mut pos = OthelloState::INITIAL;
         while pos.empty_count() > 14 || pos.legal_mask().count_ones() < 2 {

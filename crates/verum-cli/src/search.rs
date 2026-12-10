@@ -21,8 +21,6 @@ pub struct SearchArgs {
     /// `.games` record: audit the regret of every move with a choice.
     #[arg(long)]
     games: Option<PathBuf>,
-    #[arg(long, default_value = "weights/pattern.bin")]
-    weights: PathBuf,
     /// Search depth; without it every position is solved exactly.
     #[arg(long)]
     depth: Option<u8>,
@@ -48,8 +46,7 @@ pub struct SearchArgs {
 }
 
 pub fn run(a: SearchArgs) {
-    let eval = crate::load_eval(&a.weights);
-    let engine = || Engine::new(eval.clone(), a.tt_mb, 1);
+    let engine = || Engine::new(a.tt_mb, 1);
     match (&a.file, &a.games, a.calibrate) {
         (Some(file), _, _) => suite(
             &mut engine(),

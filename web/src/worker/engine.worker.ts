@@ -3,38 +3,14 @@ import init, { WasmEngine } from '../wasm-pkg/verum_wasm';
 
 let engine: WasmEngine | null = null;
 
-async function tryLoadWeight(url: string): Promise<number> {
-  try {
-    const resp = await fetch(url);
-    if (!resp.ok) return 0;
-    const buf = new Uint8Array(await resp.arrayBuffer());
-    if (buf.byteLength < 16) return 0;
-    engine!.load_weights(buf);
-    return buf.byteLength;
-  } catch {
-    return 0;
-  }
-}
-
 self.onmessage = async (ev: MessageEvent) => {
   const { reqId, cmd, payload } = ev.data;
   try {
     if (cmd === 'init') {
       await init();
       engine = new WasmEngine();
-      const patternBytes = await tryLoadWeight('/weights/pattern.bin');
       const initial = JSON.parse(engine.initial_state_json());
-      self.postMessage({
-        reqId,
-        ok: true,
-        data: {
-          initial,
-          models: {
-            pattern: patternBytes > 0,
-            patternBytes,
-          },
-        },
-      });
+      self.postMessage({ reqId, ok: true, data: { initial } });
       return;
     }
 

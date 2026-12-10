@@ -7,7 +7,7 @@ use super::MAX_SCORE;
 use super::Search;
 use super::tt::SEL_FULL_WIDTH;
 use crate::board::{OthelloState, Score};
-use crate::model::PatternEval;
+use crate::model::Model;
 
 /// Confidence of a cut, in standard deviations, when the iteration names none.
 const DEFAULT_T: f32 = 1.15;
@@ -49,7 +49,7 @@ impl Search {
         beta: Score,
         is_pv: bool,
         ply: usize,
-        eval: &PatternEval,
+        eval: &Model,
     ) -> Option<Score> {
         if !self.use_mpc
             || is_pv

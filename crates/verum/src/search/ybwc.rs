@@ -7,7 +7,7 @@ use super::budget::{SearchBudget, SearchResult, Stopwatch};
 use super::tt::Bound;
 use super::{SCORE_INF, Search};
 use crate::board::{Move, OthelloState, Score};
-use crate::model::PatternEval;
+use crate::model::Model;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -310,7 +310,7 @@ impl Search {
         &mut self,
         root: &OthelloState,
         budget: SearchBudget,
-        eval: &PatternEval,
+        eval: &Model,
         threads: usize,
     ) -> SearchResult<Move> {
         if threads.max(1) == 1 {
@@ -330,7 +330,7 @@ impl Search {
         &mut self,
         threads: usize,
         max_time_ms: Option<f64>,
-        eval: &PatternEval,
+        eval: &Model,
         f: impl FnOnce(&mut Self) -> R,
     ) -> (R, u64) {
         let n_threads = threads.max(1);
@@ -370,7 +370,7 @@ impl Search {
         (res, extra_nodes.load(Ordering::Relaxed))
     }
 
-    fn run_ybwc_worker(&mut self, pool: &Arc<YbwcPool>, eval: &PatternEval) {
+    fn run_ybwc_worker(&mut self, pool: &Arc<YbwcPool>, eval: &Model) {
         let mut idle_spins = 0u32;
         while !pool.global_stop.load(Ordering::Relaxed) {
             if let Some((sp, idx)) = pool.steal(u8::MAX) {
@@ -395,7 +395,7 @@ impl Search {
         }
     }
 
-    fn execute_split_move(&mut self, sp: &Arc<SplitPoint>, idx: usize, eval: &PatternEval) {
+    fn execute_split_move(&mut self, sp: &Arc<SplitPoint>, idx: usize, eval: &Model) {
         let (action, next) = sp.moves[idx];
 
         let saved_use_mpc = self.use_mpc;
@@ -483,7 +483,7 @@ impl Search {
         beta: Score,
         is_pv: bool,
         record_all: bool,
-        eval: &PatternEval,
+        eval: &Model,
     ) -> (Score, Option<Move>, bool, bool, Vec<(Move, Score, bool)>) {
         let sp = Arc::new(SplitPoint::new(
             moves,
@@ -680,7 +680,7 @@ mod tests {
             let mut helper = Search::new(1);
             helper.local_stops.push(Arc::clone(&foreign));
             for idx in (0..n).rev() {
-                helper.execute_split_move(&sp, idx, &eval);
+                helper.execute_split_move(&sp, idx, eval);
             }
             assert!(
                 !sp.had_abort.load(Ordering::Acquire),
@@ -730,7 +730,7 @@ mod tests {
                     Arc::new(AtomicBool::new(false)),
                     None,
                 )));
-                let _ = s.negamax(&root, 16, -1, 0, 1, &eval);
+                let _ = s.negamax(&root, 16, -1, 0, 1, eval);
                 if s.aborted {
                     aborted_in_split += 1;
                     assert!(

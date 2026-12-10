@@ -61,8 +61,3 @@ export interface Blunder {
   beforeBlack: number;
   afterBlack: number;
 }
-
-export interface LoadedModels {
-  pattern: boolean;
-  patternBytes: number;
-}

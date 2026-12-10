@@ -10,7 +10,7 @@ use super::order::{
     static_order_hint, weighted_mobility,
 };
 use crate::board::{Move, OthelloState, Side};
-use crate::model::PatternEval;
+use crate::model::Model;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
@@ -24,7 +24,7 @@ enum Outcome {
 /// Strategy-tree OR/AND solver: one legal choice at attacker nodes, every legal reply at
 /// defender nodes. Unresolved (`Unknown`) states from exhausted node slices are never cached.
 struct Solver<'a> {
-    eval: &'a PatternEval,
+    eval: &'a Model,
     table: HashMap<OthelloState, (bool, Move)>,
     nodes: u64,
     slice_limit: u64,
@@ -36,7 +36,7 @@ struct Solver<'a> {
 #[cold]
 #[inline(never)]
 fn ranked_attacker_children(
-    eval: &PatternEval,
+    eval: &Model,
     s: &OthelloState,
     mut mask: u64,
 ) -> Vec<(i32, Move, OthelloState)> {
@@ -213,7 +213,7 @@ impl Proof {
 
 /// Attempt to construct a complete forced-wipeout (`+64`) proof within `cap` proof nodes.
 /// Returns `(Some(proof), nodes)` if certified, or `(None, nodes)` if refuted or budget exhausted.
-pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u64) {
+pub fn prove(s: &OthelloState, ev: &Model, cap: u64) -> (Option<Proof>, u64) {
     let foe = if s.turn == Side::Black {
         s.white
     } else {
@@ -285,16 +285,6 @@ pub fn prove(s: &OthelloState, ev: &PatternEval, cap: u64) -> (Option<Proof>, u6
 mod tests {
     use super::*;
     use crate::board::transform_sq;
-    use crate::model::features::STAGE_STRIDE;
-    use crate::model::nnue::NnueResidual;
-
-    fn dummy_eval() -> PatternEval {
-        PatternEval::new(
-            vec![0i16; 2 * STAGE_STRIDE],
-            vec![],
-            NnueResidual::zero(32, 2),
-        )
-    }
 
     fn verify_proof_independent(root: OthelloState, proof: &Proof) {
         let att = root.turn;
@@ -377,9 +367,7 @@ mod tests {
     #[test]
     fn attacker_only_order_replays_two_disclosed_cap_controls() {
         // Public FFO #59 and historical reachable N17. These are regressions, not a blind cohort.
-        let weights =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../weights/pattern.bin");
-        let ev = crate::model::weights::decode_pattern(&std::fs::read(weights).unwrap()).unwrap();
+        let ev: &Model = &crate::model::MODEL;
         for (s, cap) in [
             (
                 OthelloState {
@@ -398,7 +386,7 @@ mod tests {
                 536,
             ),
         ] {
-            let (p, visits) = prove(&s, &ev, cap);
+            let (p, visits) = prove(&s, ev, cap);
             assert!((1..=cap).contains(&visits));
             verify_proof_independent(s, &p.expect("expected a complete bounded strategy"));
         }
@@ -406,13 +394,13 @@ mod tests {
 
     #[test]
     fn rejects_immediately_when_opponent_holds_corner() {
-        let ev = dummy_eval();
+        let ev = Model::zero();
         let s = OthelloState {
             black: 1u64 << 28,
             white: (1u64 << 0) | (1u64 << 27),
             turn: Side::Black,
         };
-        let (proof, nodes) = prove(&s, &ev, 4096);
+        let (proof, nodes) = prove(&s, ev, 4096);
         assert!(proof.is_none());
         assert_eq!(nodes, 0);
     }
@@ -431,7 +419,7 @@ mod tests {
                 10, 52, 20, 46, 61, 25, 17, 12, 39, 41, 21, 47, 54, 42,
             ],
         ];
-        let ev = dummy_eval();
+        let ev = Model::zero();
         for &history in histories {
             let mut s = OthelloState::INITIAL;
             for &sq in history {
@@ -449,7 +437,7 @@ mod tests {
                 assert!(child.is_terminal() || child.legal_mask() & CORNERS != 0);
             }
             for cap in [0, 1, roots - 1, roots, roots + 1, 8192, 32768] {
-                let (proof, nodes) = prove(&s, &ev, cap);
+                let (proof, nodes) = prove(&s, ev, cap);
                 assert!(proof.is_none());
                 assert_eq!(nodes, roots.min(cap));
             }
@@ -458,7 +446,7 @@ mod tests {
 
     #[test]
     fn proves_wipeout_and_preserves_d4_symmetry() {
-        let ev = dummy_eval();
+        let ev = Model::zero();
         // Black on d4 (27), White on e4 (28): f4 (29) is the unique legal move and wipes out White.
         let s1 = OthelloState {
             black: 1u64 << 27,
@@ -467,7 +455,7 @@ mod tests {
         };
         for sym in 0..8u8 {
             let ts = transform_state(s1, sym);
-            let (proof, nodes) = prove(&ts, &ev, 1024);
+            let (proof, nodes) = prove(&ts, ev, 1024);
             let proof = proof.expect("expected certified wipeout across all D4 symmetries");
             assert!(nodes > 0);
             assert_eq!(proof.best.0, transform_sq(29, sym));
@@ -482,18 +470,18 @@ mod tests {
         };
         for sym in 0..8u8 {
             let ts = transform_state(s2, sym);
-            let (proof, _) = prove(&ts, &ev, 1024);
+            let (proof, _) = prove(&ts, ev, 1024);
             let proof = proof.expect("expected certified wipeout");
             verify_proof_independent(ts, &proof);
         }
 
         // Budget=0 must never prove and must return 0 nodes.
-        let (none_proof, zero_nodes) = prove(&s1, &ev, 0);
+        let (none_proof, zero_nodes) = prove(&s1, ev, 0);
         assert!(none_proof.is_none());
         assert_eq!(zero_nodes, 0);
 
         // Initial board cannot be wiped out in 64 nodes (must cleanly return None).
-        let (init_proof, _) = prove(&OthelloState::INITIAL, &ev, 64);
+        let (init_proof, _) = prove(&OthelloState::INITIAL, ev, 64);
         assert!(init_proof.is_none());
     }
 }

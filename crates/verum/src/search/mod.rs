@@ -23,7 +23,7 @@ mod tests;
 pub use budget::{Certainty, MoveEval, SearchBudget, SearchResult, Stopwatch};
 
 use crate::board::{Move, OthelloState, Score, final_score_centi, legal_moves_bb};
-use crate::model::PatternEval;
+use crate::model::Model;
 use order::{child_entry_credit, order_move_score, static_order_hint};
 use schedule::Iteration;
 use std::sync::Arc;
@@ -249,7 +249,7 @@ impl Search {
         &mut self,
         root: &OthelloState,
         budget: SearchBudget,
-        eval: &PatternEval,
+        eval: &Model,
     ) -> SearchResult<Move> {
         self.search_inner(root, budget, eval, true)
     }
@@ -258,7 +258,7 @@ impl Search {
         &mut self,
         root: &OthelloState,
         budget: SearchBudget,
-        eval: &PatternEval,
+        eval: &Model,
         bump_gen: bool,
     ) -> SearchResult<Move> {
         if bump_gen {
@@ -829,7 +829,7 @@ impl Search {
         mut alpha: Score,
         mut beta: Score,
         ply: usize,
-        eval: &PatternEval,
+        eval: &Model,
     ) -> (Score, bool) {
         self.nodes += 1;
         if self.check_budget() {

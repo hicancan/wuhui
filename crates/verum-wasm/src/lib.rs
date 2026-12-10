@@ -1,6 +1,5 @@
 use serde::Serialize;
-use std::sync::Arc;
-use verum::{Engine, Move, OthelloState, SearchBudget, Side, decode_pattern, final_score_centi};
+use verum::{Engine, Move, OthelloState, SearchBudget, Side, final_score_centi};
 use verum_protocol::{ClientMessage, EngineMessage, PROTOCOL_VERSION};
 use wasm_bindgen::prelude::*;
 
@@ -55,22 +54,16 @@ fn snapshot_of(s: &OthelloState) -> StateSnapshot {
 /// Zero-server browser WASM engine & single source of truth for Othello rules.
 #[wasm_bindgen]
 pub struct WasmEngine {
-    engine: Option<Engine>,
+    engine: Engine,
 }
 
 #[wasm_bindgen]
 impl WasmEngine {
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
-        Self { engine: None }
-    }
-
-    /// Load the pattern evaluator from a binary `weights.bin` buffer.
-    pub fn load_weights(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
-        let eval =
-            decode_pattern(bytes).map_err(|e| JsValue::from_str(&format!("bad weights: {e}")))?;
-        self.engine = Some(Engine::new(Arc::new(eval), 16, 1));
-        Ok(())
+        Self {
+            engine: Engine::new(16, 1),
+        }
     }
 
     /// Return canonical initial position snapshot as JSON.
@@ -110,26 +103,26 @@ impl WasmEngine {
                 protocol: PROTOCOL_VERSION.to_string(),
             },
             Ok(ClientMessage::Think {
-                id, board, turn, budget, ..
-            }) => match (OthelloState::from_grid(&board, turn), self.engine.as_mut()) {
-                (_, None) => EngineMessage::Error {
-                    id,
-                    message: "weights not loaded".into(),
-                },
-                (None, _) => EngineMessage::Error {
+                id,
+                board,
+                turn,
+                budget,
+                ..
+            }) => match OthelloState::from_grid(&board, turn) {
+                None => EngineMessage::Error {
                     id,
                     message: "invalid board grid".into(),
                 },
-                (Some(state), _) if state.is_terminal() => EngineMessage::Error {
+                Some(state) if state.is_terminal() => EngineMessage::Error {
                     id,
                     message: "position is terminal".into(),
                 },
-                (Some(state), Some(engine)) => {
+                Some(state) => {
                     let sb = budget
                         .as_ref()
                         .map(SearchBudget::from)
                         .unwrap_or_else(|| SearchBudget::time_ms(600).with_analysis());
-                    EngineMessage::from_search_result(id, &engine.think(&state, sb))
+                    EngineMessage::from_search_result(id, &self.engine.think(&state, sb))
                 }
             },
             Err(e) => EngineMessage::Error {

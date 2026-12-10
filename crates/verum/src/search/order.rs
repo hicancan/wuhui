@@ -4,7 +4,7 @@
 use super::tt::TtEntry;
 use super::{Certainty, SCORE_INF};
 use crate::board::{Move, OthelloState, Score, legal_moves_bb};
-use crate::model::PatternEval;
+use crate::model::Model;
 
 pub(super) const CORNERS: u64 = 0x8100_0000_0000_0081;
 const NOT_A: u64 = 0xfefe_fefe_fefe_fefe;
@@ -122,7 +122,7 @@ pub(super) fn static_order_hint(state: &OthelloState, action: Move) -> i32 {
 /// plus mobility in deep midgame searches, the static table otherwise.
 #[inline]
 pub(super) fn order_move_score(
-    eval: &PatternEval,
+    eval: &Model,
     state: &OthelloState,
     action: Move,
     next: &OthelloState,

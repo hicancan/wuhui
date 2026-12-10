@@ -18,7 +18,6 @@ import type {
   Blunder,
   EngineMoveReply,
   HistoryEntry,
-  LoadedModels,
   SeatKind,
   StateSnapshot,
 } from './types';
@@ -59,10 +58,6 @@ class WorkerBridge {
 export const App: React.FC = () => {
   const bridgeRef = useRef<WorkerBridge | null>(null);
   const [ready, setReady] = useState(false);
-  const [models, setModels] = useState<LoadedModels>({
-    pattern: false,
-    patternBytes: 0,
-  });
 
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [cursor, setCursor] = useState(0);
@@ -84,9 +79,8 @@ export const App: React.FC = () => {
     const bridge = new WorkerBridge();
     bridgeRef.current = bridge;
     bridge
-      .call<{ initial: StateSnapshot; models: LoadedModels }>('init')
-      .then(({ initial, models: loaded }) => {
-        setModels(loaded);
+      .call<{ initial: StateSnapshot }>('init')
+      .then(({ initial }) => {
         setHistory([
           {
             snapshot: initial,
@@ -338,11 +332,6 @@ export const App: React.FC = () => {
             <Cpu size={12} />
             {ready ? 'Rust WASM 就绪' : '加载内核...'}
           </span>
-          {models.pattern && (
-            <span className="pill ok">
-              Othello-NNUE {(models.patternBytes / 1024 / 1024).toFixed(1)} MB
-            </span>
-          )}
           {isExact && (
             <span className="pill exact">
               <Sparkles size={12} />
@@ -370,8 +359,8 @@ export const App: React.FC = () => {
                 引擎擂台
               </button>
             </div>
-            <SeatSelector side="black" seat={blackSeat} models={models} onChange={setBlackSeat} />
-            <SeatSelector side="white" seat={whiteSeat} models={models} onChange={setWhiteSeat} />
+            <SeatSelector side="black" seat={blackSeat} onChange={setBlackSeat} />
+            <SeatSelector side="white" seat={whiteSeat} onChange={setWhiteSeat} />
           </section>
 
           <section className="card">

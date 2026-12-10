@@ -7,13 +7,12 @@ use rand::{Rng, SeedableRng};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
 use verum::engine::{Engine, EngineSeat, Pace};
 use verum::game::{self, Clocks, End, GameRecord, Outcome, Reply, Seat, TimeControl};
-use verum::{Move, OthelloState, PatternEval, Side};
+use verum::{Move, OthelloState, Side};
 
 #[derive(Args)]
 #[command(group(ArgGroup::new("count").required(true).args(["pairs", "games"])))]
@@ -51,9 +50,6 @@ pub struct MatchArgs {
     jobs: usize,
     #[arg(long, default_value_t = 1)]
     seed: u64,
-    /// Weights of the engine seats.
-    #[arg(long, default_value = "weights/pattern.bin")]
-    weights: PathBuf,
 }
 
 /// What sits in a seat, parsed from `engine[k=v,...]`, `gtp:<command line>` or
@@ -123,12 +119,7 @@ impl SeatSpec {
         })
     }
 
-    fn build(
-        &self,
-        eval: Option<&Arc<PatternEval>>,
-        control: TimeControl,
-        seed: u64,
-    ) -> Result<Box<dyn Seat>, String> {
+    fn build(&self, control: TimeControl, seed: u64) -> Result<Box<dyn Seat>, String> {
         Ok(match self {
             Self::Engine {
                 threads,
@@ -136,14 +127,7 @@ impl SeatSpec {
                 pace,
                 eps,
             } => {
-                let seat = EngineSeat::new(
-                    Engine::new(
-                        eval.expect("engine seats load weights").clone(),
-                        *tt_mb,
-                        *threads,
-                    ),
-                    *pace,
-                );
+                let seat = EngineSeat::new(Engine::new(*tt_mb, *threads), *pace);
                 if *eps > 0.0 {
                     Box::new(Explore {
                         seat,
@@ -335,11 +319,6 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
             })
         })
         .collect();
-    let eval = specs
-        .iter()
-        .any(|s| matches!(s, SeatSpec::Engine { .. }))
-        .then(|| crate::load_eval(&a.weights));
-
     let mut record = match &a.record {
         Some(path) => {
             let mut file = std::fs::File::create(path)
@@ -368,12 +347,12 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
     std::thread::scope(|scope| {
         for _ in 0..a.jobs.max(1) {
             let tx = tx.clone();
-            let (plan, specs, eval, next) = (&plan, &specs, &eval, &next);
+            let (plan, specs, next) = (&plan, &specs, &next);
             scope.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(p) = plan.get(i) else { break };
-                    let out = play_planned(p, specs, eval.as_ref(), control, game_seed(a.seed, i));
+                    let out = play_planned(p, specs, control, game_seed(a.seed, i));
                     if tx.send((i, out)).is_err() {
                         break;
                     }
@@ -436,20 +415,14 @@ fn game_seed(seed: u64, i: usize) -> u64 {
     seed.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9))
 }
 
-fn play_planned(
-    p: &Planned,
-    specs: &[SeatSpec; 2],
-    eval: Option<&Arc<PatternEval>>,
-    control: TimeControl,
-    seed: u64,
-) -> Outcome {
+fn play_planned(p: &Planned, specs: &[SeatSpec; 2], control: TimeControl, seed: u64) -> Outcome {
     let (black, white) = if p.a_black {
         (&specs[0], &specs[1])
     } else {
         (&specs[1], &specs[0])
     };
     let build = |spec: &SeatSpec, side: Side| {
-        spec.build(eval, control, seed ^ (side as u64 + 1))
+        spec.build(control, seed ^ (side as u64 + 1))
             .map_err(|e| (side, e))
     };
     let seats = build(black, Side::Black).and_then(|b| Ok((b, build(white, Side::White)?)));

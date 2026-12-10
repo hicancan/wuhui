@@ -1,11 +1,10 @@
 import React, { useState } from 'react';
-import type { LoadedModels, SeatKind, Side } from '../types';
+import type { SeatKind, Side } from '../types';
 import { pingRemoteEngine } from '../ws/remoteSeat';
 
 interface SeatSelectorProps {
   side: Side;
   seat: SeatKind;
-  models: LoadedModels;
   onChange: (seat: SeatKind) => void;
 }
 
@@ -15,7 +14,7 @@ function seatToKey(seat: SeatKind): string {
   return 'local';
 }
 
-export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, models, onChange }) => {
+export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, onChange }) => {
   const [wsUrl, setWsUrl] = useState(seat.kind === 'remote_ws' ? seat.url : 'ws://127.0.0.1:9001');
   const [pingMsg, setPingMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
@@ -56,9 +55,7 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, models, 
       </label>
       <select value={seatToKey(seat)} onChange={(e) => handleSelect(e.target.value)}>
         <option value="human">人类玩家（鼠标点击落子）</option>
-        <option value="local" disabled={!models.pattern}>
-          Othello-NNUE + PVS/MPC（端侧 WASM）{models.pattern ? '' : ' [未加载]'}
-        </option>
+        <option value="local">Othello-NNUE + PVS/MPC（端侧 WASM）</option>
         <option value="remote_ws">外部 WebSocket JSON 引擎</option>
       </select>
 

@@ -1,238 +1,172 @@
-use crate::model::features::{
-    MOB_BINS, OFF_BIAS, OFF_MY_MOB, OFF_OPP_MOB, PATTERN_TABLE_STRIDE, bt_to_old_table,
-    canonical_packing,
-};
-use crate::model::nnue::NnueResidual;
-use crate::model::{MAX_STAGES, MpcEntry, PatternEval};
+//! The model file `weights/model.bin`, compiled into every binary: the D4-reduced parameters in
+//! the kernel's own feature order. The shape (stages, features, hidden width) is fixed by the
+//! code; the file carries only data. Little-endian layout:
+//!
+//! - `b"VRMW"`, `u16` version `1`, `u16` number of Multi-ProbCut entries
+//! - `lin: [i16; STAGES * PACKED_STRIDE]`: per stage, the reduced pattern classes, 32 + 32
+//!   mobility bins and the bias (centi-discs)
+//! - `emb: [i8; (PACKED_STRIDE - 1) * HIDDEN]`: one residual embedding row per class and bin
+//! - `st_bias: [i16; STAGES * HIDDEN]` (scale 64), `out_w: [i16; STAGES * HIDDEN]` (SCReLU
+//!   scale 400), `out_b: [i16; STAGES]` (centi-discs)
+//! - per Multi-ProbCut entry: `u8` stage, `u8` depth, `u8` shallow depth, `f32` a, b, sigma
 
-/// Normative binary weights contract (`weights.bin`).
-///
-/// Header (8 bytes, little-endian):
-/// - `magic`: `[u8; 4] = *b"AOTH"`
-/// - `version`: `u16 = 1`
-/// - `kind`: `u16` (`4 = PatternNnueV3`: linear patterns + 1L-SCReLU residual)
-pub const MAGIC: &[u8; 4] = b"AOTH";
-pub const FORMAT_VERSION: u16 = 1;
-pub const KIND_PATTERN_NNUE_V3: u16 = 4;
+use crate::model::features::PACKED_STRIDE;
+use crate::model::{HIDDEN, MpcEntry, STAGES};
 
-#[derive(Debug)]
-pub enum FormatError {
-    TooShort,
-    BadMagic,
-    UnsupportedVersion(u16),
-    UnexpectedKind { expected: u16, actual: u16 },
-    Truncated,
+const MAGIC: &[u8; 4] = b"VRMW";
+const VERSION: u16 = 1;
+const MPC_ENTRY_BYTES: usize = 15;
+
+/// The shipped model file.
+pub(crate) const EMBEDDED: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../weights/model.bin"
+));
+
+/// The model's parameters as the file stores them (and the trainer optimizes them).
+pub struct Weights {
+    pub lin: Vec<i16>,
+    pub emb: Vec<i8>,
+    pub st_bias: Vec<i16>,
+    pub out_w: Vec<i16>,
+    pub out_b: Vec<i16>,
+    /// `(stage, depth, regression)`.
+    pub mpc: Vec<(u8, u8, MpcEntry)>,
 }
 
-impl std::fmt::Display for FormatError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
-    }
-}
-impl std::error::Error for FormatError {}
-
-struct Reader<'a> {
-    buf: &'a [u8],
-    pos: usize,
+fn file_len(mpc_len: usize) -> usize {
+    8 + 2 * STAGES * PACKED_STRIDE
+        + (PACKED_STRIDE - 1) * HIDDEN
+        + 2 * (2 * STAGES * HIDDEN + STAGES)
+        + mpc_len * MPC_ENTRY_BYTES
 }
 
-impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Self {
-        Self { buf, pos: 0 }
-    }
+fn take<'a>(rest: &mut &'a [u8], n: usize) -> &'a [u8] {
+    let (head, tail) = rest.split_at(n);
+    *rest = tail;
+    head
+}
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
-        if self.pos + n > self.buf.len() {
-            return Err(FormatError::Truncated);
+fn take_i16(rest: &mut &[u8], n: usize) -> Vec<i16> {
+    take(rest, 2 * n)
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
+impl Weights {
+    pub fn read(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() < 8 || &bytes[..4] != MAGIC || bytes[4..6] != VERSION.to_le_bytes() {
+            return Err("not a VRMW version 1 model file");
         }
-        let s = &self.buf[self.pos..self.pos + n];
-        self.pos += n;
-        Ok(s)
-    }
-
-    fn read_u8(&mut self) -> Result<u8, FormatError> {
-        Ok(self.take(1)?[0])
-    }
-
-    fn read_u32(&mut self) -> Result<u32, FormatError> {
-        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn read_f32(&mut self) -> Result<f32, FormatError> {
-        Ok(f32::from_le_bytes(self.take(4)?.try_into().unwrap()))
-    }
-
-    fn read_i8_vec(&mut self, n: usize) -> Result<Vec<i8>, FormatError> {
-        let raw = self.take(n)?;
-        Ok(raw.iter().map(|&b| b as i8).collect())
-    }
-
-    fn read_i16_vec(&mut self, n: usize) -> Result<Vec<i16>, FormatError> {
-        let raw = self.take(n * 2)?;
-        let mut out = Vec::with_capacity(n);
-        for chunk in raw.chunks_exact(2) {
-            out.push(i16::from_le_bytes(chunk.try_into().unwrap()));
+        let mpc_len = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
+        if bytes.len() != file_len(mpc_len) {
+            return Err("model file length does not match its shape");
         }
-        Ok(out)
+        let mut rest = &bytes[8..];
+        let lin = take_i16(&mut rest, STAGES * PACKED_STRIDE);
+        let emb = take(&mut rest, (PACKED_STRIDE - 1) * HIDDEN)
+            .iter()
+            .map(|&b| b as i8)
+            .collect();
+        let st_bias = take_i16(&mut rest, STAGES * HIDDEN);
+        let out_w = take_i16(&mut rest, STAGES * HIDDEN);
+        let out_b = take_i16(&mut rest, STAGES);
+        let f32_at = |c: &[u8], at: usize| f32::from_le_bytes(c[at..at + 4].try_into().unwrap());
+        let mpc = take(&mut rest, mpc_len * MPC_ENTRY_BYTES)
+            .chunks_exact(MPC_ENTRY_BYTES)
+            .map(|c| {
+                let e = MpcEntry {
+                    shallow_depth: c[2],
+                    a: f32_at(c, 3),
+                    b: f32_at(c, 7),
+                    sigma: f32_at(c, 11),
+                };
+                (c[0], c[1], e)
+            })
+            .collect();
+        Ok(Self {
+            lin,
+            emb,
+            st_bias,
+            out_w,
+            out_b,
+            mpc,
+        })
+    }
+
+    pub fn write(&self) -> Vec<u8> {
+        assert_eq!(self.lin.len(), STAGES * PACKED_STRIDE);
+        assert_eq!(self.emb.len(), (PACKED_STRIDE - 1) * HIDDEN);
+        assert_eq!(self.st_bias.len(), STAGES * HIDDEN);
+        assert_eq!(self.out_w.len(), STAGES * HIDDEN);
+        assert_eq!(self.out_b.len(), STAGES);
+        let mpc_len = u16::try_from(self.mpc.len()).expect("at most 65535 Multi-ProbCut entries");
+        let mut out = Vec::with_capacity(file_len(self.mpc.len()));
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&VERSION.to_le_bytes());
+        out.extend_from_slice(&mpc_len.to_le_bytes());
+        for v in &self.lin {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend(self.emb.iter().map(|&v| v as u8));
+        for v in self.st_bias.iter().chain(&self.out_w).chain(&self.out_b) {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for &(stage, depth, e) in &self.mpc {
+            out.extend_from_slice(&[stage, depth, e.shallow_depth]);
+            for x in [e.a, e.b, e.sigma] {
+                out.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        out
+    }
+
+    /// Every parameter zero: the model that knows nothing.
+    #[cfg(test)]
+    pub(crate) fn zero() -> Self {
+        Self {
+            lin: vec![0; STAGES * PACKED_STRIDE],
+            emb: vec![0; (PACKED_STRIDE - 1) * HIDDEN],
+            st_bias: vec![0; STAGES * HIDDEN],
+            out_w: vec![0; STAGES * HIDDEN],
+            out_b: vec![0; STAGES],
+            mpc: vec![],
+        }
+    }
+
+    /// Uniformly random parameters in ranges that keep the residual accumulator from overflowing.
+    #[cfg(test)]
+    pub(crate) fn random(seed: u64) -> Self {
+        use rand::{Rng, SeedableRng};
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        let mut v16 = |n: usize, r: i16| (0..n).map(|_| rng.gen_range(-r..=r)).collect::<Vec<_>>();
+        let lin = v16(STAGES * PACKED_STRIDE, 60);
+        let st_bias = v16(STAGES * HIDDEN, 300);
+        let out_w = v16(STAGES * HIDDEN, 4000);
+        let out_b = v16(STAGES, 100);
+        let emb = (0..(PACKED_STRIDE - 1) * HIDDEN)
+            .map(|_| rng.gen_range(-80..=80))
+            .collect();
+        Self {
+            lin,
+            emb,
+            st_bias,
+            out_w,
+            out_b,
+            mpc: vec![],
+        }
     }
 }
 
-pub fn peek_kind(bytes: &[u8]) -> Result<u16, FormatError> {
-    if bytes.len() < 8 {
-        return Err(FormatError::TooShort);
-    }
-    if &bytes[0..4] != MAGIC {
-        return Err(FormatError::BadMagic);
-    }
-    let ver = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if ver != FORMAT_VERSION {
-        return Err(FormatError::UnsupportedVersion(ver));
-    }
-    Ok(u16::from_le_bytes([bytes[6], bytes[7]]))
-}
-
-/// Encoder of the same format (the trainer writes it; the round-trip test pins it).
 #[cfg(test)]
-pub(crate) fn encode_pattern(eval: &PatternEval) -> Vec<u8> {
-    let pack = canonical_packing();
-    let num_stages = eval.num_stages;
-    let packed_total = num_stages * pack.packed_stage_stride;
-    let packed_feat_stride = pack.packed_stage_stride - 1;
-    let nnue = &eval.nnue;
-    let mut out = Vec::with_capacity(28 + packed_total * 2 + eval.mpc_table.len() * 16);
-    out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
-    out.extend_from_slice(&KIND_PATTERN_NNUE_V3.to_le_bytes());
-    out.extend_from_slice(&(num_stages as u32).to_le_bytes());
-    out.extend_from_slice(&(pack.packed_stage_stride as u32).to_le_bytes());
-    out.extend_from_slice(&(eval.mpc_table.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(nnue.hidden as u32).to_le_bytes());
-    for st in 0..num_stages {
-        for &src in &pack.packed_sources {
-            out.extend_from_slice(&eval.weight_old_at(st, src as usize).to_le_bytes());
-        }
-    }
-    for &(stage, depth, e) in &eval.mpc_table {
-        out.push(stage);
-        out.push(depth);
-        out.push(e.shallow_depth);
-        out.push(0u8);
-        out.extend_from_slice(&e.a.to_le_bytes());
-        out.extend_from_slice(&e.b.to_le_bytes());
-        out.extend_from_slice(&e.sigma.to_le_bytes());
-    }
-    for &src in &pack.packed_sources[..packed_feat_stride] {
-        for &v in nnue.emb_old_row(src as usize) {
-            out.push(v as u8);
-        }
-    }
-    for &v in &nnue.st_bias {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for &v in &nnue.out_w {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    for &v in &nnue.out_b {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
-}
+mod tests {
+    use super::*;
 
-pub fn decode_pattern(bytes: &[u8]) -> Result<PatternEval, FormatError> {
-    let kind = peek_kind(bytes)?;
-    if kind != KIND_PATTERN_NNUE_V3 {
-        return Err(FormatError::UnexpectedKind {
-            expected: KIND_PATTERN_NNUE_V3,
-            actual: kind,
-        });
+    #[test]
+    fn embedded_model_reads_and_writes_back_byte_identical() {
+        let w = Weights::read(EMBEDDED).expect("weights/model.bin");
+        assert!(!w.mpc.is_empty());
+        assert!(w.write() == EMBEDDED);
     }
-    let pack = canonical_packing();
-    let mut r = Reader::new(&bytes[8..]);
-    let num_stages = r.read_u32()? as usize;
-    let packed_stride = r.read_u32()? as usize;
-    let mpc_len = r.read_u32()? as usize;
-    let nnue_hidden = r.read_u32()? as usize;
-    if num_stages == 0 || num_stages > MAX_STAGES || packed_stride != pack.packed_stage_stride {
-        return Err(FormatError::Truncated);
-    }
-    if nnue_hidden != 32 && nnue_hidden != 64 {
-        return Err(FormatError::Truncated);
-    }
-    let bt_to_old = bt_to_old_table();
-    let packed = r.read_i16_vec(num_stages * packed_stride)?;
-    let mut weights_bt = vec![0i16; num_stages * PATTERN_TABLE_STRIDE];
-    let mut stage_tails = Vec::with_capacity(num_stages);
-    for st in 0..num_stages {
-        let p_base = st * packed_stride;
-        let w_base = st * PATTERN_TABLE_STRIDE;
-        for i in 0..PATTERN_TABLE_STRIDE {
-            let p_off = pack.expand_from_packed[bt_to_old[i]] as usize;
-            weights_bt[w_base + i] = packed[p_base + p_off];
-        }
-        let mut t = [0i16; 1 + 2 * MOB_BINS];
-        t[0] = packed[p_base + pack.expand_from_packed[OFF_BIAS] as usize];
-        for k in 0..MOB_BINS {
-            t[1 + k] = packed[p_base + pack.expand_from_packed[OFF_MY_MOB + k] as usize];
-            t[1 + MOB_BINS + k] =
-                packed[p_base + pack.expand_from_packed[OFF_OPP_MOB + k] as usize];
-        }
-        stage_tails.push(t);
-    }
-    drop(packed);
-    let mut mpc_table = Vec::with_capacity(mpc_len);
-    for _ in 0..mpc_len {
-        let stage = r.read_u8()?;
-        let depth = r.read_u8()?;
-        let shallow_depth = r.read_u8()?;
-        let _pad = r.read_u8()?;
-        let a = r.read_f32()?;
-        let b = r.read_f32()?;
-        let sigma = r.read_f32()?;
-        mpc_table.push((
-            stage,
-            depth,
-            MpcEntry {
-                shallow_depth,
-                a,
-                b,
-                sigma,
-            },
-        ));
-    }
-    let packed_feat_stride = packed_stride - 1;
-    let packed_emb = r.read_i8_vec(packed_feat_stride * nnue_hidden)?;
-    let mut emb_bt = vec![0i8; PATTERN_TABLE_STRIDE * nnue_hidden];
-    for i in 0..PATTERN_TABLE_STRIDE {
-        let p_off = pack.expand_from_packed[bt_to_old[i]] as usize;
-        let src = p_off * nnue_hidden;
-        let dst = i * nnue_hidden;
-        emb_bt[dst..dst + nnue_hidden].copy_from_slice(&packed_emb[src..src + nnue_hidden]);
-    }
-    let mut emb_mob = vec![0i8; 2 * MOB_BINS * nnue_hidden];
-    for k in 0..(2 * MOB_BINS) {
-        let p_off = pack.expand_from_packed[PATTERN_TABLE_STRIDE + k] as usize;
-        let src = p_off * nnue_hidden;
-        let dst = k * nnue_hidden;
-        emb_mob[dst..dst + nnue_hidden].copy_from_slice(&packed_emb[src..src + nnue_hidden]);
-    }
-    drop(packed_emb);
-    let st_bias = r.read_i16_vec(num_stages * nnue_hidden)?;
-    let out_w = r.read_i16_vec(num_stages * nnue_hidden)?;
-    let out_b = r.read_i16_vec(num_stages)?;
-    let nnue = NnueResidual::from_bt(
-        nnue_hidden,
-        num_stages,
-        emb_bt,
-        emb_mob,
-        st_bias,
-        out_w,
-        out_b,
-    );
-    Ok(PatternEval::from_bt(
-        num_stages,
-        weights_bt,
-        stage_tails,
-        mpc_table,
-        nnue,
-    ))
 }

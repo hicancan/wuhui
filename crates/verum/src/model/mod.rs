@@ -1,5 +1,5 @@
 //! Evaluation: the pattern network, its depth-1/2 lazy evaluations, the calibrated Multi-ProbCut
-//! table and the weights file.
+//! table and the model file compiled into the kernel.
 
 pub mod features;
 pub mod nnue;
@@ -9,14 +9,28 @@ pub mod weights;
 use crate::board::{OthelloState, Score, final_score_centi, legal_moves_bb, transpose};
 use features::{
     BtTables, BtVec, MOB_BINS, NUM_INSTANCES, OFF_BIAS, OFF_MY_MOB, OFF_OPP_MOB,
-    PATTERN_TABLE_STRIDE, RowLuts, STAGE_STRIDE, bt_tables, build_bt_weights, extract_bt_features,
-    row_luts,
+    PATTERN_TABLE_STRIDE, RowLuts, bt_tables, canonical_slots, extract_bt_features, row_luts,
 };
 use nnue::NnueResidual;
-pub use weights::decode_pattern;
+use std::sync::LazyLock;
+use weights::Weights;
 
-pub const MAX_STAGES: usize = 60;
+/// Parity-stratified game stages: even and odd plies never share a weight table.
+pub const STAGES: usize = 30;
+/// Width of the residual network's hidden layer.
+pub const HIDDEN: usize = 64;
 pub const MAX_MPC_DEPTH: usize = 32;
+
+/// The shipped model, built once per process from the compiled-in `weights/model.bin`.
+pub static MODEL: LazyLock<Model> =
+    LazyLock::new(|| Model::new(Weights::read(weights::EMBEDDED).expect("weights/model.bin")));
+
+/// Stage of `ply` (`0..60`): `2 * (ply / 4) + ply % 2`.
+#[inline]
+pub fn stage(ply: u16) -> usize {
+    let p = (ply as usize).min(59);
+    (p / 4) * 2 + (p & 1)
+}
 
 /// Calibrated Multi-ProbCut table entry `(shallow_depth, a, b, sigma)`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -27,16 +41,13 @@ pub struct MpcEntry {
     pub sigma: f32,
 }
 
-/// Parity-stratified 50-instance D4 Pattern Evaluator with 64-bin nonlinear mobility LUT,
+/// Parity-stratified 50-instance D4 pattern evaluator with 64-bin nonlinear mobility LUT,
 /// AVX2 Othello-NNUE SCReLU residual head, and balanced-ternary incremental `depth 1..2` kernel.
-#[derive(Clone)]
-pub struct PatternEval {
-    pub num_stages: usize,
-    weights_bt: Vec<i16>,
-    stage_tails: Vec<[i16; 1 + 2 * MOB_BINS]>, // [0]=bias, [1..33]=my_mob, [33..65]=opp_mob (3.9 KiB L1!)
-    pub nnue: NnueResidual,
-    pub mpc_table: Vec<(u8, u8, MpcEntry)>,
-    mpc_grid: [[Option<MpcEntry>; MAX_MPC_DEPTH]; MAX_STAGES],
+pub struct Model {
+    weights_bt: Vec<i16>,                           // STAGES * PATTERN_TABLE_STRIDE
+    stage_tails: [[i16; 1 + 2 * MOB_BINS]; STAGES], // [0]=bias, [1..33]=my_mob, [33..65]=opp_mob
+    nnue: NnueResidual,
+    mpc_grid: [[Option<MpcEntry>; MAX_MPC_DEPTH]; STAGES],
 }
 
 /// Quantize raw centi-disc leaf evaluation to integer discs (`100` centi-discs, matching Edax's
@@ -52,87 +63,45 @@ fn quantize_leaf_disc(raw: i32) -> Score {
     }
 }
 
-impl PatternEval {
-    pub fn new(weights: Vec<i16>, mpc_table: Vec<(u8, u8, MpcEntry)>, nnue: NnueResidual) -> Self {
-        assert!(weights.len() % STAGE_STRIDE == 0 && !weights.is_empty());
-        let num_stages = weights.len() / STAGE_STRIDE;
-        let weights_bt = build_bt_weights(&weights, num_stages);
-        let mut stage_tails = Vec::with_capacity(num_stages);
-        for st in 0..num_stages {
-            let base = st * STAGE_STRIDE;
-            let mut t = [0i16; 1 + 2 * MOB_BINS];
-            t[0] = weights[base + OFF_BIAS];
-            t[1..1 + MOB_BINS]
-                .copy_from_slice(&weights[base + OFF_MY_MOB..base + OFF_MY_MOB + MOB_BINS]);
-            t[1 + MOB_BINS..1 + 2 * MOB_BINS]
-                .copy_from_slice(&weights[base + OFF_OPP_MOB..base + OFF_OPP_MOB + MOB_BINS]);
-            stage_tails.push(t);
+impl Model {
+    /// Expand the reduced parameters to one table entry per feature.
+    pub fn new(w: Weights) -> Self {
+        let slot = canonical_slots();
+        let mut weights_bt = Vec::with_capacity(STAGES * PATTERN_TABLE_STRIDE);
+        let mut stage_tails = [[0i16; 1 + 2 * MOB_BINS]; STAGES];
+        for (st, tail) in stage_tails.iter_mut().enumerate() {
+            let lin = &w.lin[st * features::PACKED_STRIDE..(st + 1) * features::PACKED_STRIDE];
+            let at = |i: usize| lin[slot[i] as usize];
+            weights_bt.extend((0..PATTERN_TABLE_STRIDE).map(at));
+            tail[0] = at(OFF_BIAS);
+            for k in 0..MOB_BINS {
+                tail[1 + k] = at(OFF_MY_MOB + k);
+                tail[1 + MOB_BINS + k] = at(OFF_OPP_MOB + k);
+            }
         }
-        Self::from_bt(num_stages, weights_bt, stage_tails, mpc_table, nnue)
-    }
-
-    pub(crate) fn from_bt(
-        num_stages: usize,
-        weights_bt: Vec<i16>,
-        stage_tails: Vec<[i16; 1 + 2 * MOB_BINS]>,
-        mpc_table: Vec<(u8, u8, MpcEntry)>,
-        nnue: NnueResidual,
-    ) -> Self {
-        assert!(num_stages > 0 && num_stages <= MAX_STAGES);
-        assert_eq!(weights_bt.len(), num_stages * PATTERN_TABLE_STRIDE);
-        assert_eq!(stage_tails.len(), num_stages);
-        let mut mpc_grid = [[None; MAX_MPC_DEPTH]; MAX_STAGES];
-        for &(st, d, e) in &mpc_table {
-            if (st as usize) < MAX_STAGES
-                && (d as usize) < MAX_MPC_DEPTH
-                && e.sigma > 1.0
-                && e.a > 0.2
+        let mut mpc_grid = [[None; MAX_MPC_DEPTH]; STAGES];
+        for &(st, d, e) in &w.mpc {
+            if (st as usize) < STAGES && (d as usize) < MAX_MPC_DEPTH && e.sigma > 1.0 && e.a > 0.2
             {
                 mpc_grid[st as usize][d as usize] = Some(e);
             }
         }
-        let _ = bt_tables();
         Self {
-            num_stages,
             weights_bt,
             stage_tails,
-            nnue,
-            mpc_table,
+            nnue: NnueResidual::new(&w.emb, w.st_bias, w.out_w, w.out_b),
             mpc_grid,
         }
     }
 
-    /// Read canonical old-indexed linear weight without retaining a duplicate `weights` table.
+    /// The model that knows nothing: every evaluation is zero and nothing is pruned.
     #[cfg(test)]
-    #[inline]
-    pub(crate) fn weight_old_at(&self, stage: usize, old_idx: usize) -> i16 {
-        if old_idx < PATTERN_TABLE_STRIDE {
-            let bt_idx = features::bt_to_old_table()[old_idx];
-            self.weights_bt[stage * PATTERN_TABLE_STRIDE + bt_idx]
-        } else if old_idx == OFF_BIAS {
-            self.stage_tails[stage][0]
-        } else if old_idx < OFF_OPP_MOB {
-            self.stage_tails[stage][1 + (old_idx - OFF_MY_MOB)]
-        } else {
-            self.stage_tails[stage][1 + MOB_BINS + (old_idx - OFF_OPP_MOB)]
-        }
+    pub(crate) fn zero() -> &'static Model {
+        static ZERO: LazyLock<Model> = LazyLock::new(|| Model::new(Weights::zero()));
+        &ZERO
     }
 
-    /// Maps `ply` (`0..60`) to stage index.
-    /// For `num_stages == 30`, uses the parity-stratified manifold `2*(ply/4) + (ply%2)`
-    /// so even plies and odd plies NEVER share a weight table!
-    #[inline]
-    pub fn stage_for_ply(&self, ply: u16) -> usize {
-        let p = (ply as usize).min(59);
-        if self.num_stages == 30 {
-            (p / 4) * 2 + (p & 1)
-        } else {
-            ((p * self.num_stages) / 60).min(self.num_stages - 1)
-        }
-    }
-
-    /// Full linear + NNUE evaluation using ONLY L3-resident `weights_bt` + `stage_tails` + `emb_bt`.
-    /// Eliminates 33.8 MiB of cold `self.weights` + `emb_old` L3 thrashing (67.6 MiB -> 33.8 MiB < 36 MiB L3!).
+    /// Full linear + residual evaluation with the mobilities already known.
     #[inline]
     pub fn evaluate_planes_with_mobs(
         &self,
@@ -142,7 +111,7 @@ impl PatternEval {
         my_mob: usize,
         opp_mob: usize,
     ) -> Score {
-        let stage = self.stage_for_ply(ply);
+        let stage = stage(ply);
         let bt = bt_tables();
         let v = extract_bt_features(me, opp);
         let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
@@ -154,19 +123,14 @@ impl PatternEval {
         for i in 0..NUM_INSTANCES {
             acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
         }
-        acc += if self.nnue.hidden == 32 {
-            self.nnue.eval_bt_full::<32>(&v, mm, om, stage, bt)
-        } else {
-            self.nnue.eval_bt_full::<64>(&v, mm, om, stage, bt)
-        };
+        acc += self.nnue.eval_bt_full(&v, mm, om, stage, bt);
         quantize_leaf_disc(acc)
     }
 
-    /// Pure linear pattern + nonlinear mobility evaluation using ONLY `weights_bt` + L1 `stage_tails`.
-    /// Never touches `self.weights` (8.2 MiB) or `emb_old` (8.8 MiB), saving 17 MiB of L3 cache pressure!
+    /// Linear pattern + nonlinear mobility evaluation, without the residual network.
     #[inline]
     pub fn evaluate_linear_planes(&self, me: u64, opp: u64, ply: u16) -> Score {
-        let stage = self.stage_for_ply(ply);
+        let stage = stage(ply);
         let bt = bt_tables();
         let v = extract_bt_features(me, opp);
         let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
@@ -185,7 +149,7 @@ impl PatternEval {
     /// sums only `edge_2x` (0..4), `corner_3x3` (4..8), and `edge_block_10` (46..50) from `weights_bt`.
     #[inline]
     pub fn evaluate_endgame_order_fast(&self, me: u64, opp: u64, ply: u16) -> Score {
-        let stage = self.stage_for_ply(ply);
+        let stage = stage(ply);
         let bt = bt_tables();
         let luts = row_luts();
         let w = &self.weights_bt[stage * PATTERN_TABLE_STRIDE..(stage + 1) * PATTERN_TABLE_STRIDE];
@@ -347,7 +311,7 @@ impl PatternEval {
         if d >= MAX_MPC_DEPTH {
             return None;
         }
-        self.mpc_grid[self.stage_for_ply(ply)][d]
+        self.mpc_grid[stage(ply)][d]
     }
 }
 
@@ -355,128 +319,74 @@ impl PatternEval {
 mod tests {
     use super::*;
     use crate::board::Side;
-    use features::extract_pattern_indices;
+    use features::{PACKED_STRIDE, PATTERN_SPECS, reference_bt_indices};
     use rand::{Rng, SeedableRng};
 
     #[test]
-    fn parity_stratified_30_stages_never_mix_even_and_odd_plies() {
-        let eval = PatternEval::new(
-            vec![0i16; 30 * STAGE_STRIDE],
-            vec![],
-            NnueResidual::zero(32, 30),
-        );
+    fn stages_never_mix_even_and_odd_plies() {
         for p in 0..60u16 {
-            let st = eval.stage_for_ply(p);
-            assert!(st < 30);
-            assert_eq!(
-                st & 1,
-                (p as usize) & 1,
-                "ply {p} mapped to wrong parity stage {st}"
-            );
+            assert!(stage(p) < STAGES);
+            assert_eq!(stage(p) & 1, (p as usize) & 1, "ply {p}");
         }
     }
 
-    #[test]
-    fn evaluate_linear_planes_bt_matches_reference_weights_bit_for_bit() {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1201);
-        let mut w = vec![0i16; 4 * STAGE_STRIDE];
-        for slot in &mut w {
-            *slot = rng.gen_range(-100..=100);
-        }
-        let w_ref = w.clone();
-        let eval = PatternEval::new(w, vec![], NnueResidual::zero(32, 4));
-        for _ in 0..500 {
-            let a: u64 = rng.r#gen();
-            let b: u64 = rng.r#gen();
-            let black = a & !b;
-            let white = b & !a;
-            for turn in [Side::Black, Side::White] {
-                let st = OthelloState { black, white, turn };
-                let (me, opp) = st.me_opp();
-                let ply = st.ply();
-                let got = eval.evaluate_linear_planes(me, opp, ply);
-                // Compute reference directly from `extract_pattern_indices` + `w_ref`
-                let stage = eval.stage_for_ply(ply);
-                let base = &w_ref[stage * STAGE_STRIDE..(stage + 1) * STAGE_STRIDE];
-                let mut idxs = [0u32; NUM_INSTANCES];
-                extract_pattern_indices(me, opp, &mut idxs);
-                let mut sum = base[OFF_BIAS] as i32;
-                for &idx in &idxs {
-                    sum += base[idx as usize] as i32;
-                }
-                let my_mob = legal_moves_bb(me, opp)
-                    .count_ones()
-                    .min((MOB_BINS - 1) as u32) as usize;
-                let opp_mob = legal_moves_bb(opp, me)
-                    .count_ones()
-                    .min((MOB_BINS - 1) as u32) as usize;
-                sum += base[OFF_MY_MOB + my_mob] as i32;
-                sum += base[OFF_OPP_MOB + opp_mob] as i32;
-                let exp = quantize_leaf_disc(sum);
-                assert_eq!(got, exp, "evaluate_linear_planes mismatch on turn={turn:?}");
+    /// Evaluation straight from the reduced parameters, digit by digit and in scalar arithmetic.
+    fn reference(w: &Weights, me: u64, opp: u64, ply: u16, residual: bool) -> Score {
+        let st = stage(ply);
+        let slot = canonical_slots();
+        let lin = |i: usize| w.lin[st * PACKED_STRIDE + slot[i] as usize] as i32;
+        let offsets = PATTERN_SPECS.iter().scan(0, |off, spec| {
+            let o = *off;
+            *off += spec.size;
+            Some(std::iter::repeat_n(o, spec.syms.len()))
+        });
+        let mm = (legal_moves_bb(me, opp).count_ones() as usize).min(MOB_BINS - 1);
+        let om = (legal_moves_bb(opp, me).count_ones() as usize).min(MOB_BINS - 1);
+        let feats: Vec<usize> = offsets
+            .flatten()
+            .zip(reference_bt_indices(me, opp))
+            .map(|(o, i)| o + i)
+            .chain([OFF_MY_MOB + mm, OFF_OPP_MOB + om])
+            .collect();
+        let mut sum = lin(OFF_BIAS) + feats.iter().map(|&f| lin(f)).sum::<i32>();
+        if residual {
+            let mut dot = 0i64;
+            for j in 0..HIDDEN {
+                let acc: i32 = feats
+                    .iter()
+                    .map(|&f| w.emb[slot[f] as usize * HIDDEN + j] as i32)
+                    .sum();
+                let h = (acc + w.st_bias[st * HIDDEN + j] as i32).clamp(0, 127) as i64;
+                dot += h * h * w.out_w[st * HIDDEN + j] as i64;
             }
+            sum += (dot >> 16) as i32 + w.out_b[st] as i32;
         }
+        quantize_leaf_disc(sum)
     }
 
     #[test]
-    fn nnue_v3_format_roundtrip_and_bt_eval_match_reference_bit_for_bit() {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1204);
-        let hidden = 64usize;
-        let stages = 2usize;
-        let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
-
-        let w: Vec<i16> = (0..stages * STAGE_STRIDE)
-            .map(|_| rng.gen_range(-60..=60))
-            .collect();
-        let emb_old: Vec<i8> = (0..feat_space * hidden)
-            .map(|_| rng.gen_range(-127..=127))
-            .collect();
-        let st_bias: Vec<i16> = (0..stages * hidden)
-            .map(|_| rng.gen_range(-800..=800))
-            .collect();
-        let out_w: Vec<i16> = (0..stages * hidden)
-            .map(|_| rng.gen_range(-16000..=16000))
-            .collect();
-        let out_b: Vec<i16> = (0..stages).map(|_| rng.gen_range(-150..=150)).collect();
-        let nnue = NnueResidual::new(hidden, stages, emb_old, st_bias, out_w, out_b);
-
-        let eval_orig = PatternEval::new(w, vec![], nnue);
-        let encoded = crate::model::weights::encode_pattern(&eval_orig);
-        assert_eq!(
-            crate::model::weights::peek_kind(&encoded).unwrap(),
-            crate::model::weights::KIND_PATTERN_NNUE_V3
-        );
-        let eval = crate::model::weights::decode_pattern(&encoded).expect("decode V3");
-        assert_eq!(
-            crate::model::weights::encode_pattern(&eval),
-            encoded,
-            "single-copy BT encode_pattern roundtrip must be byte-identical"
-        );
-        for _ in 0..200 {
+    fn evaluation_matches_scalar_reference_from_reduced_parameters() {
+        let w = Weights::random(0x2026_1204);
+        let model = Model::new(Weights::random(0x2026_1204));
+        let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1201);
+        for _ in 0..300 {
             let a: u64 = rng.r#gen();
             let b: u64 = rng.r#gen();
-            let black = a & !b;
-            let white = b & !a;
             for turn in [Side::Black, Side::White] {
-                let st = OthelloState { black, white, turn };
-                let (me, opp) = st.me_opp();
-                // BT evaluate_planes_with_mobs matches the old-indexed reference bit-for-bit.
-                let mm = (legal_moves_bb(me, opp).count_ones() as usize).min(MOB_BINS - 1);
-                let om = (legal_moves_bb(opp, me).count_ones() as usize).min(MOB_BINS - 1);
-                let stage = eval.stage_for_ply(st.ply());
-                let mut idxs = [0u32; NUM_INSTANCES];
-                extract_pattern_indices(me, opp, &mut idxs);
-                let mut leg = eval.weight_old_at(stage, OFF_BIAS) as i32
-                    + eval.weight_old_at(stage, OFF_MY_MOB + mm) as i32
-                    + eval.weight_old_at(stage, OFF_OPP_MOB + om) as i32;
-                for &idx in &idxs {
-                    leg += eval.weight_old_at(stage, idx as usize) as i32;
-                }
-                leg += eval.nnue.eval_old_indices::<64>(&idxs, mm, om, stage);
+                let s = OthelloState {
+                    black: a & !b,
+                    white: b & !a,
+                    turn,
+                };
+                let (me, opp) = s.me_opp();
+                let ply = s.ply();
                 assert_eq!(
-                    eval.evaluate_planes_with_mobs(me, opp, st.ply(), mm, om),
-                    quantize_leaf_disc(leg),
-                    "BT evaluate_planes_with_mobs drifted from legacy weights/emb_old!"
+                    model.evaluate_linear_planes(me, opp, ply),
+                    reference(&w, me, opp, ply, false)
+                );
+                assert_eq!(
+                    model.evaluate_planes(me, opp, ply),
+                    reference(&w, me, opp, ply, true)
                 );
             }
         }

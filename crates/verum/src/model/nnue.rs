@@ -1,77 +1,34 @@
 //! Othello-NNUE residual: quantized embedding accumulator and SCReLU head on top of the
 //! linear pattern backbone.
 
+use super::HIDDEN;
 use super::features::{
-    BtTables, BtVec, MOB_BINS, NUM_INSTANCES, PATTERN_TABLE_STRIDE, bt_to_old_table,
+    BtTables, BtVec, MOB_BINS, NUM_INSTANCES, OFF_BIAS, OFF_MY_MOB, PATTERN_TABLE_STRIDE,
+    canonical_slots,
 };
 use super::quantize_leaf_disc;
 use crate::board::Score;
 
-/// Stage-shared quantized `int8/int16` nonlinear residual head (Othello-NNUE V3 1L-SCReLU).
-#[derive(Clone)]
+/// Quantized `int8/int16` nonlinear residual head (Othello-NNUE 1L-SCReLU) with per-stage output.
 pub struct NnueResidual {
-    pub hidden: usize,
-    pub emb_bt: Vec<i8>,   // PATTERN_TABLE_STRIDE * hidden
-    pub emb_mob: Vec<i8>,  // (2 * MOB_BINS) * hidden
-    pub st_bias: Vec<i16>, // num_stages * hidden (scale 64)
-    pub out_w: Vec<i16>,   // num_stages * hidden (SCReLU scale 400)
-    pub out_b: Vec<i16>,   // num_stages (centi-discs)
+    emb_bt: Vec<i8>,   // PATTERN_TABLE_STRIDE * HIDDEN
+    emb_mob: Vec<i8>,  // (2 * MOB_BINS) * HIDDEN
+    st_bias: Vec<i16>, // STAGES * HIDDEN (scale 64)
+    out_w: Vec<i16>,   // STAGES * HIDDEN (SCReLU scale 400)
+    out_b: Vec<i16>,   // STAGES (centi-discs)
 }
 
 impl NnueResidual {
-    pub fn new(
-        hidden: usize,
-        num_stages: usize,
-        emb_old: Vec<i8>,
-        st_bias: Vec<i16>,
-        out_w: Vec<i16>,
-        out_b: Vec<i16>,
-    ) -> Self {
-        let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
-        assert_eq!(emb_old.len(), feat_space * hidden);
-        let bt_to_old = bt_to_old_table();
-        let mut emb_bt = vec![0i8; PATTERN_TABLE_STRIDE * hidden];
-        for i in 0..PATTERN_TABLE_STRIDE {
-            let src_off = bt_to_old[i] * hidden;
-            let dst_off = i * hidden;
-            emb_bt[dst_off..dst_off + hidden].copy_from_slice(&emb_old[src_off..src_off + hidden]);
-        }
-        let emb_mob = emb_old[PATTERN_TABLE_STRIDE * hidden..].to_vec();
-        Self::from_bt(hidden, num_stages, emb_bt, emb_mob, st_bias, out_w, out_b)
-    }
-
-    /// All-zero residual: the evaluator reduces exactly to its linear backbone.
-    #[cfg(test)]
-    pub(crate) fn zero(hidden: usize, num_stages: usize) -> Self {
-        let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
-        Self::new(
-            hidden,
-            num_stages,
-            vec![0; feat_space * hidden],
-            vec![0; num_stages * hidden],
-            vec![0; num_stages * hidden],
-            vec![0; num_stages],
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn from_bt(
-        hidden: usize,
-        num_stages: usize,
-        emb_bt: Vec<i8>,
-        emb_mob: Vec<i8>,
-        st_bias: Vec<i16>,
-        out_w: Vec<i16>,
-        out_b: Vec<i16>,
-    ) -> Self {
-        assert!(hidden == 32 || hidden == 64, "NNUE hidden must be 32 or 64");
-        assert_eq!(emb_bt.len(), PATTERN_TABLE_STRIDE * hidden);
-        assert_eq!(emb_mob.len(), 2 * MOB_BINS * hidden);
-        assert_eq!(st_bias.len(), num_stages * hidden);
-        assert_eq!(out_w.len(), num_stages * hidden);
-        assert_eq!(out_b.len(), num_stages);
+    /// Expand the reduced embedding (one row per parameter class) to one row per feature.
+    pub(crate) fn new(emb: &[i8], st_bias: Vec<i16>, out_w: Vec<i16>, out_b: Vec<i16>) -> Self {
+        let slot = canonical_slots();
+        let row = |i: usize| {
+            let s = slot[i] as usize * HIDDEN;
+            &emb[s..s + HIDDEN]
+        };
+        let emb_bt = (0..PATTERN_TABLE_STRIDE).flat_map(row).copied().collect();
+        let emb_mob = (OFF_MY_MOB..OFF_BIAS).flat_map(row).copied().collect();
         Self {
-            hidden,
             emb_bt,
             emb_mob,
             st_bias,
@@ -80,27 +37,13 @@ impl NnueResidual {
         }
     }
 
-    /// Read the canonical old-indexed embedding row without retaining a duplicate `emb_old` table.
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn emb_old_row(&self, old_idx: usize) -> &[i8] {
-        let h = self.hidden;
-        if old_idx < PATTERN_TABLE_STRIDE {
-            let bt_idx = bt_to_old_table()[old_idx];
-            &self.emb_bt[bt_idx * h..(bt_idx + 1) * h]
-        } else {
-            let mob_idx = old_idx - PATTERN_TABLE_STRIDE;
-            &self.emb_mob[mob_idx * h..(mob_idx + 1) * h]
-        }
-    }
-
     #[inline(always)]
-    fn add_i8_row<const H: usize>(acc: &mut [i16; H], row: *const i8) {
+    fn add_i8_row(acc: &mut [i16; HIDDEN], row: *const i8) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         unsafe {
             use std::arch::x86_64::*;
             let ap = acc.as_mut_ptr() as *mut __m256i;
-            let chunks = H / 16;
+            let chunks = HIDDEN / 16;
             for k in 0..chunks {
                 let e = _mm256_cvtepi8_epi16(_mm_loadu_si128(row.add(k * 16) as *const __m128i));
                 let cur = _mm256_loadu_si256(ap.add(k));
@@ -109,19 +52,19 @@ impl NnueResidual {
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         unsafe {
-            for j in 0..H {
+            for j in 0..HIDDEN {
                 acc[j] = acc[j].wrapping_add(*row.add(j) as i16);
             }
         }
     }
 
     #[inline(always)]
-    fn delta_i8_rows<const H: usize>(acc: &mut [i16; H], new_row: *const i8, old_row: *const i8) {
+    fn delta_i8_rows(acc: &mut [i16; HIDDEN], new_row: *const i8, old_row: *const i8) {
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
         unsafe {
             use std::arch::x86_64::*;
             let ap = acc.as_mut_ptr() as *mut __m256i;
-            let chunks = H / 16;
+            let chunks = HIDDEN / 16;
             for k in 0..chunks {
                 let en =
                     _mm256_cvtepi8_epi16(_mm_loadu_si128(new_row.add(k * 16) as *const __m128i));
@@ -134,7 +77,7 @@ impl NnueResidual {
         }
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         unsafe {
-            for j in 0..H {
+            for j in 0..HIDDEN {
                 acc[j] = acc[j]
                     .wrapping_sub(*old_row.add(j) as i16)
                     .wrapping_add(*new_row.add(j) as i16);
@@ -144,10 +87,10 @@ impl NnueResidual {
 
     /// Overflow-proof 13-cycle AVX2 SCReLU + dot product head (identical bit-for-bit to scalar!).
     #[inline(always)]
-    fn screlu_head<const H: usize>(&self, acc: &[i16; H], stage: usize) -> i32 {
-        let base = stage * H;
-        let sb = &self.st_bias[base..base + H];
-        let ow = &self.out_w[base..base + H];
+    fn screlu_head(&self, acc: &[i16; HIDDEN], stage: usize) -> i32 {
+        let base = stage * HIDDEN;
+        let sb = &self.st_bias[base..base + HIDDEN];
+        let ow = &self.out_w[base..base + HIDDEN];
         let ob = self.out_b[stage] as i32;
 
         #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
@@ -160,7 +103,7 @@ impl NnueResidual {
             let wp = ow.as_ptr() as *const __m256i;
 
             let mut total: i64 = 0;
-            let chunks = H / 16;
+            let chunks = HIDDEN / 16;
             for k in 0..chunks {
                 let h =
                     _mm256_add_epi16(_mm256_loadu_si256(ap.add(k)), _mm256_loadu_si256(bp.add(k)));
@@ -184,7 +127,7 @@ impl NnueResidual {
         #[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
         let dot_i64: i64 = {
             let mut total: i64 = 0;
-            for j in 0..H {
+            for j in 0..HIDDEN {
                 let h = (acc[j] as i32 + sb[j] as i32).clamp(0, 127);
                 let sq = (h * h) as i64;
                 total += sq * (ow[j] as i64);
@@ -195,46 +138,27 @@ impl NnueResidual {
         ((dot_i64 >> 16) as i32) + ob
     }
 
-    #[cfg(test)]
     #[inline(always)]
-    pub(crate) fn eval_old_indices<const H: usize>(
-        &self,
-        idxs: &[u32; NUM_INSTANCES],
-        my_mob: usize,
-        opp_mob: usize,
-        stage: usize,
-    ) -> i32 {
-        let mut acc = [0i16; H];
-        for &idx in idxs {
-            Self::add_i8_row::<H>(&mut acc, self.emb_old_row(idx as usize).as_ptr());
-        }
-        let mob_ptr = self.emb_mob.as_ptr();
-        Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add(my_mob * H) });
-        Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add((MOB_BINS + opp_mob) * H) });
-        self.screlu_head::<H>(&acc, stage)
-    }
-
-    #[inline(always)]
-    pub(crate) fn accumulate_bt<const H: usize>(&self, v: &BtVec, bt: &BtTables) -> [i16; H] {
-        let mut acc = [0i16; H];
+    pub(crate) fn accumulate_bt(&self, v: &BtVec, bt: &BtTables) -> [i16; HIDDEN] {
+        let mut acc = [0i16; HIDDEN];
         let offs = &bt.inst_offsets;
         let base_ptr = self.emb_bt.as_ptr();
         for i in 0..NUM_INSTANCES {
             let idx = offs[i] + v.0[i] as usize;
-            Self::add_i8_row::<H>(&mut acc, unsafe { base_ptr.add(idx * H) });
+            Self::add_i8_row(&mut acc, unsafe { base_ptr.add(idx * HIDDEN) });
         }
         acc
     }
 
     /// Differential update of ONLY the ~15 changed NNUE embedding rows (`i8 -> i16` AVX2).
     #[inline(always)]
-    pub(crate) fn diff_h_only<const H: usize>(
+    pub(crate) fn diff_h_only(
         &self,
-        base_h: &[i16; H],
+        base_h: &[i16; HIDDEN],
         base_v: &BtVec,
         child_v: &BtVec,
         bt: &BtTables,
-    ) -> [i16; H] {
+    ) -> [i16; HIDDEN] {
         let mut acc = *base_h;
         let offs = &bt.inst_offsets;
         let emb_ptr = self.emb_bt.as_ptr();
@@ -258,10 +182,10 @@ impl NnueResidual {
                     let o = offs[i];
                     let new_idx = o + child_v.0[i] as usize;
                     let old_idx = o + base_v.0[i] as usize;
-                    Self::delta_i8_rows::<H>(
+                    Self::delta_i8_rows(
                         &mut acc,
-                        emb_ptr.add(new_idx * H),
-                        emb_ptr.add(old_idx * H),
+                        emb_ptr.add(new_idx * HIDDEN),
+                        emb_ptr.add(old_idx * HIDDEN),
                     );
                 }
             }
@@ -274,10 +198,10 @@ impl NnueResidual {
                 let ov = base_v.0[i];
                 if nv != ov {
                     let o = offs[i];
-                    Self::delta_i8_rows::<H>(
+                    Self::delta_i8_rows(
                         &mut acc,
-                        emb_ptr.add((o + nv as usize) * H),
-                        emb_ptr.add((o + ov as usize) * H),
+                        emb_ptr.add((o + nv as usize) * HIDDEN),
+                        emb_ptr.add((o + ov as usize) * HIDDEN),
                     );
                 }
             }
@@ -287,22 +211,24 @@ impl NnueResidual {
     }
 
     #[inline(always)]
-    pub(crate) fn finish_leaf_from_lin<const H: usize>(
+    pub(crate) fn finish_leaf_from_lin(
         &self,
-        mut acc: [i16; H],
+        mut acc: [i16; HIDDEN],
         lin_total: i32,
         my_mob: usize,
         opp_mob: usize,
         stage: usize,
     ) -> Score {
         let mob_ptr = self.emb_mob.as_ptr();
-        Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add(my_mob * H) });
-        Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add((MOB_BINS + opp_mob) * H) });
-        quantize_leaf_disc(lin_total + self.screlu_head::<H>(&acc, stage))
+        Self::add_i8_row(&mut acc, unsafe { mob_ptr.add(my_mob * HIDDEN) });
+        Self::add_i8_row(&mut acc, unsafe {
+            mob_ptr.add((MOB_BINS + opp_mob) * HIDDEN)
+        });
+        quantize_leaf_disc(lin_total + self.screlu_head(&acc, stage))
     }
 
     #[inline(always)]
-    pub(crate) fn eval_bt_full<const H: usize>(
+    pub(crate) fn eval_bt_full(
         &self,
         v: &BtVec,
         my_mob: usize,
@@ -310,10 +236,12 @@ impl NnueResidual {
         stage: usize,
         bt: &BtTables,
     ) -> i32 {
-        let mut acc = self.accumulate_bt::<H>(v, bt);
+        let mut acc = self.accumulate_bt(v, bt);
         let mob_ptr = self.emb_mob.as_ptr();
-        Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add(my_mob * H) });
-        Self::add_i8_row::<H>(&mut acc, unsafe { mob_ptr.add((MOB_BINS + opp_mob) * H) });
-        self.screlu_head::<H>(&acc, stage)
+        Self::add_i8_row(&mut acc, unsafe { mob_ptr.add(my_mob * HIDDEN) });
+        Self::add_i8_row(&mut acc, unsafe {
+            mob_ptr.add((MOB_BINS + opp_mob) * HIDDEN)
+        });
+        self.screlu_head(&acc, stage)
     }
 }

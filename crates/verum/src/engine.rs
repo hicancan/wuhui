@@ -1,25 +1,25 @@
 //! Engine seat: the single entry from every host into search.
 
 use crate::board::{Move, OthelloState};
-use crate::model::PatternEval;
+use crate::model::{self, MODEL};
 use crate::search::proof::{self, Proof};
 use crate::search::{Search, SearchBudget, SearchResult};
-use std::sync::Arc;
+use std::sync::LazyLock;
 
 pub struct Engine {
     search: Search,
-    eval: Arc<PatternEval>,
     /// Worker threads; the browser build always searches on one.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     threads: usize,
 }
 
 impl Engine {
-    /// A fresh engine with a `tt_mb` transposition table and Multi-ProbCut enabled.
-    pub fn new(eval: Arc<PatternEval>, tt_mb: usize, threads: usize) -> Self {
+    /// A fresh engine with a `tt_mb` transposition table and Multi-ProbCut enabled; the first
+    /// engine of the process builds the compiled-in model.
+    pub fn new(tt_mb: usize, threads: usize) -> Self {
+        LazyLock::force(&MODEL);
         Self {
             search: Search::new(tt_mb),
-            eval,
             threads,
         }
     }
@@ -29,9 +29,9 @@ impl Engine {
         #[cfg(not(target_arch = "wasm32"))]
         let result = self
             .search
-            .search_parallel(state, budget, self.eval.as_ref(), self.threads);
+            .search_parallel(state, budget, &MODEL, self.threads);
         #[cfg(target_arch = "wasm32")]
-        let result = self.search.search(state, budget, self.eval.as_ref());
+        let result = self.search.search(state, budget, &MODEL);
         result
     }
 
@@ -47,7 +47,7 @@ impl Engine {
 
     /// Bounded probe for a certified `+64` wipeout strategy; returns the proof and nodes spent.
     pub fn prove_wipeout(&self, state: &OthelloState, node_cap: u64) -> (Option<Proof>, u64) {
-        proof::prove(state, self.eval.as_ref(), node_cap)
+        proof::prove(state, &MODEL, node_cap)
     }
 }
 
@@ -57,8 +57,8 @@ impl Engine {
     pub fn evaluate(&self, state: &OthelloState) -> (usize, crate::Score) {
         let (me, opp) = state.me_opp();
         (
-            self.eval.stage_for_ply(state.ply()),
-            self.eval.evaluate_planes(me, opp, state.ply()),
+            model::stage(state.ply()),
+            MODEL.evaluate_planes(me, opp, state.ply()),
         )
     }
 }

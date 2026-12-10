@@ -17,7 +17,7 @@ use super::{Certainty, SCORE_INF};
 use crate::board::{
     Move, Score, Side, final_score_centi, flips_bb, flips_bb_legal, hash_planes, legal_moves_bb,
 };
-use crate::model::PatternEval;
+use crate::model::Model;
 use std::cell::RefCell;
 
 /// Up to this many empties the exact solver always takes over.
@@ -547,7 +547,7 @@ fn solve_global_nws(
     should_stop: &mut dyn FnMut(u64) -> bool,
     local_tt: &mut LocalTt,
     global_tt: &TranspositionTable,
-    eval: &PatternEval,
+    eval: &Model,
 ) -> i32 {
     if empties < GLOBAL_TT_MIN_E {
         return solve_local_nws(me, opp, empty, empties, alpha, passed, nodes, local_tt);
@@ -1071,7 +1071,7 @@ fn solve_global_pvs(
     should_stop: &mut dyn FnMut(u64) -> bool,
     local_tt: &mut LocalTt,
     global_tt: &TranspositionTable,
-    eval: &PatternEval,
+    eval: &Model,
 ) -> i32 {
     if beta <= alpha + 1 || (beta == alpha + 2 && (alpha & 1) == 0) {
         return solve_global_nws(
@@ -1386,7 +1386,7 @@ pub(super) fn solve(
     alpha_centi: Score,
     beta_centi: Score,
     global_tt: &TranspositionTable,
-    eval: &PatternEval,
+    eval: &Model,
     nodes: &mut u64,
     aborted: &mut bool,
     should_stop: &mut dyn FnMut(u64) -> bool,
@@ -1485,7 +1485,7 @@ mod tests {
             alpha,
             beta,
             tt,
-            &eval,
+            eval,
             &mut nodes,
             &mut aborted,
             &mut should_stop,

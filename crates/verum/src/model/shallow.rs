@@ -1,16 +1,14 @@
 //! Depth-1 and depth-2 lazy evaluations: incremental balanced-ternary features, differential
 //! linear sums and lazily derived NNUE accumulators, with exact terminal and wipeout detection.
 
-use super::PatternEval;
 use super::features::{
     BtTables, BtVec, MOB_BINS, PATTERN_TABLE_STRIDE, bt_apply_move, bt_swap_color, bt_tables,
     diff_lin, extract_bt_features,
 };
-use super::nnue::NnueResidual;
-use super::quantize_leaf_disc;
+use super::{HIDDEN, Model, quantize_leaf_disc, stage};
 use crate::board::{OthelloState, Score, Side, final_score_centi, flips_bb, legal_moves_bb};
 
-impl PatternEval {
+impl Model {
     /// Depth-1 Lazy 2-Ply Hierarchical Othello-NNUE kernel:
     /// Because NNUE is a tight residual (`std ~ 1.5d`) atop our 50-pattern GMRF, leaves whose
     /// linear score sits `>= 5.5 discs` outside `[best.max(alpha), beta]` skip `emb_bt` completely.
@@ -19,9 +17,8 @@ impl PatternEval {
     /// accumulator initialization cost by 3.3x with bit-for-bit identical scores!
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn eval_1_bt_nnue_cached<const H: usize>(
+    fn eval_1_bt_nnue_cached(
         &self,
-        nnue: &NnueResidual,
         me: u64,
         opp: u64,
         is_black: bool,
@@ -30,7 +27,7 @@ impl PatternEval {
         base_v: &BtVec,
         base_lin: i32,
         leaf_stage: usize,
-        mut parent_h0: Option<(&BtVec, &mut [i16; H], &mut bool)>,
+        mut parent_h0: Option<(&BtVec, &mut [i16; HIDDEN], &mut bool)>,
         alpha: Score,
         beta: Score,
         nodes: &mut u64,
@@ -54,7 +51,7 @@ impl PatternEval {
         let tail = &self.stage_tails[leaf_stage];
         let base_bias = tail[0] as i32;
 
-        let mut base_h = [0i16; H];
+        let mut base_h = [0i16; HIDDEN];
         let mut has_base_h = false;
 
         const CORNERS: u64 = 0x8100_0000_0000_0081;
@@ -97,18 +94,19 @@ impl PatternEval {
                         if !has_base_h {
                             if let Some((p_v0, p_h0, p_has_h0)) = parent_h0.as_mut() {
                                 if !**p_has_h0 {
-                                    **p_h0 = nnue.accumulate_bt::<H>(p_v0, bt);
+                                    **p_h0 = self.nnue.accumulate_bt(p_v0, bt);
                                     **p_has_h0 = true;
                                 }
-                                base_h = nnue.diff_h_only::<H>(p_h0, p_v0, base_v, bt);
+                                base_h = self.nnue.diff_h_only(p_h0, p_v0, base_v, bt);
                             } else {
-                                base_h = nnue.accumulate_bt::<H>(base_v, bt);
+                                base_h = self.nnue.accumulate_bt(base_v, bt);
                             }
                             has_base_h = true;
                         }
-                        let c_h = nnue.diff_h_only::<H>(&base_h, base_v, &v_child, bt);
+                        let c_h = self.nnue.diff_h_only(&base_h, base_v, &v_child, bt);
                         (
-                            nnue.finish_leaf_from_lin::<H>(c_h, lin_total, mm, om, leaf_stage),
+                            self.nnue
+                                .finish_leaf_from_lin(c_h, lin_total, mm, om, leaf_stage),
                             false,
                         )
                     }
@@ -130,9 +128,8 @@ impl PatternEval {
 
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn eval_1_bt_nnue<const H: usize>(
+    fn eval_1_bt_nnue(
         &self,
-        nnue: &NnueResidual,
         me: u64,
         opp: u64,
         is_black: bool,
@@ -149,11 +146,10 @@ impl PatternEval {
         } else {
             bt_swap_color(f, bt)
         };
-        let leaf_stage = self.stage_for_ply(ply + 1);
+        let leaf_stage = stage(ply + 1);
         let base_lin = self.accumulate_lin_bt(leaf_stage, &base_v, bt);
-        self.eval_1_bt_nnue_cached::<H>(
-            nnue, me, opp, is_black, ply, f, &base_v, base_lin, leaf_stage, None, alpha, beta,
-            nodes, bt,
+        self.eval_1_bt_nnue_cached(
+            me, opp, is_black, ply, f, &base_v, base_lin, leaf_stage, None, alpha, beta, nodes, bt,
         )
     }
 
@@ -162,9 +158,8 @@ impl PatternEval {
     /// 15-row diff (never a 50-row full scan!) when contested leaves arise.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    fn eval_2_bt_nnue<const H: usize>(
+    fn eval_2_bt_nnue(
         &self,
-        nnue: &NnueResidual,
         me: u64,
         opp: u64,
         is_black: bool,
@@ -176,12 +171,12 @@ impl PatternEval {
         nodes: &mut u64,
         bt: &BtTables,
     ) -> (Score, bool) {
-        let leaf_stage = self.stage_for_ply(ply + 2);
+        let leaf_stage = stage(ply + 2);
         let w = &self.weights_bt
             [leaf_stage * PATTERN_TABLE_STRIDE..(leaf_stage + 1) * PATTERN_TABLE_STRIDE];
         let v0 = if is_black { *f } else { bt_swap_color(f, bt) };
         let lin0 = self.accumulate_lin_bt(leaf_stage, &v0, bt);
-        let mut h0 = [0i16; H];
+        let mut h0 = [0i16; HIDDEN];
         let mut has_h0 = false;
 
         const CORNERS: u64 = 0x8100_0000_0000_0081;
@@ -199,8 +194,7 @@ impl PatternEval {
                 let v1 = if is_black { f1 } else { bt_swap_color(&f1, bt) };
                 let lin1 = diff_lin(lin0, &v0, &v1, w, bt);
                 *nodes += 1;
-                let (s, ex) = self.eval_1_bt_nnue_cached::<H>(
-                    nnue,
+                let (s, ex) = self.eval_1_bt_nnue_cached(
                     opp ^ fl,
                     me | (1u64 << sq) | fl,
                     !is_black,
@@ -258,12 +252,7 @@ impl PatternEval {
             return (-s, ex);
         }
 
-        let nnue = &self.nnue;
-        if nnue.hidden == 32 {
-            self.eval_1_bt_nnue::<32>(nnue, me, opp, is_black, ply, f, alpha, beta, nodes, bt)
-        } else {
-            self.eval_1_bt_nnue::<64>(nnue, me, opp, is_black, ply, f, alpha, beta, nodes, bt)
-        }
+        self.eval_1_bt_nnue(me, opp, is_black, ply, f, alpha, beta, nodes, bt)
     }
 
     /// Depth-2 incremental AVX2 search: computes features ONCE, then runs incremental `eval_1_bt`!
@@ -290,16 +279,7 @@ impl PatternEval {
             return (-s, ex);
         }
 
-        let nnue = &self.nnue;
-        if nnue.hidden == 32 {
-            self.eval_2_bt_nnue::<32>(
-                nnue, me, opp, is_black, ply, f, moves, alpha, beta, nodes, bt,
-            )
-        } else {
-            self.eval_2_bt_nnue::<64>(
-                nnue, me, opp, is_black, ply, f, moves, alpha, beta, nodes, bt,
-            )
-        }
+        self.eval_2_bt_nnue(me, opp, is_black, ply, f, moves, alpha, beta, nodes, bt)
     }
     /// Differential pure-linear depth-1 shallow move-ordering kernel: updates ONLY the ~15 changed
     /// pattern linear weights per leaf via `diff_lin_only` (3.3x fewer L3 lookups than full scan,
@@ -403,7 +383,7 @@ impl PatternEval {
         } else {
             bt_swap_color(f, bt)
         };
-        let leaf_stage = self.stage_for_ply(ply + 1);
+        let leaf_stage = stage(ply + 1);
         let base_lin = self.accumulate_lin_bt(leaf_stage, &base_v, bt);
         self.eval_1_bt_linear_cached(
             me, opp, is_black, ply, f, &base_v, base_lin, leaf_stage, alpha, beta, nodes, bt,
@@ -434,7 +414,7 @@ impl PatternEval {
                 self.eval_2_bt_linear(opp, me, !is_black, ply, f, -beta, -alpha, nodes, bt);
             return (-s, ex);
         }
-        let leaf_stage = self.stage_for_ply(ply + 2);
+        let leaf_stage = stage(ply + 2);
         let w = &self.weights_bt
             [leaf_stage * PATTERN_TABLE_STRIDE..(leaf_stage + 1) * PATTERN_TABLE_STRIDE];
         let v0 = if is_black { *f } else { bt_swap_color(f, bt) };
@@ -534,139 +514,115 @@ impl PatternEval {
 
 #[cfg(test)]
 mod tests {
-    use super::super::features::STAGE_STRIDE;
+    use super::super::weights::Weights;
     use super::*;
     use crate::board::Move;
-    use rand::{Rng, SeedableRng};
 
     #[test]
     fn nnue_avx2_incremental_eval_matches_reference_bit_for_bit() {
-        let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1101);
-        let feat_space = PATTERN_TABLE_STRIDE + 2 * MOB_BINS;
-        for hidden in [32usize, 64usize] {
-            let mut w = vec![0i16; 2 * STAGE_STRIDE];
-            for slot in &mut w {
-                *slot = rng.gen_range(-60..=60);
-            }
-            let mut emb_old = vec![0i8; feat_space * hidden];
-            for v in &mut emb_old {
-                *v = rng.gen_range(-80..=80);
-            }
-            let st_bias: Vec<i16> = (0..2 * hidden).map(|_| rng.gen_range(-300..=300)).collect();
-            let out_w: Vec<i16> = (0..2 * hidden)
-                .map(|_| rng.gen_range(-4000..=4000))
-                .collect();
-            let out_b: Vec<i16> = vec![rng.gen_range(-100..=100), rng.gen_range(-100..=100)];
-            let nnue = NnueResidual::new(hidden, 2, emb_old, st_bias, out_w, out_b);
-            let eval = PatternEval::new(w, vec![], nnue);
-            let bt = bt_tables();
+        let eval = Model::new(Weights::random(0x2026_1101));
+        let bt = bt_tables();
 
-            // Full games: differential eval_1_bt_nnue matches brute-force depth-1 reference bit-for-bit!
-            for _ in 0..12 {
-                let mut st = OthelloState::INITIAL;
-                while !st.is_terminal() {
-                    let (me, opp) = st.me_opp();
-                    let m = legal_moves_bb(me, opp);
-                    if m != 0 {
-                        let f = extract_bt_features(st.black, st.white);
-                        let mut n_dummy = 0u64;
-                        let (got_sc, got_ex) = eval.eval_1_bt(
-                            me,
-                            opp,
-                            st.turn == Side::Black,
-                            st.ply(),
-                            &f,
-                            -6500,
-                            6500,
-                            &mut n_dummy,
-                            bt,
-                        );
-                        // Brute-force depth-1 over all legal moves using scalar evaluate_leaf
-                        let mut ref_best = -6500;
-                        let mut ref_all_ex = true;
-                        let mut rem = m;
-                        while rem != 0 {
-                            let sq = rem.trailing_zeros() as u8;
-                            rem &= rem - 1;
-                            let nxt = st.apply_move(Move(sq));
-                            let (cs, cex) = if nxt.turn == st.turn {
-                                // wipeout or pass? Check wipeout first
-                                let fl = flips_bb(me, opp, sq);
-                                if fl == opp {
-                                    (6400, true)
-                                } else {
-                                    let (s, e) = eval.evaluate_leaf(&nxt);
-                                    (s, e)
-                                }
+        // Full games: differential eval_1_bt_nnue matches brute-force depth-1 reference bit-for-bit!
+        for _ in 0..12 {
+            let mut st = OthelloState::INITIAL;
+            while !st.is_terminal() {
+                let (me, opp) = st.me_opp();
+                let m = legal_moves_bb(me, opp);
+                if m != 0 {
+                    let f = extract_bt_features(st.black, st.white);
+                    let mut n_dummy = 0u64;
+                    let (got_sc, got_ex) = eval.eval_1_bt(
+                        me,
+                        opp,
+                        st.turn == Side::Black,
+                        st.ply(),
+                        &f,
+                        -6500,
+                        6500,
+                        &mut n_dummy,
+                        bt,
+                    );
+                    // Brute-force depth-1 over all legal moves using scalar evaluate_leaf
+                    let mut ref_best = -6500;
+                    let mut ref_all_ex = true;
+                    let mut rem = m;
+                    while rem != 0 {
+                        let sq = rem.trailing_zeros() as u8;
+                        rem &= rem - 1;
+                        let nxt = st.apply_move(Move(sq));
+                        let (cs, cex) = if nxt.turn == st.turn {
+                            // wipeout or pass? Check wipeout first
+                            let fl = flips_bb(me, opp, sq);
+                            if fl == opp {
+                                (6400, true)
                             } else {
                                 let (s, e) = eval.evaluate_leaf(&nxt);
-                                (-s, e)
-                            };
-                            if cs > ref_best {
-                                ref_best = cs;
+                                (s, e)
                             }
-                            if !cex {
-                                ref_all_ex = false;
-                            }
+                        } else {
+                            let (s, e) = eval.evaluate_leaf(&nxt);
+                            (-s, e)
+                        };
+                        if cs > ref_best {
+                            ref_best = cs;
                         }
-                        assert_eq!(
-                            (got_sc, got_ex),
-                            (ref_best, ref_all_ex),
-                            "NNUE H={hidden} differential eval_1_bt mismatch at ply={}",
-                            st.ply()
-                        );
-                        // Also verify 2-ply differential eval_2_bt matches brute-force depth-2 minimax!
-                        let (got2, _) = eval.eval_2_bt(
-                            me,
-                            opp,
-                            st.turn == Side::Black,
-                            st.ply(),
-                            &f,
-                            -6500,
-                            6500,
-                            &mut n_dummy,
-                            bt,
-                        );
-                        let mut ref2 = -6500;
-                        let mut rem2 = m;
-                        while rem2 != 0 {
-                            let sq1 = rem2.trailing_zeros() as u8;
-                            rem2 &= rem2 - 1;
-                            let fl1 = flips_bb(me, opp, sq1);
-                            let sc1 = if fl1 == opp {
-                                6400
-                            } else {
-                                let nxt1 = st.apply_move(Move(sq1));
-                                let f1 = extract_bt_features(nxt1.black, nxt1.white);
-                                let (m1, o1) = nxt1.me_opp();
-                                let (s1, _) = eval.eval_1_bt(
-                                    m1,
-                                    o1,
-                                    nxt1.turn == Side::Black,
-                                    nxt1.ply(),
-                                    &f1,
-                                    -6500,
-                                    6500,
-                                    &mut n_dummy,
-                                    bt,
-                                );
-                                -s1
-                            };
-                            if sc1 > ref2 {
-                                ref2 = sc1;
-                            }
+                        if !cex {
+                            ref_all_ex = false;
                         }
-                        assert_eq!(
-                            got2,
-                            ref2,
-                            "NNUE H={hidden} 2-ply eval_2_bt mismatch at ply={}",
-                            st.ply()
-                        );
-                        let sq = m.trailing_zeros() as u8;
-                        st = st.apply_move(Move(sq));
-                    } else {
-                        st = st.apply_move(Move::PASS);
                     }
+                    assert_eq!(
+                        (got_sc, got_ex),
+                        (ref_best, ref_all_ex),
+                        "differential eval_1_bt mismatch at ply={}",
+                        st.ply()
+                    );
+                    // Also verify 2-ply differential eval_2_bt matches brute-force depth-2 minimax!
+                    let (got2, _) = eval.eval_2_bt(
+                        me,
+                        opp,
+                        st.turn == Side::Black,
+                        st.ply(),
+                        &f,
+                        -6500,
+                        6500,
+                        &mut n_dummy,
+                        bt,
+                    );
+                    let mut ref2 = -6500;
+                    let mut rem2 = m;
+                    while rem2 != 0 {
+                        let sq1 = rem2.trailing_zeros() as u8;
+                        rem2 &= rem2 - 1;
+                        let fl1 = flips_bb(me, opp, sq1);
+                        let sc1 = if fl1 == opp {
+                            6400
+                        } else {
+                            let nxt1 = st.apply_move(Move(sq1));
+                            let f1 = extract_bt_features(nxt1.black, nxt1.white);
+                            let (m1, o1) = nxt1.me_opp();
+                            let (s1, _) = eval.eval_1_bt(
+                                m1,
+                                o1,
+                                nxt1.turn == Side::Black,
+                                nxt1.ply(),
+                                &f1,
+                                -6500,
+                                6500,
+                                &mut n_dummy,
+                                bt,
+                            );
+                            -s1
+                        };
+                        if sc1 > ref2 {
+                            ref2 = sc1;
+                        }
+                    }
+                    assert_eq!(got2, ref2, "2-ply eval_2_bt mismatch at ply={}", st.ply());
+                    let sq = m.trailing_zeros() as u8;
+                    st = st.apply_move(Move(sq));
+                } else {
+                    st = st.apply_move(Move::PASS);
                 }
             }
         }

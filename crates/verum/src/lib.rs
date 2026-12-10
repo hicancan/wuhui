@@ -9,6 +9,7 @@ mod search;
 
 pub use board::{Move, OthelloState, Score, Side, final_score_centi};
 pub use engine::Engine;
-pub use model::{PatternEval, decode_pattern};
+pub use model::MpcEntry;
+pub use model::weights::Weights;
 pub use search::proof::Proof;
 pub use search::{Certainty, SearchBudget, SearchResult, Stopwatch};
