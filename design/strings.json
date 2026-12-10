@@ -4,6 +4,11 @@
   "app.latin": "Verum",
   "app.tagline": "Verum 黑白棋",
 
+  "action.back_to_game": "回到对局",
+  "action.pause": "暂停",
+  "action.resume": "继续",
+  "unit.seconds": "{n} 秒",
+
   "nav.play": "对局",
   "nav.series": "对抗赛",
   "nav.review": "复盘",

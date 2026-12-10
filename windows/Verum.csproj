@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows10.0.26100.0</TargetFramework>
+    <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <Platforms>x64</Platforms><PlatformTarget>x64</PlatformTarget>
+    <ApplicationManifest>app.manifest</ApplicationManifest><ApplicationIcon>Assets\Verum.ico</ApplicationIcon>
+    <UseWinUI>true</UseWinUI><WindowsPackageType>None</WindowsPackageType><EnableMsixTooling>true</EnableMsixTooling>
+    <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained><SelfContained>true</SelfContained>
+    <PublishAot>true</PublishAot><Nullable>enable</Nullable><ImplicitUsings>enable</ImplicitUsings><AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <DefineConstants>$(DefineConstants);DISABLE_XAML_GENERATED_MAIN</DefineConstants>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
+    <NoWarn>$(NoWarn);CS8632;CS0162;CS8981</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.6.4"/>
+    <PackageReference Include="Microsoft.WindowsAppSDK.Foundation" Version="2.6.4"/>
+    <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.28000.2526"/>
+    <PackageReference Include="Velopack" Version="1.2.161"/>
+    <None Update="kernel\verum_app.dll" Link="verum_app.dll" TargetPath="verum_app.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/>
+    <Content Include="..\design\strings.json;..\design\tokens.json" Link="design\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest"/>
+    <Content Include="..\LICENSE" Link="LICENSE" CopyToOutputDirectory="PreserveNewest"/>
+    <Content Include="..\product.json" Link="product.json" CopyToOutputDirectory="PreserveNewest"/>
+    <Content Include="Assets\Verum.ico;Assets\Wordmark.svg" CopyToOutputDirectory="PreserveNewest"/>
+  </ItemGroup>
+  <Target Name="RequireKernel" BeforeTargets="BeforeBuild">
+    <Error Condition="!Exists('kernel/verum_app.dll')" Text="Run windows/kernel.ps1 first."/>
+  </Target>
+</Project>
