@@ -1193,6 +1193,35 @@ fn solve_global_nws(
         best = sc;
         best_sq = tt_m0;
         rem &= !(1u64 << tt_m0);
+
+        // On the no-ETC path, try a *second* distinct legal hint before
+        // pricing siblings. Only this fresh search can establish a bound.
+        if empties < 12 && tt_m1 < 64 && (rem & (1u64 << tt_m1)) != 0 {
+            let f = flips_bb(me, opp, tt_m1);
+            if f == opp {
+                global_tt.store(key, Some(Move(tt_m1)), 6400, empties as u8,
+                    Bound::Exact, Certainty::Exact, SEL_EXACT, 0);
+                return 64;
+            }
+            *nodes += 1;
+            let sc = -solve_global_nws(
+                opp ^ f, me | (1u64 << tt_m1) | f, empty ^ (1u64 << tt_m1),
+                empties - 1, turn.opp(), -beta, false, nodes, aborted,
+                should_stop, local_tt, global_tt,
+            );
+            if *aborted { return 0; }
+            if sc >= beta {
+                let cost = (*nodes - start_nodes).max(1).ilog2() as u8;
+                global_tt.store(key, Some(Move(tt_m1)), sc * 100, empties as u8,
+                    Bound::Lower, Certainty::Exact, SEL_EXACT, cost);
+                return sc;
+            }
+            if sc > best {
+                best = sc;
+                best_sq = tt_m1;
+            }
+            rem &= !(1u64 << tt_m1);
+        }
     }
 
     // Child ETC (`e >= 12`) + MLP batch prefetch + proven-loser skipping + instant terminal + fastest-first ordering
