@@ -24,9 +24,11 @@ enum Cmd {
     /// Play games between two seats under one time control and summarize the result.
     ///
     /// A seat is `engine[key=value,...]` (in-process; keys: threads, tt (MB), level, depth,
-    /// exact (empties solved exactly with `depth`), nodes, eps (exploration above 12 empties))
-    /// or `gtp:<command line>` (a fresh child process per game, started in its own directory).
-    /// Self-play is a match of two engine seats with exploration writing a `--record`.
+    /// exact (empties solved exactly with `depth`), nodes, eps (exploration above 12 empties)),
+    /// `gtp:<command line>` (a GTP v2 child process) or `egaroucid:<command line>` (Egaroucid
+    /// for Console driven through its console, whose GTP mode ignores clocks). Child processes
+    /// are started fresh for every game in their own directory. Self-play is a match of two
+    /// engine seats with exploration writing a `--record`.
     Match(arena::MatchArgs),
     /// Search positions under one budget: an `.obf` suite (`--file`) or every move of a
     /// `.games` record (`--games`: per-move regret, or Multi-ProbCut calibration with `--calibrate`).

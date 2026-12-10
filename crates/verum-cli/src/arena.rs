@@ -1,6 +1,6 @@
 //! `match`: games between two seats from paired or random openings under one hard time control.
 
-use crate::child::GtpSeat;
+use crate::child::{EgaroucidSeat, GtpSeat};
 use clap::{ArgGroup, Args};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -56,7 +56,8 @@ pub struct MatchArgs {
     weights: PathBuf,
 }
 
-/// What sits in a seat, parsed from `engine[k=v,...]` or `gtp:<command line>`.
+/// What sits in a seat, parsed from `engine[k=v,...]`, `gtp:<command line>` or
+/// `egaroucid:<command line>`.
 #[derive(Clone)]
 enum SeatSpec {
     Engine {
@@ -66,6 +67,7 @@ enum SeatSpec {
         eps: f64,
     },
     Gtp(String),
+    Egaroucid(String),
 }
 
 impl SeatSpec {
@@ -73,13 +75,20 @@ impl SeatSpec {
         if let Some(cmd) = s.strip_prefix("gtp:") {
             return Ok(Self::Gtp(cmd.to_string()));
         }
+        if let Some(cmd) = s.strip_prefix("egaroucid:") {
+            return Ok(Self::Egaroucid(cmd.to_string()));
+        }
         let opts = match s.strip_prefix("engine") {
             Some("") => "",
             Some(rest) => rest
                 .strip_prefix('[')
                 .and_then(|r| r.strip_suffix(']'))
                 .ok_or_else(|| format!("seat {s:?}: expected engine[key=value,...]"))?,
-            None => return Err(format!("seat {s:?}: expected engine[...] or gtp:<command>")),
+            None => {
+                return Err(format!(
+                    "seat {s:?}: expected engine[...], gtp:<command> or egaroucid:<command>"
+                ));
+            }
         };
         let (mut threads, mut tt_mb, mut eps) = (1, 64, 0.0);
         let (mut level, mut depth, mut exact, mut nodes) = (None, None, 0, None);
@@ -146,6 +155,7 @@ impl SeatSpec {
                 }
             }
             Self::Gtp(cmd) => Box::new(GtpSeat::start(cmd, control)?),
+            Self::Egaroucid(cmd) => Box::new(EgaroucidSeat::start(cmd, control)?),
         })
     }
 }
