@@ -151,6 +151,18 @@ enum Cmd {
         #[arg(long, default_value_t = 128)]
         tt_mb: usize,
     },
+    /// Search every position of a suite under one budget and report value, move and node count.
+    /// Without `--depth` each position is solved exactly and checked against the answers in the file.
+    Search {
+        #[arg(long)]
+        file: PathBuf,
+        #[arg(long)]
+        weights: PathBuf,
+        #[arg(long)]
+        depth: Option<u8>,
+        #[arg(long, default_value_t = 64)]
+        tt_mb: usize,
+    },
     /// Solve a canonical `.obf` endgame benchmark suite (e.g. FFO #1-#59) with 100% exact verification.
     SolveObf {
         /// Optional node cap for the generic exact forced-wipeout (`+64`) certificate probe (0 disables).
@@ -1237,6 +1249,52 @@ fn parse_obf_line(line: &str) -> Option<(OthelloState, Option<(i32, Vec<Move>)>)
     Some((state, best_sc.map(|s| (s, opt_moves))))
 }
 
+fn cmd_search(file: &PathBuf, weights: &PathBuf, depth: Option<u8>, tt_mb: usize) {
+    let eval = decode_pattern(&fs::read(weights).expect("read weights")).expect("decode pattern");
+    let content = fs::read_to_string(file).expect("read suite");
+    let mut ab = AlphaBetaEngine::<Othello>::new(tt_mb).with_mpc(true);
+    let (mut total, mut wrong, mut total_nodes, mut total_ms) = (0usize, 0usize, 0u64, 0.0f64);
+    for raw in content.lines() {
+        let Some((state, expected)) = parse_obf_line(raw) else {
+            continue;
+        };
+        total += 1;
+        let empties = state.empty_count();
+        ab.clear_tt();
+        let target = depth.unwrap_or((empties as u8).saturating_add(2));
+        let res = ab.search(&state, SearchBudget::depth(target), &eval);
+        let verdict = match (&expected, depth) {
+            (Some((score, moves)), None) => {
+                if res.certainty == Certainty::Exact
+                    && res.score / 100 == *score
+                    && moves.contains(&res.best_action)
+                {
+                    "OK"
+                } else {
+                    wrong += 1;
+                    "WRONG"
+                }
+            }
+            _ => "",
+        };
+        total_nodes += res.nodes;
+        total_ms += res.elapsed_ms;
+        println!(
+            "#{total:02} e={empties:2} move={} score={:+.2} depth={} cert={:?} nodes={} ms={:.1} {verdict}",
+            res.best_action,
+            res.score as f64 / 100.0,
+            res.depth,
+            res.certainty,
+            res.nodes,
+            res.elapsed_ms
+        );
+    }
+    println!("total positions={total} wrong={wrong} nodes={total_nodes} ms={total_ms:.1}");
+    if wrong != 0 {
+        std::process::exit(1);
+    }
+}
+
 fn cmd_solve_obf(
     file: &PathBuf,
     weights: &PathBuf,
@@ -1442,6 +1500,12 @@ async fn main() {
             game_time_sec,
             tt_mb,
         ),
+        Cmd::Search {
+            file,
+            weights,
+            depth,
+            tt_mb,
+        } => cmd_search(&file, &weights, depth, tt_mb),
         Cmd::SolveObf {
             wipeout_nodes,
             certificate_dir,
