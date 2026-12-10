@@ -20,6 +20,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from goal1_referee.protocol import encode_hello, parse_ready, encode_turn, parse_decision, parse_phase_fault, ProtocolError
 from goal1_referee.rules import Board
+from goal1_referee import deadline_advice
 
 now = time.perf_counter_ns
 COLORS = ("black", "white")
@@ -61,7 +62,9 @@ class Fault(Exception):
 def validate(cfg):
     if not isinstance(cfg, dict) or not {"black", "white", "clock_ms"} <= set(cfg):
         raise ValueError("need black/white argv and clock_ms")
-    if set(cfg) - {"black","white","clock_ms","setup_ms","cleanup_ms","threads","opening","observer_lag_ms"}:
+    if type(cfg.get("absolute_deadline_advice",False)) is not bool:
+        raise ValueError("absolute_deadline_advice must be a boolean")
+    if set(cfg) - {"absolute_deadline_advice"} - {"black","white","clock_ms","setup_ms","cleanup_ms","threads","opening","observer_lag_ms"}:
         raise ValueError("unknown config key")
     for c in COLORS:
         if not isinstance(cfg[c],list) or not cfg[c] or not all(type(x) is str and x and "\x00" not in x for x in cfg[c]):
@@ -198,6 +201,7 @@ class Game:
         self.events=queue.Queue()
         self.observation_lock=threading.Lock()
         self.clock=clock_metadata()
+        self.domain=deadline_advice.clock_domain() if cfg.get("absolute_deadline_advice",False) else None
         self.log=(root/"events.jsonl").open("x",encoding="utf-8",buffering=1)
         self.banks={c:cfg["clock_ms"]*1_000_000 for c in COLORS}
         self.history=list(cfg["opening"])
@@ -313,6 +317,8 @@ class Game:
         # Captured receipt timestamp, not queue-consumer scheduling, decides timeliness.
         budget=self.cfg["setup_ms"]*1_000_000 if setup else self.banks[c]
         s=now(); deadline=s+budget
+        if self.domain is not None:
+            line=deadline_advice.wrap(line,self.domain,deadline_ns=None if setup else deadline)
         self.seats[c].command(line)
         self.record("send",phase="setup" if setup else "turn",color=c,seq=self.replies,
                     start_ns=s,deadline_ns=deadline,budget_before_ns=budget)
@@ -374,7 +380,7 @@ class Game:
         for c in COLORS:
             self.hello_sent.add(c)
             self.exchange(c,encode_hello(self.game,SIDE[c],self.banks[c],cfg["threads"],self.history),
-                          lambda line:parse_ready(line,self.game),setup=True)
+                          lambda line:deadline_advice.ready(line,self.game,self.domain),setup=True)
             self.ready.add(c)
         while not board.natural_terminal():
             c="black" if board.side=="X" else "white"

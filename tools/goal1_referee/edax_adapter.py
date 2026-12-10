@@ -12,7 +12,7 @@ from time import perf_counter_ns
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from tools.goal1_referee import protocol
+from tools.goal1_referee import protocol, deadline_advice
 from tools.goal1_referee.adapter_input import AdapterInput
 from tools.goal1_referee.dispatch_clock import available_ns, clock_info
 from tools.goal1_referee.rules import Board, IllegalMove
@@ -229,23 +229,23 @@ class Edax:
             self.expect(cmd, want)
         self.sync(opening)
 
-    def choose(self, board, history, remaining_ns, received_ns, seq):
+    def choose(self, board, history, remaining_ns, received_ns, seq, *, deadline_ns=None):
         self.sync(history)
         if self.board != board or board.natural_terminal():
             raise ValueError("turn OBF disagrees with native verified history or is terminal")
         # Subtract all elapsed adapter work after receipt, never refill on a move
         # or pass. The referee's end-to-end external deadline is authoritative.
         sampled = perf_counter_ns()
-        ms = available_ns(remaining_ns, received_ns, sampled, 1_000_000) // 1_000_000
+        ms = available_ns(remaining_ns, received_ns, sampled, 1_000_000, deadline_ns=deadline_ns) // 1_000_000
         try:
             if ms:
                 self.expect(f"time_left {COLOR[board.side]} {seconds_field(ms)} 0")
         finally:
             self.event("bank", side=board.side, seq=seq, frame_remaining_ns=remaining_ns,
                        received_ns=received_ns, sampled_ns=sampled, native_milliseconds=ms,
-                       wire_quantum_ns=1_000_000)
+                       wire_quantum_ns=1_000_000, **({"deadline_ns":deadline_ns} if deadline_ns is not None else {}))
         before_genmove=perf_counter_ns()
-        if not ms or not available_ns(remaining_ns, received_ns, before_genmove, 1_000_000):
+        if not ms or not available_ns(remaining_ns, received_ns, before_genmove, 1_000_000, deadline_ns=deadline_ns):
             self.event("dispatch_suppressed",seq=seq,received_ns=received_ns,
                        sampled_ns=before_genmove,time_left_sent=bool(ms))
             return None  # no response; let the referee enforce its own deadline
@@ -326,9 +326,9 @@ def phase_fault(driver, send, game, phase, exc):
                      **({"native_exit_code": code} if code is not None else {}))
 
 
-def timed_reply(driver, send, game, seq, board, history, bank, received):
+def timed_reply(driver, send, game, seq, board, history, bank, received, *, deadline_ns=None):
     try:
-        move = driver.choose(board, history, bank, received, seq)
+        move = driver.choose(board, history, bank, received, seq, **({"deadline_ns":deadline_ns} if deadline_ns is not None else {}))
     except Exception as exc:
         kind, code = fault_fields(exc)
         # A correlated fault competes with the same external time boundary as a
@@ -373,7 +373,7 @@ def run_adapter(args, inbox):
     kind, raw, _ = inbox.get()
     if kind != "line":
         raise ValueError("missing hello frame")
-    game, side, limit, threads, opening = protocol.parse_hello(raw)
+    game, side, limit, threads, opening, domain = deadline_advice.hello(raw)
     # Never send a phase fault on an unauthenticated/malformed hello.
     driver = None
     send = sys.stdout.buffer
@@ -389,7 +389,7 @@ def run_adapter(args, inbox):
         if driver.p.poll() is not None:
             raise NativeExit("native exited before ready", driver.p.returncode)
         phase = "ready_write"
-        send.write(protocol.encode_ready(game))
+        send.write(deadline_advice.wrap(protocol.encode_ready(game),domain))
         send.flush()
         prior_bank = limit
         prior_seq = -1
@@ -418,10 +418,10 @@ def run_adapter(args, inbox):
                     raise ValueError("final OBF or terminal state mismatch")
                 driver.event("post_terminal_sync", plies=len(full_history))
                 break
-            gid, seq, board, bank, history = protocol.parse_turn(raw)
+            gid, seq, board, bank, history, deadline = deadline_advice.turn(raw,domain,received)
             if (gid != game or seq <= prior_seq or board.side != side or bank > prior_bank):
                 raise ValueError("game, sequence, seat or bank mismatch")
-            waiting_for_deadline = not timed_reply(driver, send, game, seq, board, history, bank, received)
+            waiting_for_deadline = not timed_reply(driver, send, game, seq, board, history, bank, received, deadline_ns=deadline)
             prior_bank, prior_seq = bank, seq
     except Exception as e:
         # Timed faults have already been emitted with seq by timed_reply. No new

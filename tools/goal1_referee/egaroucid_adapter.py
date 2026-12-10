@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from . import protocol
+from . import protocol, deadline_advice
 from .adapter_input import AdapterInput
 from .dispatch_clock import available_ns
 from .rules import Board, replay
@@ -29,9 +29,9 @@ ASSETS = {
 }
 
 
-def decision_prefix(seq, bank_ns, received_ns, sampled_ns):
+def decision_prefix(seq, bank_ns, received_ns, sampled_ns, *, deadline_ns=None):
     """Return exactly the prefix to put on native stdin; no positive ms means no decision."""
-    ms = available_ns(bank_ns, received_ns, sampled_ns, NATIVE_QUANTUM_NS) // NATIVE_QUANTUM_NS
+    ms = available_ns(bank_ns, received_ns, sampled_ns, NATIVE_QUANTUM_NS, deadline_ns=deadline_ns) // NATIVE_QUANTUM_NS
     return (ms, f"{seq} {ms} ".encode("ascii") if ms else None)
 
 
@@ -69,7 +69,7 @@ def _run(native, pin, stack):
     ch, hello, _ = box.get()
     if ch != "outer":
         raise ValueError("controller input failed during hello")
-    game, side, bank, threads, opening = protocol.parse_hello(hello)
+    game, side, bank, threads, opening, domain = deadline_advice.hello(hello)
     position = replay(Board.initial(), opening)
     history = tuple(opening)
     # Only a valid, fully replayable hello binds this attempt to a game ID.
@@ -184,7 +184,7 @@ def _run(native, pin, stack):
         if request(b"setup 0 " + obf + b"\n") != b"setup " + obf:
             raise NativeFault("native_protocol_error", "native opening mismatch")
         event("native-ready", pid=proc.pid, banner=banner.decode().strip())
-        emit(protocol.encode_ready(game))
+        emit(deadline_advice.wrap(protocol.encode_ready(game),domain))
         stage = "idle"
         previous = -1
         while True:
@@ -194,7 +194,7 @@ def _run(native, pin, stack):
                 orderly = True
                 break
             try:
-                g, seq, board, remaining, moves = protocol.parse_turn(frame)
+                g, seq, board, remaining, moves, deadline = deadline_advice.turn(frame,domain,entered)
             except protocol.ProtocolError:
                 final_board, final_history = protocol.parse_final(frame, game)
                 stage = "cleanup"  # never emit a phase fault for post-terminal notification
@@ -217,14 +217,14 @@ def _run(native, pin, stack):
             active_seq = seq  # only a validated timed turn can produce a fault frame
             payload = board.obf().encode("ascii") + b"\n"
             sampled = time.perf_counter_ns()
-            millis, prefix = decision_prefix(seq, remaining, entered, sampled)
+            millis, prefix = decision_prefix(seq, remaining, entered, sampled, deadline_ns=deadline)
             if prefix is None:
                 # A still-positive fraction of a millisecond is NOT a local
                 # timeout or a pass. No search, retry or reply is authorized.
                 active_seq, stage = None, "suppressed"
                 event("dispatch_suppressed", seq=seq, referee_bank_ns=remaining,
                       received_ns=entered, sampled_ns=sampled, wire_quantum_ns=NATIVE_QUANTUM_NS,
-                      dispatched_ms=0, native_decision_sent=False)
+                      dispatched_ms=0, native_decision_sent=False, **({"deadline_ns":deadline} if deadline is not None else {}))
                 # No pending native request; await external teardown without a
                 # deadline or liveness claim. Raw native stdout is still captured.
                 while True:
@@ -240,7 +240,7 @@ def _run(native, pin, stack):
                 raw_move = request(prefix + payload)
             finally:
                 event("decision_dispatch", seq=seq, referee_bank_ns=remaining, received_ns=entered,
-                      sampled_ns=sampled, wire_quantum_ns=NATIVE_QUANTUM_NS, dispatched_ms=millis)
+                      sampled_ns=sampled, wire_quantum_ns=NATIVE_QUANTUM_NS, dispatched_ms=millis, **({"deadline_ns":deadline} if deadline is not None else {}))
             if not raw_move.startswith(prefix):
                 raise NativeFault("native_protocol_error", "native response sequence/bank mismatch")
             try:

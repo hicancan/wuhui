@@ -15,6 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from goal1_referee.adapter_input import AdapterInput
+from goal1_referee import deadline_advice
 from goal1_referee.dispatch_clock import available_ns, clock_info
 from goal1_referee.protocol import (encode_fault, encode_phase_fault, encode_ready, encode_reply,
                                     parse_final, parse_hello, parse_turn)
@@ -47,18 +48,18 @@ def seconds(ns):
 WIRE_QUANTUM_NS=1_000_000  # Both published advice and post-ack search gate use whole milliseconds.
 
 
-def dispatch_move(native,label,bank_ns,received_ns,seq,now=time.perf_counter_ns):
+def dispatch_move(native,label,bank_ns,received_ns,seq,now=time.perf_counter_ns,*,deadline_ns=None):
     """Return a native token, or None to wait silently for the referee's disposition."""
     sampled=now()
-    advised=available_ns(bank_ns,received_ns,sampled,WIRE_QUANTUM_NS)
+    advised=available_ns(bank_ns,received_ns,sampled,WIRE_QUANTUM_NS,deadline_ns=deadline_ns)
     try:
         if advised:
             native.ack("time_left "+label+" "+seconds(advised)+" 0")
     finally:
         native.note("bank",request_ns=bank_ns,received_ns=received_ns,sampled_ns=sampled,
-                    native_ns=advised,wire_quantum_ns=WIRE_QUANTUM_NS)
+                    native_ns=advised,wire_quantum_ns=WIRE_QUANTUM_NS, **({"deadline_ns":deadline_ns} if deadline_ns is not None else {}))
     before_move=now()
-    available=available_ns(bank_ns,received_ns,before_move,WIRE_QUANTUM_NS)
+    available=available_ns(bank_ns,received_ns,before_move,WIRE_QUANTUM_NS,deadline_ns=deadline_ns)
     if not advised or not available:
         native.note("dispatch_suppressed",seq=seq,received_ns=received_ns,sampled_ns=before_move,
                     available_ns=available,wire_quantum_ns=WIRE_QUANTUM_NS,time_left_sent=bool(advised))
@@ -245,7 +246,7 @@ def main():
     try:
         pump.start()
         first,_=outer()
-        game,side,clock,threads,opening=parse_hello(first)
+        game,side,clock,threads,opening,domain=deadline_advice.hello(first)
         phase="setup"
         # Consume and authenticate the hello before resolving artifacts/launching.
         # Bad paths, mismatched preregistered pins and native load exits are distinct.
@@ -277,7 +278,7 @@ def main():
         if native.rpc("protocol_version")!="2" or native.rpc("name")!="AlphaOthello":
             raise protocol_error("incorrect native GTP identity")
         native.ack("boardsize 8");native.ack("time_settings "+seconds(clock)+" 0 0")
-        sync(opening);wire(encode_ready(game));phase="idle"
+        sync(opening);wire(deadline_advice.wrap(encode_ready(game),domain));phase="idle"
         waiting_for_deadline=False
         while True:
             line,received=outer()
@@ -290,7 +291,7 @@ def main():
                 native.note("terminal_advisory",obf=final.obf(),plies=len(history))
                 if outer()[0]!=b"":raise ValueError("expected EOF after final")
                 clean=True;break
-            g,s,requested,budget,history=parse_turn(line)
+            g,s,requested,budget,history,deadline=deadline_advice.turn(line,domain,received)
             if g!=game or s<=seq_prev or requested.side!=side or budget>budget_prev:
                 raise ValueError("game, sequence, side or bank mismatch")
             # A correctly bound, accepted turn now exists. Never report its fault
@@ -301,7 +302,7 @@ def main():
                 sync(history)
                 if requested!=board:raise ValueError("turn board disagrees with history")
                 label="black" if side=="X" else "white"
-                token=dispatch_move(native,label,budget,received,s)
+                token=dispatch_move(native,label,budget,received,s,deadline_ns=deadline)
                 if token is None:
                     waiting_for_deadline=True
                     continue
