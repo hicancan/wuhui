@@ -1,20 +1,20 @@
 //! Othello-NNUE residual: quantized embedding accumulator and SCReLU head on top of the
 //! linear pattern backbone.
 
-use super::HIDDEN;
 use super::features::{
     BtTables, BtVec, MOB_BINS, NUM_INSTANCES, OFF_BIAS, OFF_MY_MOB, PATTERN_TABLE_STRIDE,
     canonical_slots,
 };
 use super::quantize_leaf_disc;
+use super::{ACT_MAX, HIDDEN, OUT_SHIFT};
 use crate::board::Score;
 
 /// Quantized `int8/int16` nonlinear residual head (Othello-NNUE 1L-SCReLU) with per-stage output.
 pub struct NnueResidual {
     emb_bt: Vec<i8>,   // PATTERN_TABLE_STRIDE * HIDDEN
     emb_mob: Vec<i8>,  // (2 * MOB_BINS) * HIDDEN
-    st_bias: Vec<i16>, // STAGES * HIDDEN (scale 64)
-    out_w: Vec<i16>,   // STAGES * HIDDEN (SCReLU scale 400)
+    st_bias: Vec<i16>, // STAGES * HIDDEN (ACT_SCALE)
+    out_w: Vec<i16>,   // STAGES * HIDDEN (OUT_SCALE)
     out_b: Vec<i16>,   // STAGES (centi-discs)
 }
 
@@ -97,7 +97,7 @@ impl NnueResidual {
         let dot_i64: i64 = unsafe {
             use std::arch::x86_64::*;
             let zero = _mm256_setzero_si256();
-            let v127 = _mm256_set1_epi16(127);
+            let v127 = _mm256_set1_epi16(ACT_MAX as i16);
             let ap = acc.as_ptr() as *const __m256i;
             let bp = sb.as_ptr() as *const __m256i;
             let wp = ow.as_ptr() as *const __m256i;
@@ -128,14 +128,14 @@ impl NnueResidual {
         let dot_i64: i64 = {
             let mut total: i64 = 0;
             for j in 0..HIDDEN {
-                let h = (acc[j] as i32 + sb[j] as i32).clamp(0, 127);
+                let h = (acc[j] as i32 + sb[j] as i32).clamp(0, ACT_MAX);
                 let sq = (h * h) as i64;
                 total += sq * (ow[j] as i64);
             }
             total
         };
 
-        ((dot_i64 >> 16) as i32) + ob
+        ((dot_i64 >> OUT_SHIFT) as i32) + ob
     }
 
     #[inline(always)]

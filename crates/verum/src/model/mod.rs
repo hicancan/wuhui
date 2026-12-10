@@ -1,10 +1,10 @@
 //! Evaluation: the pattern network, its depth-1/2 lazy evaluations, the calibrated Multi-ProbCut
 //! table and the model file compiled into the kernel.
 
-pub mod features;
-pub mod nnue;
+pub(crate) mod features;
+pub(crate) mod nnue;
 mod shallow;
-pub mod weights;
+pub(crate) mod weights;
 
 use crate::board::{OthelloState, Score, final_score_centi, legal_moves_bb, transpose};
 use features::{
@@ -15,14 +15,27 @@ use nnue::NnueResidual;
 use std::sync::LazyLock;
 use weights::Weights;
 
+pub use features::PACKED_STRIDE;
+pub use weights::EMBEDDED;
+
 /// Parity-stratified game stages: even and odd plies never share a weight table.
 pub const STAGES: usize = 30;
 /// Width of the residual network's hidden layer.
 pub const HIDDEN: usize = 64;
-pub const MAX_MPC_DEPTH: usize = 32;
+/// Features active in every position: one per pattern instance, then the mover's and the
+/// opponent's mobility bin (the stage bias, class `PACKED_STRIDE - 1`, is active as well).
+pub const ACTIVE: usize = NUM_INSTANCES + 2;
+/// Fixed point of the residual: embeddings and hidden biases count `1 / ACT_SCALE`, the hidden
+/// activation is clamped to `0..=ACT_MAX` and squared, and output weights counting `1 / OUT_SCALE`
+/// turn it into centi-discs after a right shift by `OUT_SHIFT`. Everything else is in centi-discs.
+pub const ACT_SCALE: i32 = 64;
+pub const ACT_MAX: i32 = 127;
+pub const OUT_SCALE: i32 = 400;
+pub const OUT_SHIFT: u32 = 16;
+pub(crate) const MAX_MPC_DEPTH: usize = 32;
 
 /// The shipped model, built once per process from the compiled-in `weights/model.bin`.
-pub static MODEL: LazyLock<Model> =
+pub(crate) static MODEL: LazyLock<Model> =
     LazyLock::new(|| Model::new(Weights::read(weights::EMBEDDED).expect("weights/model.bin")));
 
 /// Stage of `ply` (`0..60`): `2 * (ply / 4) + ply % 2`.
@@ -30,6 +43,27 @@ pub static MODEL: LazyLock<Model> =
 pub fn stage(ply: u16) -> usize {
     let p = (ply as usize).min(59);
     (p / 4) * 2 + (p & 1)
+}
+
+/// The parameter class of every active feature of a position: its row within a stage of
+/// `Weights::lin` and its row of `Weights::emb`.
+pub fn active_classes(me: u64, opp: u64) -> [u32; ACTIVE] {
+    let slot = canonical_slots();
+    let offs = &bt_tables().inst_offsets;
+    let v = extract_bt_features(me, opp);
+    let mob = |a, b| (legal_moves_bb(a, b).count_ones() as usize).min(MOB_BINS - 1);
+    std::array::from_fn(|i| match i {
+        NUM_INSTANCES => slot[OFF_MY_MOB + mob(me, opp)],
+        _ if i > NUM_INSTANCES => slot[OFF_OPP_MOB + mob(opp, me)],
+        _ => slot[offs[i] + v.0[i] as usize],
+    })
+}
+
+/// Static evaluation of the shipped model before it is rounded to whole discs, mover's view.
+pub fn evaluate_unrounded(me: u64, opp: u64, ply: u16) -> i32 {
+    let my_mob = legal_moves_bb(me, opp).count_ones() as usize;
+    let opp_mob = legal_moves_bb(opp, me).count_ones() as usize;
+    MODEL.unrounded(me, opp, ply, my_mob, opp_mob)
 }
 
 /// Calibrated Multi-ProbCut table entry `(shallow_depth, a, b, sigma)`.
@@ -43,7 +77,7 @@ pub struct MpcEntry {
 
 /// Parity-stratified 50-instance D4 pattern evaluator with 64-bin nonlinear mobility LUT,
 /// AVX2 Othello-NNUE SCReLU residual head, and balanced-ternary incremental `depth 1..2` kernel.
-pub struct Model {
+pub(crate) struct Model {
     weights_bt: Vec<i16>,                           // STAGES * PATTERN_TABLE_STRIDE
     stage_tails: [[i16; 1 + 2 * MOB_BINS]; STAGES], // [0]=bias, [1..33]=my_mob, [33..65]=opp_mob
     nnue: NnueResidual,
@@ -111,6 +145,12 @@ impl Model {
         my_mob: usize,
         opp_mob: usize,
     ) -> Score {
+        quantize_leaf_disc(self.unrounded(me, opp, ply, my_mob, opp_mob))
+    }
+
+    /// Linear + residual evaluation in centi-discs, before rounding to whole discs.
+    #[inline]
+    fn unrounded(&self, me: u64, opp: u64, ply: u16, my_mob: usize, opp_mob: usize) -> i32 {
         let stage = stage(ply);
         let bt = bt_tables();
         let v = extract_bt_features(me, opp);
@@ -123,8 +163,7 @@ impl Model {
         for i in 0..NUM_INSTANCES {
             acc += unsafe { *w.get_unchecked(offs[i] + v.0[i] as usize) } as i32;
         }
-        acc += self.nnue.eval_bt_full(&v, mm, om, stage, bt);
-        quantize_leaf_disc(acc)
+        acc + self.nnue.eval_bt_full(&v, mm, om, stage, bt)
     }
 
     /// Linear pattern + nonlinear mobility evaluation, without the residual network.
@@ -330,11 +369,8 @@ mod tests {
         }
     }
 
-    /// Evaluation straight from the reduced parameters, digit by digit and in scalar arithmetic.
-    fn reference(w: &Weights, me: u64, opp: u64, ply: u16, residual: bool) -> Score {
-        let st = stage(ply);
-        let slot = canonical_slots();
-        let lin = |i: usize| w.lin[st * PACKED_STRIDE + slot[i] as usize] as i32;
+    /// The active stage features of a position, digit by digit.
+    fn reference_features(me: u64, opp: u64) -> Vec<usize> {
         let offsets = PATTERN_SPECS.iter().scan(0, |off, spec| {
             let o = *off;
             *off += spec.size;
@@ -342,12 +378,20 @@ mod tests {
         });
         let mm = (legal_moves_bb(me, opp).count_ones() as usize).min(MOB_BINS - 1);
         let om = (legal_moves_bb(opp, me).count_ones() as usize).min(MOB_BINS - 1);
-        let feats: Vec<usize> = offsets
+        offsets
             .flatten()
             .zip(reference_bt_indices(me, opp))
             .map(|(o, i)| o + i)
             .chain([OFF_MY_MOB + mm, OFF_OPP_MOB + om])
-            .collect();
+            .collect()
+    }
+
+    /// Evaluation straight from the reduced parameters, digit by digit and in scalar arithmetic.
+    fn reference(w: &Weights, me: u64, opp: u64, ply: u16, residual: bool) -> Score {
+        let st = stage(ply);
+        let slot = canonical_slots();
+        let lin = |i: usize| w.lin[st * PACKED_STRIDE + slot[i] as usize] as i32;
+        let feats = reference_features(me, opp);
         let mut sum = lin(OFF_BIAS) + feats.iter().map(|&f| lin(f)).sum::<i32>();
         if residual {
             let mut dot = 0i64;
@@ -356,18 +400,19 @@ mod tests {
                     .iter()
                     .map(|&f| w.emb[slot[f] as usize * HIDDEN + j] as i32)
                     .sum();
-                let h = (acc + w.st_bias[st * HIDDEN + j] as i32).clamp(0, 127) as i64;
+                let h = (acc + w.st_bias[st * HIDDEN + j] as i32).clamp(0, ACT_MAX) as i64;
                 dot += h * h * w.out_w[st * HIDDEN + j] as i64;
             }
-            sum += (dot >> 16) as i32 + w.out_b[st] as i32;
+            sum += (dot >> OUT_SHIFT) as i32 + w.out_b[st] as i32;
         }
         quantize_leaf_disc(sum)
     }
 
     #[test]
-    fn evaluation_matches_scalar_reference_from_reduced_parameters() {
+    fn classes_and_evaluation_match_scalar_reference_from_reduced_parameters() {
         let w = Weights::random(0x2026_1204);
         let model = Model::new(Weights::random(0x2026_1204));
+        let slot = canonical_slots();
         let mut rng = rand::rngs::StdRng::seed_from_u64(0x2026_1201);
         for _ in 0..300 {
             let a: u64 = rng.r#gen();
@@ -380,6 +425,8 @@ mod tests {
                 };
                 let (me, opp) = s.me_opp();
                 let ply = s.ply();
+                let classes = reference_features(me, opp).into_iter().map(|f| slot[f]);
+                assert!(active_classes(me, opp).into_iter().eq(classes));
                 assert_eq!(
                     model.evaluate_linear_planes(me, opp, ply),
                     reference(&w, me, opp, ply, false)
