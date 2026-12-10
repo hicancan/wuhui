@@ -37,7 +37,7 @@ const MAX_SCORE: Score = 6400;
 /// Window bound beyond every score.
 const SCORE_INF: Score = 30_000;
 const MAX_PLY: usize = 128;
-/// The time budget and stop flags are polled when `nodes & POLL_MASK == 0`.
+/// The time budget and the stop flags are polled when `nodes & POLL_MASK == 0`.
 const POLL_MASK: u64 = 2047;
 
 /// Legal moves of `state` in ascending square order; a forced pass is the single move `PASS`.
@@ -101,6 +101,8 @@ pub struct Search {
     in_ordering: bool,
     in_iid: bool,
     external_stop: Option<Arc<AtomicBool>>,
+    /// Raised from another thread to end the running search with what it has found so far.
+    cancel: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     local_stops: Vec<Arc<AtomicBool>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -130,6 +132,7 @@ impl Search {
             in_ordering: false,
             in_iid: false,
             external_stop: None,
+            cancel: Arc::new(AtomicBool::new(false)),
             #[cfg(not(target_arch = "wasm32"))]
             local_stops: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -143,6 +146,11 @@ impl Search {
 
     pub fn clear_tt(&self) {
         self.tt.clear();
+    }
+
+    /// The flag that cancels this search from another thread; it stays raised until lowered.
+    pub fn cancel_flag(&self) -> &Arc<AtomicBool> {
+        &self.cancel
     }
 
     #[inline]
@@ -183,6 +191,10 @@ impl Search {
             return true;
         }
         if (self.nodes & POLL_MASK) == 0 {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.aborted = true;
+                return true;
+            }
             if let Some(ref stop) = self.external_stop
                 && stop.load(Ordering::Relaxed)
             {
@@ -214,6 +226,9 @@ impl Search {
     #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     fn global_stopped(&self) -> bool {
+        if self.cancel.load(Ordering::Relaxed) {
+            return true;
+        }
         if let Some(ref s) = self.external_stop
             && s.load(Ordering::Relaxed)
         {
@@ -867,6 +882,7 @@ impl Search {
                 let max_time_ms = self.max_time_ms;
                 let stopwatch = &self.stopwatch;
                 let ext_stop = self.external_stop.as_deref();
+                let cancel = &*self.cancel;
                 #[cfg(not(target_arch = "wasm32"))]
                 let local_stops = &self.local_stops;
                 let mut next_stop_check = leaf_nodes.saturating_add(POLL_MASK + 1);
@@ -878,6 +894,9 @@ impl Search {
                     }
                     if n >= next_stop_check {
                         next_stop_check = n.saturating_add(POLL_MASK + 1);
+                        if cancel.load(Ordering::Relaxed) {
+                            return true;
+                        }
                         if let Some(st) = ext_stop
                             && st.load(Ordering::Relaxed)
                         {

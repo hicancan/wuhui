@@ -2,6 +2,7 @@ mod child;
 mod gtp;
 mod r#match;
 mod search;
+mod seat;
 mod serve;
 
 use clap::{Parser, Subcommand};

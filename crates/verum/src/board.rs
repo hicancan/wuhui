@@ -89,12 +89,27 @@ impl fmt::Display for Move {
     }
 }
 
-/// Minimal irreducible Othello board representation (17 bytes, Copy).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Minimal irreducible Othello board representation (17 bytes, Copy). Written as its board
+/// text (`to_edax_string`) wherever it leaves the process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct OthelloState {
     pub black: u64,
     pub white: u64,
     pub turn: Side,
+}
+
+impl Serialize for OthelloState {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.to_edax_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for OthelloState {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::from_edax_string(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("not a board: {text:?}")))
+    }
 }
 
 impl OthelloState {
@@ -196,6 +211,33 @@ impl OthelloState {
                 }
             }
         }
+        Some(Self { black, white, turn })
+    }
+
+    /// The position written as an Edax / `.obf` board, `to_edax_string`'s inverse: 64 cells
+    /// (`X`, `x`, `*`, `B`, `b` black; `O`, `o`, `W`, `w` white; `-`, `.` empty), whitespace and
+    /// the side to move in the same letters.
+    pub fn from_edax_string(text: &str) -> Option<Self> {
+        let colour = |ch: u8| match ch {
+            b'X' | b'x' | b'*' | b'B' | b'b' => Some(Some(Side::Black)),
+            b'O' | b'o' | b'W' | b'w' => Some(Some(Side::White)),
+            b'-' | b'.' => Some(None),
+            _ => None,
+        };
+        let mut tokens = text.split_whitespace();
+        let (cells, turn) = (tokens.next()?, tokens.next()?);
+        if cells.len() != 64 || turn.len() != 1 || tokens.next().is_some() {
+            return None;
+        }
+        let (mut black, mut white) = (0u64, 0u64);
+        for (sq, ch) in cells.bytes().enumerate() {
+            match colour(ch)? {
+                Some(Side::Black) => black |= 1u64 << sq,
+                Some(Side::White) => white |= 1u64 << sq,
+                None => {}
+            }
+        }
+        let turn = colour(turn.as_bytes()[0])??;
         Some(Self { black, white, turn })
     }
 

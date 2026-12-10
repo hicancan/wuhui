@@ -1,10 +1,12 @@
 //! Engine seat: the single entry from every host into search.
 
 use crate::board::{Move, OthelloState};
+use crate::game::{Clocks, GameRecord, Reply, Seat};
 use crate::model::{self, MODEL};
 use crate::search::proof::{self, Proof};
 use crate::search::{Search, SearchBudget, SearchResult};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 pub struct Engine {
     search: Search,
@@ -14,8 +16,8 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// A fresh engine with a `tt_mb` transposition table and Multi-ProbCut enabled; the first
-    /// engine of the process builds the compiled-in model.
+    /// A fresh engine with a `tt_mb` transposition table; the first engine of the process builds
+    /// the compiled-in model.
     pub fn new(tt_mb: usize, threads: usize) -> Self {
         LazyLock::force(&MODEL);
         Self {
@@ -24,8 +26,11 @@ impl Engine {
         }
     }
 
-    /// Search `state` within `budget`; the table persists across calls until `clear`.
+    /// Search `state` within `budget`; the table persists across calls until `clear`. A `Stop`
+    /// raised during the search ends it with the best move found so far.
     pub fn think(&mut self, state: &OthelloState, budget: SearchBudget) -> SearchResult<Move> {
+        self.search.cancel_flag().store(false, Ordering::Relaxed);
+        self.search.set_mpc(budget.mpc);
         #[cfg(not(target_arch = "wasm32"))]
         let result = self
             .search
@@ -40,9 +45,9 @@ impl Engine {
         self.search.clear_tt();
     }
 
-    /// Enable or disable Multi-ProbCut forward pruning for subsequent searches.
-    pub fn set_mpc(&mut self, enabled: bool) {
-        self.search.set_mpc(enabled);
+    /// The handle that stops this engine's running search from another thread.
+    pub fn stopper(&self) -> Stop {
+        Stop(Arc::clone(self.search.cancel_flag()))
     }
 
     /// Bounded probe for a certified `+64` wipeout strategy; returns the proof and nodes spent.
@@ -63,6 +68,17 @@ impl Engine {
     }
 }
 
+/// Ends the running search of one engine from any thread; the search answers with the best move
+/// it has found. A search started later is not affected.
+#[derive(Debug, Clone)]
+pub struct Stop(Arc<AtomicBool>);
+
+impl Stop {
+    pub fn stop(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// How an engine seat sizes its search when the match gives it no clock.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Pace {
@@ -74,77 +90,91 @@ pub enum Pace {
     Nodes(u64),
 }
 
+impl Pace {
+    /// The search at `empties` empty squares.
+    pub fn budget(self, empties: u32) -> SearchBudget {
+        match self {
+            Pace::Level(level) => level_budget(level, empties),
+            Pace::Depth { depth, exact } => SearchBudget::depth(if empties <= exact {
+                (exact as u8).saturating_add(6)
+            } else {
+                depth
+            }),
+            Pace::Nodes(n) => SearchBudget::nodes(n),
+        }
+    }
+}
+
+/// The time the mover of `state`, the position after `game`, takes under `clocks`, or `None`
+/// when the match has no clock: a game clock is shared out over the moves left and a per-move
+/// limit is used almost whole.
+pub fn clock_budget(
+    game: &GameRecord,
+    state: &OthelloState,
+    clocks: &Clocks,
+) -> Option<SearchBudget> {
+    let side = state.turn;
+    if clocks.control.game.is_some() {
+        // The mover has solved the game once it has reported an exact value.
+        let solved = (game.plies.iter().zip(game.positions()))
+            .any(|(ply, pos)| pos.turn == side && ply.exact);
+        let rem_ms = clocks.remaining[side as usize].as_secs_f64() * 1000.0;
+        let n_legal = state.legal_mask().count_ones();
+        let ms = clock_budget_ms(rem_ms, state.empty_count(), n_legal, solved);
+        Some(SearchBudget::time_ms(ms))
+    } else {
+        (clocks.control.per_move)
+            .map(|limit| SearchBudget::time_ms((limit.as_millis() as u64 * 9 / 10).max(1)))
+    }
+}
+
+/// The search an engine seat at `pace` makes at `state`, the position after `game`: the clock's
+/// share when there is one, otherwise the pace's.
+pub fn budget(
+    pace: Pace,
+    game: &GameRecord,
+    state: &OthelloState,
+    clocks: &Clocks,
+) -> SearchBudget {
+    clock_budget(game, state, clocks).unwrap_or_else(|| pace.budget(state.empty_count()))
+}
+
 /// The engine as a seat: clocks and pace become a budget, the budget becomes a search.
 pub struct EngineSeat {
     pub engine: Engine,
     pub pace: Pace,
-    /// Per side: the clocked search has already solved the game exactly.
-    solved: [bool; 2],
 }
 
 impl EngineSeat {
     pub fn new(engine: Engine, pace: Pace) -> Self {
-        Self {
-            engine,
-            pace,
-            solved: [false; 2],
-        }
+        Self { engine, pace }
     }
 
-    /// Forget the previous game: table and clock memory.
+    /// Forget the previous game.
     pub fn reset(&mut self) {
         self.engine.clear();
-        self.solved = [false; 2];
     }
 }
 
-impl crate::game::Seat for EngineSeat {
+impl Seat for EngineSeat {
     fn play(
         &mut self,
-        _game: &crate::game::GameRecord,
+        game: &GameRecord,
         state: &OthelloState,
-        clocks: &crate::game::Clocks,
-    ) -> Result<crate::game::Reply, String> {
-        let side = state.turn as usize;
+        clocks: &Clocks,
+    ) -> Result<Reply, String> {
         let legal = state.legal_mask();
-        let empties = state.empty_count();
-        let (mpc, budget) = if clocks.control.game.is_some() {
-            if legal.count_ones() == 1 {
-                return Ok(crate::game::Reply::bare(Move(legal.trailing_zeros() as u8)));
-            }
-            let rem_ms = clocks.remaining[side].as_secs_f64() * 1000.0;
-            let ms = clock_budget_ms(rem_ms, empties, legal.count_ones(), self.solved[side]);
-            (true, SearchBudget::time_ms(ms))
-        } else if let Some(limit) = clocks.control.per_move {
-            (
-                true,
-                SearchBudget::time_ms((limit.as_millis() as u64 * 9 / 10).max(1)),
-            )
-        } else {
-            match self.pace {
-                Pace::Level(level) => level_budget(level, empties),
-                Pace::Depth { depth, exact } => {
-                    let d = if empties <= exact {
-                        (exact as u8).saturating_add(6)
-                    } else {
-                        depth
-                    };
-                    (true, SearchBudget::depth(d))
-                }
-                Pace::Nodes(n) => (true, SearchBudget::nodes(n)),
-            }
-        };
-        self.engine.set_mpc(mpc);
-        let res = self.engine.think(state, budget);
-        let exact = res.certainty == crate::Certainty::Exact;
-        if clocks.control.game.is_some() && exact {
-            self.solved[side] = true;
+        if clocks.control.game.is_some() && legal.count_ones() == 1 {
+            return Ok(Reply::bare(Move(legal.trailing_zeros() as u8)));
         }
-        Ok(crate::game::Reply {
+        let res = self
+            .engine
+            .think(state, budget(self.pace, game, state, clocks));
+        Ok(Reply {
             mv: res.best_action,
             value: Some(res.score.clamp(-6400, 6400)),
             best: Some(res.best_action),
-            exact,
+            exact: res.certainty == crate::Certainty::Exact,
         })
     }
 }
@@ -165,10 +195,10 @@ fn clock_budget_ms(rem_ms: f64, empties: u32, n_legal: u32, solved_exact: bool) 
     (avail / rem_my_moves).min(avail * 0.30).max(25.0) as u64
 }
 
-/// Multi-ProbCut switch and budget of strength `level` at `empties` empty squares.
-fn level_budget(level: u8, empties: u32) -> (bool, SearchBudget) {
+/// The search of strength `level` at `empties` empty squares.
+fn level_budget(level: u8, empties: u32) -> SearchBudget {
     if level == 0 {
-        return (false, SearchBudget::depth(1));
+        return SearchBudget::depth(1).without_mpc();
     }
     if level <= 10 {
         let d = if empties <= 2 * (level as u32) {
@@ -176,10 +206,10 @@ fn level_budget(level: u8, empties: u32) -> (bool, SearchBudget) {
         } else {
             level
         };
-        return (false, SearchBudget::depth(d));
+        return SearchBudget::depth(d).without_mpc();
     }
     if level >= 60 {
-        return (true, SearchBudget::depth((empties as u8).saturating_add(2)));
+        return SearchBudget::depth((empties as u8).saturating_add(2));
     }
     let exact_e: u32 = match level {
         11..=18 => 21,
@@ -189,18 +219,12 @@ fn level_budget(level: u8, empties: u32) -> (bool, SearchBudget) {
         _ => (level as u32).saturating_sub(3).min(60),
     };
     if empties <= exact_e {
-        (true, SearchBudget::depth(empties as u8))
+        SearchBudget::depth(empties as u8)
     } else if empties <= exact_e + 3 {
-        (
-            true,
-            SearchBudget::depth(empties as u8).with_max_selectivity_t(2.60),
-        )
+        SearchBudget::depth(empties as u8).with_max_selectivity_t(2.60)
     } else if level >= 13 && empties <= exact_e + 6 {
-        (
-            true,
-            SearchBudget::depth(empties as u8).with_max_selectivity_t(1.60),
-        )
+        SearchBudget::depth(empties as u8).with_max_selectivity_t(1.60)
     } else {
-        (true, SearchBudget::depth(level))
+        SearchBudget::depth(level)
     }
 }

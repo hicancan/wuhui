@@ -11,7 +11,7 @@ pub enum Certainty {
     Exact,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SearchBudget {
     /// Wall-clock time budget in milliseconds.
     pub max_time_ms: Option<u64>,
@@ -25,6 +25,13 @@ pub struct SearchBudget {
     /// (when `Some(t)`, the endgame ladder stops at `t` instead of appending a full-width exact pass).
     #[serde(default)]
     pub max_selectivity_t: Option<f32>,
+    /// Multi-ProbCut forward pruning; off, every search is full width.
+    #[serde(default = "enabled")]
+    pub mpc: bool,
+}
+
+fn enabled() -> bool {
+    true
 }
 
 impl Default for SearchBudget {
@@ -35,6 +42,7 @@ impl Default for SearchBudget {
             max_depth: None,
             analyze_all_moves: true,
             max_selectivity_t: None,
+            mpc: true,
         }
     }
 }
@@ -47,6 +55,7 @@ impl SearchBudget {
             max_depth: None,
             analyze_all_moves: false,
             max_selectivity_t: None,
+            mpc: true,
         }
     }
 
@@ -57,6 +66,7 @@ impl SearchBudget {
             max_depth: None,
             analyze_all_moves: false,
             max_selectivity_t: None,
+            mpc: true,
         }
     }
 
@@ -67,6 +77,7 @@ impl SearchBudget {
             max_depth: Some(d),
             analyze_all_moves: false,
             max_selectivity_t: None,
+            mpc: true,
         }
     }
 
@@ -79,9 +90,14 @@ impl SearchBudget {
         self.max_selectivity_t = Some(t);
         self
     }
+
+    pub fn without_mpc(mut self) -> Self {
+        self.mpc = false;
+        self
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MoveEval<A> {
     pub action: A,
     pub score: Score,

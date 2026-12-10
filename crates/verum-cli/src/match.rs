@@ -1,6 +1,6 @@
 //! `match`: games between two seats from paired or random openings under one hard time control.
 
-use crate::child::{EgaroucidSeat, GtpSeat};
+use crate::seat::{SeatSpec, random_move};
 use clap::{ArgGroup, Args};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -10,8 +10,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 use std::time::{Duration, Instant};
-use verum::engine::{Engine, EngineSeat, Pace};
-use verum::game::{self, Clocks, End, GameRecord, Outcome, Reply, Seat, TimeControl};
+use verum::game::{self, End, GameRecord, Outcome, Series, Standing, TimeControl};
 use verum::{Move, OthelloState, Side};
 
 #[derive(Args)]
@@ -50,132 +49,6 @@ pub struct MatchArgs {
     jobs: usize,
     #[arg(long, default_value_t = 1)]
     seed: u64,
-}
-
-/// What sits in a seat, parsed from `engine[k=v,...]`, `gtp:<command line>` or
-/// `egaroucid:<command line>`.
-#[derive(Clone)]
-enum SeatSpec {
-    Engine {
-        threads: usize,
-        tt_mb: usize,
-        pace: Pace,
-        eps: f64,
-    },
-    Gtp(String),
-    Egaroucid(String),
-}
-
-impl SeatSpec {
-    fn parse(s: &str) -> Result<Self, String> {
-        if let Some(cmd) = s.strip_prefix("gtp:") {
-            return Ok(Self::Gtp(cmd.to_string()));
-        }
-        if let Some(cmd) = s.strip_prefix("egaroucid:") {
-            return Ok(Self::Egaroucid(cmd.to_string()));
-        }
-        let opts = match s.strip_prefix("engine") {
-            Some("") => "",
-            Some(rest) => rest
-                .strip_prefix('[')
-                .and_then(|r| r.strip_suffix(']'))
-                .ok_or_else(|| format!("seat {s:?}: expected engine[key=value,...]"))?,
-            None => {
-                return Err(format!(
-                    "seat {s:?}: expected engine[...], gtp:<command> or egaroucid:<command>"
-                ));
-            }
-        };
-        let (mut threads, mut tt_mb, mut eps) = (1, 64, 0.0);
-        let (mut level, mut depth, mut exact, mut nodes) = (None, None, 0, None);
-        for kv in opts.split(',').filter(|kv| !kv.is_empty()) {
-            let (k, v) = kv
-                .split_once('=')
-                .ok_or_else(|| format!("seat {s:?}: {kv:?} is not key=value"))?;
-            let bad = || format!("seat {s:?}: bad value in {kv:?}");
-            match k.trim() {
-                "threads" => threads = v.trim().parse().map_err(|_| bad())?,
-                "tt" => tt_mb = v.trim().parse().map_err(|_| bad())?,
-                "eps" => eps = v.trim().parse().map_err(|_| bad())?,
-                "level" => level = Some(v.trim().parse().map_err(|_| bad())?),
-                "depth" => depth = Some(v.trim().parse().map_err(|_| bad())?),
-                "exact" => exact = v.trim().parse().map_err(|_| bad())?,
-                "nodes" => nodes = Some(v.trim().parse().map_err(|_| bad())?),
-                _ => return Err(format!("seat {s:?}: unknown key {k:?}")),
-            }
-        }
-        let pace = match (level, depth, nodes) {
-            (None, None, None) => Pace::Level(21),
-            (Some(l), None, None) => Pace::Level(l),
-            (None, Some(depth), None) => Pace::Depth { depth, exact },
-            (None, None, Some(n)) => Pace::Nodes(n),
-            _ => return Err(format!("seat {s:?}: choose one of level, depth, nodes")),
-        };
-        Ok(Self::Engine {
-            threads,
-            tt_mb,
-            pace,
-            eps,
-        })
-    }
-
-    fn build(&self, control: TimeControl, seed: u64) -> Result<Box<dyn Seat>, String> {
-        Ok(match self {
-            Self::Engine {
-                threads,
-                tt_mb,
-                pace,
-                eps,
-            } => {
-                let seat = EngineSeat::new(Engine::new(*tt_mb, *threads), *pace);
-                if *eps > 0.0 {
-                    Box::new(Explore {
-                        seat,
-                        eps: *eps,
-                        rng: StdRng::seed_from_u64(seed),
-                    })
-                } else {
-                    Box::new(seat)
-                }
-            }
-            Self::Gtp(cmd) => Box::new(GtpSeat::start(cmd, control)?),
-            Self::Egaroucid(cmd) => Box::new(EgaroucidSeat::start(cmd, control)?),
-        })
-    }
-}
-
-/// An engine seat that, above 12 empties, plays a uniformly random legal move with probability
-/// `eps`; the engine's value and best move still label the position.
-struct Explore {
-    seat: EngineSeat,
-    eps: f64,
-    rng: StdRng,
-}
-
-impl Seat for Explore {
-    fn play(
-        &mut self,
-        game: &GameRecord,
-        position: &OthelloState,
-        clocks: &Clocks,
-    ) -> Result<Reply, String> {
-        let reply = self.seat.play(game, position, clocks)?;
-        let legal = position.legal_mask();
-        if position.empty_count() > 12 && self.rng.gen_bool(self.eps) && legal.count_ones() > 1 {
-            return Ok(Reply {
-                mv: random_move(legal, &mut self.rng),
-                ..reply
-            });
-        }
-        Ok(reply)
-    }
-}
-
-fn random_move(mut legal: u64, rng: &mut StdRng) -> Move {
-    for _ in 0..rng.gen_range(0..legal.count_ones()) {
-        legal &= legal - 1;
-    }
-    Move(legal.trailing_zeros() as u8)
 }
 
 fn parse_range(s: &str) -> Result<(usize, usize), String> {
@@ -220,59 +93,22 @@ fn random_opening(rng: &mut StdRng, (lo, hi): (usize, usize)) -> GameRecord {
 fn xot_openings(a: &MatchArgs, count: usize) -> Result<Vec<GameRecord>, String> {
     let text =
         std::fs::read_to_string(&a.xot).map_err(|e| format!("read {}: {e}", a.xot.display()))?;
-    let lines: Vec<&str> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .collect();
-    let chosen = lines.get(a.start..a.start + count).ok_or_else(|| {
-        format!(
+    let mut lines = game::openings(&text).map_err(|e| format!("{}: {e}", a.xot.display()))?;
+    if a.start + count > lines.len() {
+        return Err(format!(
             "{} has {} lines; need {} from line {}",
             a.xot.display(),
             lines.len(),
             count,
             a.start
-        )
-    })?;
-    chosen
-        .iter()
-        .map(|line| {
-            let moves: Option<Vec<Move>> = (0..line.len())
-                .step_by(2)
-                .map(|i| line.get(i..i + 2).and_then(Move::parse))
-                .collect();
-            moves
-                .and_then(|m| GameRecord::from_moves(OthelloState::INITIAL, &m))
-                .ok_or_else(|| format!("illegal opening line {line:?}"))
-        })
-        .collect()
+        ));
+    }
+    lines.truncate(a.start + count);
+    Ok(lines.split_off(a.start))
 }
 
 fn opening_text(g: &GameRecord) -> String {
     g.plies.iter().map(|p| p.mv.to_string()).collect()
-}
-
-struct Planned {
-    opening: GameRecord,
-    a_black: bool,
-}
-
-/// One game seen from seat A.
-struct Scored {
-    points: f64,
-    discs: Option<i32>,
-}
-
-impl Scored {
-    fn of(out: &Outcome, a_black: bool) -> Self {
-        let sign = if a_black { 1 } else { -1 };
-        let bp = out.black_points();
-        Self {
-            points: if a_black { bp } else { 1.0 - bp },
-            discs: matches!(out.end, End::Finished)
-                .then(|| sign * out.record.black_discs().expect("finished")),
-        }
-    }
 }
 
 pub fn run(a: MatchArgs) {
@@ -302,23 +138,7 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
             .collect(),
         None => xot_openings(a, n_openings)?,
     };
-    let plan: Vec<Planned> = openings
-        .into_iter()
-        .enumerate()
-        .flat_map(|(k, opening)| {
-            let colors: &[bool] = if paired {
-                &[true, false]
-            } else if k % 2 == 0 {
-                &[true]
-            } else {
-                &[false]
-            };
-            colors.iter().map(move |&a_black| Planned {
-                opening: opening.clone(),
-                a_black,
-            })
-        })
-        .collect();
+    let series = Series { openings, paired };
     let mut record = match &a.record {
         Some(path) => {
             let mut file = std::fs::File::create(path)
@@ -341,18 +161,20 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
     let wall = Instant::now();
     let next = AtomicUsize::new(0);
     let (tx, rx) = channel::<(usize, Outcome)>();
-    let mut scored = Vec::with_capacity(plan.len());
+    let mut standing = Standing::default();
     let mut abnormal = Vec::new();
     let mut used = [Duration::ZERO; 2];
     std::thread::scope(|scope| {
         for _ in 0..a.jobs.max(1) {
             let tx = tx.clone();
-            let (plan, specs, next) = (&plan, &specs, &next);
+            let (series, specs, next) = (&series, &specs, &next);
             scope.spawn(move || {
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(p) = plan.get(i) else { break };
-                    let out = play_planned(p, specs, control, game_seed(a.seed, i));
+                    if i >= series.len() {
+                        break;
+                    }
+                    let out = play_game(series, i, specs, control, game_seed(a.seed, i));
                     if tx.send((i, out)).is_err() {
                         break;
                     }
@@ -364,24 +186,24 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
         let mut pending = BTreeMap::new();
         for (i, out) in rx {
             pending.insert(i, out);
-            while let Some(out) = pending.remove(&scored.len()) {
-                let i = scored.len();
-                let p = &plan[i];
-                let s = Scored::of(&out, p.a_black);
-                let (sa, sb) = if p.a_black {
+            while let Some(out) = pending.remove(&standing.games.len()) {
+                let i = standing.games.len();
+                let (opening, a_black) = series.game(i);
+                let s = out.score(a_black);
+                let (sa, sb) = if a_black {
                     (Side::Black, Side::White)
                 } else {
                     (Side::White, Side::Black)
                 };
                 used[0] += out.used[sa as usize];
                 used[1] += out.used[sb as usize];
-                let end = describe_end(&out.end, p.a_black);
+                let end = describe_end(&out.end, a_black);
                 println!(
                     "game {:>3}/{} {:<16} A {} {:<8} {} | A {:.1}s B {:.1}s",
                     i + 1,
-                    plan.len(),
-                    opening_text(&p.opening),
-                    if p.a_black { "black" } else { "white" },
+                    series.len(),
+                    opening_text(opening),
+                    if a_black { "black" } else { "white" },
                     match s.discs {
                         Some(d) => format!("A {d:+}"),
                         None => format!("A {}", s.points),
@@ -391,23 +213,19 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
                     out.used[sb as usize].as_secs_f64(),
                 );
                 if out.end != End::Finished {
-                    abnormal.push(format!(
-                        "game {} ({}): {end}",
-                        i + 1,
-                        opening_text(&p.opening)
-                    ));
+                    abnormal.push(format!("game {} ({}): {end}", i + 1, opening_text(opening)));
                 }
                 if let Some(file) = record.as_mut() {
                     let mut bytes = Vec::new();
                     game::write_game(&mut bytes, &out.record);
                     file.write_all(&bytes).expect("write record");
                 }
-                scored.push(s);
+                standing.games.push(s);
             }
         }
     });
 
-    summarize(a, &scored, paired, used, &abnormal, wall.elapsed());
+    summarize(a, &series, &standing, used, &abnormal, wall.elapsed());
     Ok(())
 }
 
@@ -415,8 +233,15 @@ fn game_seed(seed: u64, i: usize) -> u64 {
     seed.wrapping_add((i as u64).wrapping_mul(0x9e37_79b9))
 }
 
-fn play_planned(p: &Planned, specs: &[SeatSpec; 2], control: TimeControl, seed: u64) -> Outcome {
-    let (black, white) = if p.a_black {
+fn play_game(
+    series: &Series,
+    i: usize,
+    specs: &[SeatSpec; 2],
+    control: TimeControl,
+    seed: u64,
+) -> Outcome {
+    let (opening, a_black) = series.game(i);
+    let (black, white) = if a_black {
         (&specs[0], &specs[1])
     } else {
         (&specs[1], &specs[0])
@@ -430,15 +255,15 @@ fn play_planned(p: &Planned, specs: &[SeatSpec; 2], control: TimeControl, seed: 
         Ok((mut b, mut w)) => {
             let origin = Instant::now();
             game::play(
-                p.opening.clone(),
+                opening.clone(),
                 [b.as_mut(), w.as_mut()],
                 control,
                 &mut || origin.elapsed(),
             )
         }
-        Err((side, e)) => Outcome {
-            record: p.opening.clone(),
-            end: End::SeatFailure(side, e),
+        Err((side, reason)) => Outcome {
+            record: opening.clone(),
+            end: End::SeatFailure { side, reason },
             used: [Duration::ZERO; 2],
         },
     }
@@ -455,9 +280,9 @@ fn describe_end(end: &End, a_black: bool) -> String {
     };
     match end {
         End::Finished => "finished".into(),
-        End::Illegal(s, mv) => format!("illegal move {mv} by {}", who(s)),
-        End::TimeForfeit(s) => format!("time forfeit by {}", who(s)),
-        End::SeatFailure(s, e) => format!("seat failure of {}: {e}", who(s)),
+        End::Illegal { side, mv } => format!("illegal move {mv} by {}", who(side)),
+        End::TimeForfeit { side } => format!("time forfeit by {}", who(side)),
+        End::SeatFailure { side, reason } => format!("seat failure of {}: {reason}", who(side)),
     }
 }
 
@@ -497,37 +322,25 @@ fn elo(w: usize, d: usize, l: usize) -> (f64, f64) {
 
 fn summarize(
     a: &MatchArgs,
-    games: &[Scored],
-    paired: bool,
+    series: &Series,
+    standing: &Standing,
     used: [Duration; 2],
     abnormal: &[String],
     wall: Duration,
 ) {
-    let count = |x: f64| games.iter().filter(|g| g.points == x).count();
-    let (w, d, l) = (count(1.0), count(0.5), count(0.0));
-    let units: Vec<&[Scored]> = games.chunks(if paired { 2 } else { 1 }).collect();
-    let points: Vec<f64> = units
-        .iter()
-        .map(|u| u.iter().map(|g| g.points).sum::<f64>() / u.len() as f64)
-        .collect();
-    let discs: Vec<f64> = units
-        .iter()
-        .filter_map(|u| {
-            u.iter()
-                .map(|g| g.discs.map(f64::from))
-                .sum::<Option<f64>>()
-                .map(|s| s / u.len() as f64)
-        })
-        .collect();
+    let (w, d, l) = (standing.wins(), standing.draws(), standing.losses());
+    let units = standing.units(series.unit());
+    let points: Vec<f64> = units.iter().map(|u| u.0).collect();
+    let discs: Vec<f64> = units.iter().filter_map(|u| u.1).collect();
     let (score, lo, hi) = bootstrap(&points);
     let (disc_mean, disc_lo, disc_hi) = bootstrap(&discs);
     let (e, e_ci) = elo(w, d, l);
-    let n = games.len().max(1) as f64;
-    let unit = if paired { "pairs" } else { "games" };
+    let n = standing.games.len().max(1) as f64;
+    let unit = if series.paired { "pairs" } else { "games" };
     println!("\nA = {}\nB = {}", a.a, a.b);
     println!(
         "{} games: A {w}W-{d}D-{l}L  score {:.1}%  95% CI [{:.1}%, {:.1}%] (bootstrap over {} {unit})  Elo {e:+.0} ± {e_ci:.0}",
-        games.len(),
+        standing.games.len(),
         score * 100.0,
         lo * 100.0,
         hi * 100.0,

@@ -81,27 +81,7 @@ fn parse_obf_line(line: &str) -> Option<(OthelloState, Option<(i32, Vec<Move>)>)
         return None;
     }
     let mut segs = trimmed.split(';');
-    let mut btoks = segs.next()?.split_whitespace();
-    let cells = btoks.next()?;
-    let turn_tok = btoks.next()?;
-    if cells.len() != 64 {
-        return None;
-    }
-    let (mut black, mut white) = (0u64, 0u64);
-    for (sq, ch) in cells.bytes().enumerate() {
-        match ch {
-            b'X' | b'x' | b'*' | b'B' | b'b' => black |= 1u64 << sq,
-            b'O' | b'o' | b'W' | b'w' => white |= 1u64 << sq,
-            b'-' | b'.' => {}
-            _ => return None,
-        }
-    }
-    let turn = match turn_tok.bytes().next()? {
-        b'X' | b'x' | b'*' | b'B' | b'b' => Side::Black,
-        b'O' | b'o' | b'W' | b'w' => Side::White,
-        _ => return None,
-    };
-    let state = OthelloState { black, white, turn };
+    let state = OthelloState::from_edax_string(segs.next()?)?;
 
     let mut best: Option<(i32, Vec<Move>)> = None;
     for seg in segs {
@@ -299,12 +279,11 @@ fn calibrate(
         .flat_map_iter(|i| {
             let s = pool[i];
             let mut e = engine();
-            e.set_mpc(false);
             let (stage, static_value) = e.evaluate(&s);
             let cap = max_depth.min(s.empty_count().saturating_sub(3) as u8);
             let mut scores = vec![static_value];
             for d in 1..=cap {
-                scores.push(e.think(&s, SearchBudget::depth(d)).score);
+                scores.push(e.think(&s, SearchBudget::depth(d).without_mpc()).score);
             }
             let mut rows = Vec::new();
             for dd in 1..scores.len() {

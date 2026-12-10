@@ -338,6 +338,7 @@ impl Search {
         let stop = Arc::new(AtomicBool::new(false));
         let extra_nodes = Arc::new(AtomicU64::new(0));
         let tt = Arc::clone(&self.tt);
+        let cancel = Arc::clone(&self.cancel);
         let pool = Arc::new(YbwcPool::new(n_threads, Arc::clone(&stop), max_time_ms));
 
         let res = std::thread::scope(|s| {
@@ -346,8 +347,10 @@ impl Search {
                 let stop_c = Arc::clone(&stop);
                 let nodes_c = Arc::clone(&extra_nodes);
                 let pool_c = Arc::clone(&pool);
+                let cancel_c = Arc::clone(&cancel);
                 s.spawn(move || {
                     let mut worker = Search::with_shared_tt(tt_c);
+                    worker.cancel = cancel_c;
                     worker.external_stop = Some(Arc::clone(&stop_c));
                     worker.max_time_ms = pool_c.max_time_ms;
                     worker.stopwatch = pool_c.stopwatch;
