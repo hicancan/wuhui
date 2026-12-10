@@ -63,6 +63,7 @@
   "play.chart": "局势",
   "play.chart.black": "黑优",
   "play.chart.white": "白优",
+  "move.pass_short": "停",
   "play.moves": "棋谱",
   "play.details": "思考 {seconds} 秒",
   "play.continuation": "后续：{moves}",
