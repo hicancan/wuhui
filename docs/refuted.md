@@ -52,6 +52,10 @@ from tag `archive/research-20261210`.
   (−0.106%), 4 better, 4 equal, 4 worse. Deleted with its weights tail.
 - **Ordering by whether the opponent can take a corner**: 0 of 6 new solves.
 - **Micro-solver handoff at 10 empties** instead of 12: 14.5–17.8% slower at 18 and 20 empties.
+- **Handing each child its legal moves** from the 7–12-empty solver's ordering pass (the opponent's
+  moves are computed there anyway): node-identical, but FFO #40–#53 went from 131.8 s to 134.6 s
+  (A-B-B-A, one thread), slower on 6 of 14 positions and on every position above 3 s. The queue
+  entry grows from 24 to 32 bytes, which costs more than the saved generation.
 
 ## Architecture
 
