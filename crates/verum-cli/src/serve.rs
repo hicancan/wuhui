@@ -34,10 +34,14 @@ pub async fn run(bind: &str, spec: SeatSpec) -> Result<(), Box<dyn std::error::E
             };
 
             while let Some(Ok(msg)) = read.next().await {
+                // The library queues its own Close and Pong answers on the shared socket; the
+                // read half cannot send them, so the write half flushes them here.
                 if !msg.is_text() {
                     if msg.is_close() {
+                        let _ = write.close().await;
                         break;
                     }
+                    let _ = write.flush().await;
                     continue;
                 }
                 let text = msg.to_text().unwrap_or("");
