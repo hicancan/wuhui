@@ -2,13 +2,13 @@ import React from 'react';
 import type { GameView } from '../types';
 
 interface ScoreGraphProps {
-  view: GameView;
+  game: GameView;
   cursor: number;
   onJump: (idx: number) => void;
 }
 
 /** Plots the value the record holds for every position: each ply's reported value, then the result. */
-export const ScoreGraph: React.FC<ScoreGraphProps> = ({ view, cursor, onJump }) => {
+export const ScoreGraph: React.FC<ScoreGraphProps> = ({ game, cursor, onJump }) => {
   const width = 300;
   const height = 96;
   const padX = 8;
@@ -17,15 +17,17 @@ export const ScoreGraph: React.FC<ScoreGraphProps> = ({ view, cursor, onJump }) 
   const innerH = height - padY * 2;
   const midY = padY + innerH / 2;
 
-  const n = view.plies.length;
+  const n = game.plies.length;
   const maxIdx = Math.max(n, 1);
   const xAt = (i: number) => padX + (i / maxIdx) * innerW;
 
   const values = [
-    ...view.plies.map((p) =>
-      p.value === null ? null : { black: p.side === 'black' ? p.value : -p.value, exact: p.exact },
+    ...game.plies.map((p, i) =>
+      p.value === null
+        ? null
+        : { black: game.positions[i].turn === 'black' ? p.value : -p.value, exact: p.exact },
     ),
-    view.black_discs === null ? null : { black: view.black_discs * 100, exact: true },
+    game.result?.black_discs == null ? null : { black: game.result.black_discs * 100, exact: true },
   ];
   const points = values.flatMap((v, i) => {
     if (v === null) return [];

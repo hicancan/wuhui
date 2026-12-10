@@ -374,16 +374,16 @@ pub struct Referee {
 }
 
 impl Referee {
-    /// Referee `opening` to its end under `control`.
+    /// Referee `opening` to its end under `control`; the time its plies record is already spent.
     pub fn new(opening: GameRecord, control: TimeControl) -> Self {
         let mut referee = Self {
-            position: opening.last_position(),
+            position: opening.start,
             record: opening,
             clocks: Clocks::new(control),
             used: [Duration::ZERO; 2],
             end: None,
         };
-        referee.settle();
+        referee.resume();
         referee
     }
 
@@ -448,13 +448,20 @@ impl Referee {
         }
     }
 
-    /// Cut the game back to its position `at` (the start is 0) and play on from there: the clocks
-    /// hold what the remaining plies spent. `false` when the game has no position `at`.
+    /// Cut the game back to its position `at` (the start is 0) and play on from there. `false`
+    /// when the game has no position `at`.
     pub fn branch(&mut self, at: usize) -> bool {
         if at > self.record.plies.len() {
             return false;
         }
         self.record.plies.truncate(at);
+        self.resume();
+        true
+    }
+
+    /// Take the game up after its last ply: the clocks hold what the plies record, then the
+    /// forced passes are played.
+    fn resume(&mut self) {
         self.clocks = Clocks::new(self.clocks.control);
         self.used = [Duration::ZERO; 2];
         for (ply, pos) in self.record.plies.iter().zip(self.record.positions()) {
@@ -467,7 +474,6 @@ impl Referee {
         self.position = self.record.last_position();
         self.end = None;
         self.settle();
-        true
     }
 
     /// Charge `spent` to `side`; past its limit the game ends by time forfeit.

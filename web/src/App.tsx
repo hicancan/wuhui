@@ -18,29 +18,32 @@ import { AuditInspector } from './components/AuditInspector';
 import { Board } from './components/Board';
 import { ScoreGraph } from './components/ScoreGraph';
 import { SeatSelector } from './components/SeatSelector';
-import type { EngineMoveReply, GameView, PlyInput, SeatKind, WireBudget } from './types';
+import { moveName, timeBudget, type Analysis, type Move, type Reply, type Seat, type Side, type View } from './types';
 import { WorkerBridge } from './worker/bridge';
 import { exchange } from './ws/remoteSeat';
 
-const seatName = (seat: SeatKind) =>
-  seat.kind === 'human' ? '人类' : seat.kind === 'remote_ws' ? 'WS 引擎' : 'Verum';
+const seatName = (seat: Seat) =>
+  seat.kind === 'human' ? '人类' : seat.kind === 'remote' ? 'WS 引擎' : `Verum · ${seat.level}`;
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
 export const App: React.FC = () => {
   const bridgeRef = useRef<WorkerBridge | null>(null);
-  const [view, setView] = useState<GameView | null>(null);
+  const [view, setView] = useState<View | null>(null);
   const viewRef = useRef(view);
   viewRef.current = view;
   const ready = view !== null;
   // Bumped when the moves of the record change, not when only its audit advances.
   const [recordGen, setRecordGen] = useState(0);
-  // The position on display: an index into `view.positions`.
+  // The position on display: an index into `view.game.positions`.
   const [cursor, setCursor] = useState(0);
 
-  const [blackSeat, setBlackSeat] = useState<SeatKind>({ kind: 'human' });
-  const [whiteSeat, setWhiteSeat] = useState<SeatKind>({ kind: 'local' });
+  const game = view?.game ?? null;
+  const blackSeat: Seat = game?.black ?? { kind: 'human' };
+  const whiteSeat: Seat = game?.white ?? { kind: 'human' };
+  const seatKey = JSON.stringify([blackSeat, whiteSeat]);
 
+  // The budget of the analysis lens and the audit; engine seats play at their level.
   const [budgetMs, setBudgetMs] = useState(400);
   const budgetRef = useRef(budgetMs);
   budgetRef.current = budgetMs;
@@ -48,8 +51,8 @@ export const App: React.FC = () => {
   const [autoPlay, setAutoPlay] = useState(true);
   const [thinking, setThinking] = useState(false);
   // The last search of the displayed record, tagged with the position it searched.
-  const [analysis, setAnalysis] = useState<{ at: number; reply: EngineMoveReply } | null>(null);
-  const [telemetry, setTelemetry] = useState<EngineMoveReply | null>(null);
+  const [analysis, setAnalysis] = useState<{ at: number; analysis: Analysis } | null>(null);
+  const [telemetry, setTelemetry] = useState<Analysis | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [auditing, setAuditing] = useState(false);
   const auditRun = useRef(0);
@@ -71,19 +74,19 @@ export const App: React.FC = () => {
     setAutoPlay(false);
   }, []);
 
-  /** Show a record whose moves changed, at position `at`. */
-  const showGame = useCallback((v: GameView, at: number) => {
+  /** Show a record whose moves changed, at its last position. */
+  const showGame = useCallback((v: View) => {
     setView(v);
-    setCursor(at);
+    setCursor(v.game.plies.length);
     setRecordGen((g) => g + 1);
     setAnalysis(null);
     setErrorMsg(null);
   }, []);
 
   const play = useCallback(
-    async (at: number, ply: PlyInput) => {
+    async (position: string, reply: Reply) => {
       try {
-        showGame(await bridgeRef.current!.call('play', { at, ply }), at + 1);
+        showGame(await bridgeRef.current!.call('play', { position, reply }));
       } catch (e) {
         fail(e);
       }
@@ -102,9 +105,8 @@ export const App: React.FC = () => {
     setAuditing(true);
     try {
       let v = viewRef.current;
-      while (v && v.audited < v.plies.length && token === auditRun.current) {
-        const budget: WireBudget = { max_time_ms: budgetRef.current, analyze_all_moves: false };
-        v = await bridgeRef.current!.call('audit_step', { budget });
+      while (v && v.audited < v.game.plies.length && token === auditRun.current) {
+        v = await bridgeRef.current!.call('audit_step', { budget: timeBudget(budgetRef.current, false) });
         if (token === auditRun.current) setView(v);
       }
     } catch (e) {
@@ -114,20 +116,23 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  const replaceGame = async (task: () => Promise<GameView>, auto: boolean) => {
+  const replaceGame = async (task: () => Promise<View>, auto: boolean) => {
     stopAudit();
     try {
-      showGame(await task(), 0);
+      showGame(await task());
       setAutoPlay(auto);
     } catch (e) {
       fail(e);
     }
   };
 
-  const newGame = (from: number | null) => {
+  const newGame = () => {
     setImported(null);
-    replaceGame(() => bridgeRef.current!.call('new_game', { from }), true);
+    replaceGame(() => bridgeRef.current!.call('new_game', { start: { kind: 'initial' } }), true);
   };
+
+  /** Play on from the displayed position: the moves after it are dropped. */
+  const branchHere = () => replaceGame(() => bridgeRef.current!.call('branch', { at: cursor }), true);
 
   const loadImported = (bytes: Uint8Array, index: number) =>
     replaceGame(async () => {
@@ -150,62 +155,57 @@ export const App: React.FC = () => {
     }
   };
 
-  // Forced passes, engine moves and the analysis lens, whenever the displayed position changes.
+  const setSeat = async (side: Side, seat: Seat) => {
+    try {
+      setView(await bridgeRef.current!.call('set_seat', { side, seat }));
+    } catch (e) {
+      fail(e);
+    }
+  };
+
+  // The turn the kernel asks for at the end of the record, else the analysis lens on display.
   useEffect(() => {
     const v = viewRef.current;
     if (!v) return;
-    const pos = v.positions[cursor];
-    const atEnd = cursor === v.plies.length;
+    const pos = v.game.positions[cursor];
     if (pos.terminal) return;
-    if (pos.legal_moves[0] === 'pass') {
-      if (!atEnd && !autoPlay) return;
-      const t = window.setTimeout(() => play(cursor, { move: 'pass' }), 320);
-      return () => window.clearTimeout(t);
-    }
-
-    const seat = pos.turn === 'black' ? blackSeat : whiteSeat;
-    const engineMoves = seat.kind !== 'human' && autoPlay;
-    if (!engineMoves && !showHeatmap) return;
-
+    const atEnd = cursor === v.game.plies.length;
+    const bridge = bridgeRef.current!;
     let cancelled = false;
     let timer = 0;
-    setThinking(true);
-    const budget: WireBudget = {
-      max_time_ms: engineMoves ? budgetMs : Math.min(budgetMs, 450),
-      analyze_all_moves: showHeatmap,
-    };
-    const bridge = bridgeRef.current!;
     (async () => {
-      let reply: EngineMoveReply;
-      let timeMs: number;
-      if (engineMoves && seat.kind === 'remote_ws') {
-        const request = await bridge.call('think_request', { at: cursor, budget });
-        const t0 = performance.now();
-        const text = await exchange(seat.url, request, Math.max(budgetMs + 6000, 10000));
-        timeMs = performance.now() - t0;
-        reply = await bridge.call('read_reply', { text });
-      } else {
-        reply = await bridge.call('think', { at: cursor, budget });
-        timeMs = reply.elapsed_ms;
+      if (atEnd && autoPlay) {
+        const { turn, view: stepped } = await bridge.call('next');
+        if (cancelled) return;
+        // The kernel played forced moves on the way.
+        if (stepped.game.plies.length !== v.game.plies.length) return showGame(stepped);
+        if (turn.kind === 'over') return;
+        if (turn.kind !== 'human') {
+          setThinking(true);
+          const answer =
+            turn.kind === 'engine'
+              ? await bridge.call('think', { position: turn.position, budget: turn.budget })
+              : await bridge.call('read_reply', { text: await exchange(turn.url, turn.request, 60000) });
+          if (cancelled) return;
+          setAnalysis({ at: cursor, analysis: answer });
+          setTelemetry(answer);
+          setThinking(false);
+          // A pause in engine-vs-engine games so spectators can follow every move.
+          const spectators = v.game.black.kind !== 'human' && v.game.white.kind !== 'human';
+          timer = window.setTimeout(() => play(turn.position, answer.reply), spectators ? 220 : 60);
+          return;
+        }
       }
+      if (!showHeatmap || pos.legal.length === 0) return;
+      setThinking(true);
+      const lens = await bridge.call('think', {
+        position: pos.position,
+        budget: timeBudget(Math.min(budgetMs, 450), true),
+      });
       if (cancelled) return;
-      setAnalysis({ at: cursor, reply });
-      setTelemetry(reply);
+      setAnalysis({ at: cursor, analysis: lens });
+      setTelemetry(lens);
       setThinking(false);
-      if (!engineMoves) return;
-      // A pause in engine-vs-engine games so spectators can follow every move.
-      const delay = blackSeat.kind !== 'human' && whiteSeat.kind !== 'human' ? 220 : 60;
-      timer = window.setTimeout(
-        () =>
-          play(cursor, {
-            move: reply.move,
-            value: reply.score,
-            best: reply.move,
-            exact: reply.certainty === 'exact',
-            time_ms: Math.round(timeMs),
-          }),
-        delay,
-      );
     })().catch((e) => {
       if (cancelled) return;
       setThinking(false);
@@ -216,17 +216,18 @@ export const App: React.FC = () => {
       window.clearTimeout(timer);
       setThinking(false);
     };
-  }, [ready, recordGen, cursor, blackSeat, whiteSeat, autoPlay, showHeatmap, budgetMs, play, fail]);
+  }, [ready, recordGen, cursor, seatKey, autoPlay, showHeatmap, budgetMs, play, fail, showGame]);
 
-  // Audit a game once it has reached its end.
+  // Audit a game once it has ended.
   useEffect(() => {
     const v = viewRef.current;
-    if (v && v.positions[v.plies.length].terminal && v.audited < v.plies.length) runAudit();
+    if (v && v.game.result && v.audited < v.game.plies.length) runAudit();
   }, [recordGen, runAudit]);
 
-  const applyPreset = (mode: 'pve' | 'pvp' | 'ava') => {
-    setBlackSeat({ kind: mode === 'ava' ? 'local' : 'human' });
-    setWhiteSeat({ kind: mode === 'pvp' ? 'human' : 'local' });
+  const applyPreset = async (mode: 'pve' | 'pvp' | 'ava') => {
+    const engine: Seat = { kind: 'verum', level: 'club' };
+    await setSeat('black', mode === 'ava' ? engine : { kind: 'human' });
+    await setSeat('white', mode === 'pvp' ? { kind: 'human' } : engine);
     setAutoPlay(true);
   };
 
@@ -235,21 +236,40 @@ export const App: React.FC = () => {
     setCursor(at);
   };
 
-  const pos = view?.positions[cursor] ?? null;
-  const ply = view?.plies[cursor] ?? null;
-  const lens = analysis && analysis.at === cursor ? analysis.reply : null;
+  const pos = game?.positions[cursor] ?? null;
+  const ply = game?.plies[cursor] ?? null;
+  const lens = analysis && analysis.at === cursor ? analysis.analysis : null;
   const activeSeat = pos?.turn === 'white' ? whiteSeat : blackSeat;
+
+  const humanPlay = async (mv: Move) => {
+    const v = viewRef.current;
+    if (!v) return;
+    const position = v.game.positions[cursor].position;
+    const reply: Reply = lens
+      ? { mv, value: lens.reply.value, best: null, exact: lens.reply.exact }
+      : { mv, value: null, best: null, exact: false };
+    try {
+      if (cursor < v.game.plies.length) {
+        stopAudit();
+        await bridgeRef.current!.call('branch', { at: cursor });
+      }
+      await play(position, reply);
+    } catch (e) {
+      fail(e);
+    }
+  };
 
   // The displayed value, Black's view: the result, else the lens, else what the record holds.
   const moverValue =
-    lens?.score !== undefined
-      ? { value: lens.score, exact: lens.certainty === 'exact' }
+    lens && lens.reply.value !== null
+      ? { value: lens.reply.value, exact: lens.reply.exact }
       : ply && ply.value !== null
         ? { value: ply.value, exact: ply.exact }
         : null;
+  const blackDiscs = game?.result?.black_discs ?? null;
   const shown =
-    pos?.terminal && view?.black_discs != null
-      ? { black: view.black_discs * 100, exact: true }
+    pos?.terminal && blackDiscs !== null
+      ? { black: blackDiscs * 100, exact: true }
       : moverValue && pos
         ? { black: pos.turn === 'black' ? moverValue.value : -moverValue.value, exact: moverValue.exact }
         : null;
@@ -299,13 +319,13 @@ export const App: React.FC = () => {
                 引擎擂台
               </button>
             </div>
-            <SeatSelector side="black" seat={blackSeat} onChange={setBlackSeat} />
-            <SeatSelector side="white" seat={whiteSeat} onChange={setWhiteSeat} />
+            <SeatSelector side="black" seat={blackSeat} onChange={(seat) => setSeat('black', seat)} />
+            <SeatSelector side="white" seat={whiteSeat} onChange={(seat) => setSeat('white', seat)} />
           </section>
 
           <section className="card">
             <div className="card-header">
-              <span className="card-title">算力预算（无阶段魔数）</span>
+              <span className="card-title">分析预算</span>
               <span style={{ fontFamily: 'var(--mono)', fontSize: '12px', color: 'var(--accent)' }}>
                 {budgetMs} ms
               </span>
@@ -324,14 +344,14 @@ export const App: React.FC = () => {
               ))}
             </div>
             <p style={{ fontSize: '11.5px', color: 'var(--text-dim)', marginTop: '10px', lineHeight: 1.5 }}>
-              预算驱动迭代加深搜索：剩余分支一旦在预算内自然触达终局叶子，即自动收敛为精确解 <code style={{ color: 'var(--gold)' }}>EXACT</code>。悔值审计每手使用同一预算。
+              推荐热力图与悔值审计每手使用此预算；引擎席位按其等级下棋，同一等级在每台设备上走出相同的棋。剩余分支在预算内触达终局叶子时，估值收敛为精确解 <code style={{ color: 'var(--gold)' }}>EXACT</code>。
             </p>
           </section>
         </aside>
 
         {/* Center Column: Scoreboard + Board + Controls */}
         <section className="center-col">
-          {view && pos && (
+          {view && game && pos && (
             <>
               <div className="scoreboard">
                 <div className={`side-badge ${!pos.terminal && pos.turn === 'black' ? 'active' : ''}`}>
@@ -365,13 +385,16 @@ export const App: React.FC = () => {
                 <div className="adv-bar-mid" />
               </div>
 
-              {pos.terminal && view.black_discs !== null && (
+              {game.result && cursor === game.plies.length && (
                 <div className="banner">
                   <span>
                     终局判定：
-                    {view.black_discs > 0 ? '黑方胜' : view.black_discs < 0 ? '白方胜' : '平局'}（{pos.black_count} : {pos.white_count}，净胜 {Math.abs(view.black_discs)} 子）
+                    {game.result.black_points > 0.5 ? '黑方胜' : game.result.black_points < 0.5 ? '白方胜' : '平局'}
+                    {game.result.black_discs !== null
+                      ? `（${pos.black_count} : ${pos.white_count}，净胜 ${Math.abs(game.result.black_discs)} 子）`
+                      : `（${game.result.end.kind === 'time_forfeit' ? '超时判负' : game.result.end.kind}）`}
                   </span>
-                  <button type="button" className="btn primary" onClick={() => newGame(null)}>
+                  <button type="button" className="btn primary" onClick={newGame}>
                     再来一局
                   </button>
                 </div>
@@ -381,14 +404,12 @@ export const App: React.FC = () => {
 
               <Board
                 position={pos}
-                lastMove={cursor > 0 ? view.plies[cursor - 1].move : null}
-                canHumanPlay={!pos.terminal && activeSeat.kind === 'human'}
+                lastMove={pos.last}
+                canHumanPlay={!pos.terminal && !game.result && activeSeat.kind === 'human'}
                 showHeatmap={showHeatmap}
                 moveEvals={lens?.move_evals ?? []}
-                bestMove={lens?.move ?? null}
-                onPlay={(move) =>
-                  play(cursor, lens ? { move, value: lens.score, exact: lens.certainty === 'exact' } : { move })
-                }
+                bestMove={lens?.reply.mv ?? null}
+                onPlay={humanPlay}
               />
 
               <div className="controls-bar">
@@ -399,17 +420,23 @@ export const App: React.FC = () => {
                   <button
                     type="button"
                     className="btn"
-                    disabled={cursor >= view.plies.length}
+                    disabled={cursor >= game.plies.length}
                     onClick={() => jump(cursor + 1)}
                     title="下一步"
                   >
                     下一步 <ChevronRight size={15} />
                   </button>
-                  <button type="button" className="btn" onClick={() => newGame(null)}>
+                  <button type="button" className="btn" onClick={newGame}>
                     <RotateCcw size={14} /> 重开
                   </button>
-                  <button type="button" className="btn" disabled={cursor === 0} onClick={() => newGame(cursor)} title="以当前局面为起点开新局">
-                    <GitBranch size={14} /> 从此新开
+                  <button
+                    type="button"
+                    className="btn"
+                    disabled={cursor === game.plies.length}
+                    onClick={branchHere}
+                    title="删去此后的着法，从当前局面续弈"
+                  >
+                    <GitBranch size={14} /> 从此续弈
                   </button>
                 </div>
 
@@ -473,7 +500,7 @@ export const App: React.FC = () => {
               {telemetry && telemetry.pv.length > 0 ? (
                 telemetry.pv.slice(0, 12).map((m, idx) => (
                   <span key={`${m}-${idx}`} style={{ marginRight: 6 }}>
-                    {idx === 0 ? <strong>{m.toUpperCase()}</strong> : m.toUpperCase()}
+                    {idx === 0 ? <strong>{moveName(m).toUpperCase()}</strong> : moveName(m).toUpperCase()}
                   </span>
                 ))
               ) : (
@@ -482,16 +509,16 @@ export const App: React.FC = () => {
             </div>
           </section>
 
-          {view && (
+          {view && game && (
             <>
               <section className="card">
                 <div className="card-header">
                   <span className="card-title">全盘局势曲线</span>
                   <span style={{ fontFamily: 'var(--mono)', fontSize: '11px', color: 'var(--text-dim)' }}>
-                    {view.plies.length} 手
+                    {game.plies.length} 手
                   </span>
                 </div>
-                <ScoreGraph view={view} cursor={cursor} onJump={jump} />
+                <ScoreGraph game={game} cursor={cursor} onJump={jump} />
               </section>
 
               <section className="card">
@@ -532,14 +559,14 @@ export const App: React.FC = () => {
                   </div>
                 )}
                 <div className="moves-list">
-                  {view.positions.map((_, i) => (
+                  {game.positions.map((_, i) => (
                     <button
                       key={i}
                       type="button"
                       className={`move-chip ${i === cursor ? 'current' : ''}`}
                       onClick={() => jump(i)}
                     >
-                      {i === 0 ? '开局' : `${i}.${view.plies[i - 1].move.toUpperCase()}`}
+                      {i === 0 ? '开局' : `${i}.${moveName(game.plies[i - 1].mv).toUpperCase()}`}
                     </button>
                   ))}
                 </div>

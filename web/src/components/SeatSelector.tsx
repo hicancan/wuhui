@@ -1,21 +1,23 @@
 import React, { useState } from 'react';
-import type { SeatKind, Side } from '../types';
+import type { Level, Seat, Side } from '../types';
 import { pingRemoteEngine } from '../ws/remoteSeat';
 
 interface SeatSelectorProps {
   side: Side;
-  seat: SeatKind;
-  onChange: (seat: SeatKind) => void;
+  seat: Seat;
+  onChange: (seat: Seat) => void;
 }
 
-function seatToKey(seat: SeatKind): string {
-  if (seat.kind === 'human') return 'human';
-  if (seat.kind === 'remote_ws') return 'remote_ws';
-  return 'local';
-}
+const LEVELS: [Level, string][] = [
+  ['novice', '入门（1 层）'],
+  ['casual', '休闲（4 层）'],
+  ['club', '棋社（8 层）'],
+  ['expert', '高手（14 层）'],
+  ['master', '大师（21 层）'],
+];
 
 export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, onChange }) => {
-  const [wsUrl, setWsUrl] = useState(seat.kind === 'remote_ws' ? seat.url : 'ws://127.0.0.1:9001');
+  const [wsUrl, setWsUrl] = useState(seat.kind === 'remote' ? seat.url : 'ws://127.0.0.1:9001');
   const [pingMsg, setPingMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const label = side === 'black' ? '黑方（先手）' : '白方（后手）';
@@ -24,10 +26,10 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, onChange
     setPingMsg(null);
     if (val === 'human') {
       onChange({ kind: 'human' });
-    } else if (val === 'remote_ws') {
-      onChange({ kind: 'remote_ws', url: wsUrl });
+    } else if (val === 'remote') {
+      onChange({ kind: 'remote', url: wsUrl });
     } else {
-      onChange({ kind: 'local' });
+      onChange({ kind: 'verum', level: 'club' });
     }
   };
 
@@ -39,7 +41,7 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, onChange
         ok: true,
         text: `已连通 ${res.protocol} (${res.rttMs.toFixed(0)}ms)`,
       });
-      onChange({ kind: 'remote_ws', url: wsUrl });
+      onChange({ kind: 'remote', url: wsUrl });
     } catch (e) {
       setPingMsg({ ok: false, text: e instanceof Error ? e.message : String(e) });
     }
@@ -53,13 +55,23 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, onChange
           {side === 'black' ? 'BLACK' : 'WHITE'}
         </span>
       </label>
-      <select value={seatToKey(seat)} onChange={(e) => handleSelect(e.target.value)}>
+      <select value={seat.kind} onChange={(e) => handleSelect(e.target.value)}>
         <option value="human">人类玩家（鼠标点击落子）</option>
-        <option value="local">Verum 本地引擎（端侧 WASM）</option>
-        <option value="remote_ws">外部 WebSocket JSON 引擎</option>
+        <option value="verum">Verum 本地引擎（端侧 WASM）</option>
+        <option value="remote">外部 WebSocket JSON 引擎</option>
       </select>
 
-      {seat.kind === 'remote_ws' && (
+      {seat.kind === 'verum' && (
+        <select value={seat.level} onChange={(e) => onChange({ kind: 'verum', level: e.target.value as Level })}>
+          {LEVELS.map(([level, label]) => (
+            <option key={level} value={level}>
+              {label}
+            </option>
+          ))}
+        </select>
+      )}
+
+      {seat.kind === 'remote' && (
         <>
           <div className="ws-row">
             <input
@@ -67,7 +79,7 @@ export const SeatSelector: React.FC<SeatSelectorProps> = ({ side, seat, onChange
               value={wsUrl}
               onChange={(e) => {
                 setWsUrl(e.target.value);
-                onChange({ kind: 'remote_ws', url: e.target.value });
+                onChange({ kind: 'remote', url: e.target.value });
               }}
               placeholder="ws://127.0.0.1:9001"
             />

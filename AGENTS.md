@@ -7,7 +7,8 @@ fewer discs than the strongest engines at equal compute, and drive regret toward
 ## Invariants
 
 - **The directory tree is the model.** `crates/verum` answers what one game needs (rules, game
-  record, model, search, engine, audit); hosts (`verum-cli`, `verum-wasm`, `verum-py`) only
+  record, model, search, engine, audit); `crates/verum-app` is the one contract every client
+  (`web/`, `android/`, `windows/`) calls; hosts (`verum-cli`, `verum-wasm`, `verum-py`) only
   translate. Every concept exists once: rules, model definition and weights I/O, search, match,
   audit, game record. The only deliberate second copy is `bench/verify_certificate.py`, whose
   purpose is independence.

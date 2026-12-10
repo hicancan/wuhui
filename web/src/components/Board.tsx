@@ -1,14 +1,14 @@
 import React from 'react';
-import type { MoveEval, PositionView } from '../types';
+import { moveName, type Move, type MoveEval, type PositionView } from '../types';
 
 interface BoardProps {
   position: PositionView;
-  lastMove: string | null;
+  lastMove: Move | null;
   canHumanPlay: boolean;
   showHeatmap: boolean;
   moveEvals: MoveEval[];
-  bestMove: string | null;
-  onPlay: (move: string) => void;
+  bestMove: Move | null;
+  onPlay: (move: Move) => void;
 }
 
 const COLS = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'];
@@ -32,10 +32,10 @@ export const Board: React.FC<BoardProps> = ({
   bestMove,
   onPlay,
 }) => {
-  const legalSet = new Set(position.legal_moves);
-  const evalMap = new Map<string, MoveEval>();
+  const legalSet = new Set(position.legal);
+  const evalMap = new Map<Move, MoveEval>();
   for (const e of moveEvals) {
-    evalMap.set(e.move, e);
+    evalMap.set(e.action, e);
   }
   const topScore = moveEvals.length > 0 ? moveEvals[0].score : 0;
 
@@ -56,17 +56,17 @@ export const Board: React.FC<BoardProps> = ({
           {Array.from({ length: 64 }, (_, idx) => {
             const r = idx >> 3;
             const c = idx & 7;
-            const coord = `${String.fromCharCode(97 + c)}${r + 1}`;
-            const val = position.board[r][c];
-            const isLegal = legalSet.has(coord);
-            const isLast = lastMove === coord;
-            const isBest = showHeatmap && isLegal && bestMove === coord;
-            const ev = evalMap.get(coord);
+            const coord = moveName(idx);
+            const val = position.cells[idx];
+            const isLegal = legalSet.has(idx);
+            const isLast = lastMove === idx;
+            const isBest = showHeatmap && isLegal && bestMove === idx;
+            const ev = evalMap.get(idx);
             const alt = ((r + c) & 1) === 1;
 
             let chipClass = 'neutral';
             if (ev) {
-              if (coord === bestMove) {
+              if (idx === bestMove) {
                 chipClass = 'best';
               } else if (ev.score >= topScore - 150) {
                 chipClass = 'good';
@@ -91,7 +91,7 @@ export const Board: React.FC<BoardProps> = ({
                   .join(' ')}
                 onClick={() => {
                   if (canHumanPlay && isLegal) {
-                    onPlay(coord);
+                    onPlay(idx);
                   }
                 }}
                 title={

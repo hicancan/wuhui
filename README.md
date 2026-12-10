@@ -21,8 +21,8 @@ at equal compute, and to drive its own regret toward zero.
   [`board.rs`](crates/verum/src/board.rs), proved by Perft.
 - A game is a **record**: a start position, the moves, and what each seat reported about them.
   A seat is a person, the engine, a WebSocket peer or a GTP process; the match owns the clocks.
-  [`game.rs`](crates/verum/src/game.rs) holds the record, its `.games` file format and the match
-  loop.
+  [`game.rs`](crates/verum/src/game.rs) holds the record, its `.games` file format, the referee
+  and the color-swapped series that compares two seats.
 - Mid-game the engine **guesses** V* with a learned model and **refines** the guess by search.
   Search keeps an interval around V*: the model gives a point estimate, stable discs give sound
   bounds, Multi-ProbCut gives probable ones. [`model/`](crates/verum/src/model),
@@ -38,11 +38,14 @@ at equal compute, and to drive its own regret toward zero.
   next model offline on a GPU, and the weights ([`weights/model.bin`](weights)) are compiled into
   the next binary: one engine version is one binary.
 
-The kernel is one crate with no IO. The hosts only translate: [`verum-cli`](crates/verum-cli)
-(binary `verum`), [`verum-wasm`](crates/verum-wasm) for the browser workbench in [`web/`](web),
-[`verum-py`](crates/verum-py) for training, and [`verum-protocol`](crates/verum-protocol), the
-WebSocket JSON contract in [docs/protocol.md](docs/protocol.md). [`bench/`](bench) holds the
-frozen instruments.
+The kernel is one crate with no IO. [`verum-app`](crates/verum-app) is what every client calls:
+a game's turns between seats (human, the engine at a level, a remote engine), series, views and
+the engine on a background thread; the web reaches it through [`verum-wasm`](crates/verum-wasm)
+([`web/`](web)), Android and Windows through UniFFI ([`android/kernel.ps1`](android/kernel.ps1),
+[`windows/kernel.ps1`](windows/kernel.ps1)). The other hosts only translate:
+[`verum-cli`](crates/verum-cli) (binary `verum`), [`verum-py`](crates/verum-py) for training,
+and [`verum-protocol`](crates/verum-protocol), the WebSocket JSON contract in
+[docs/protocol.md](docs/protocol.md). [`bench/`](bench) holds the frozen instruments.
 
 ## Run
 
@@ -61,9 +64,10 @@ cargo build --release
 .\target\release\verum.exe match "engine[threads=1]" "gtp:edax.exe -gtp -n 1" --pairs 30 --time 15
 # two versions of Verum: build each, seat each binary
 .\target\release\verum.exe match "gtp:old\verum.exe gtp" "gtp:new\verum.exe gtp" --pairs 100 --time 15
-# GTP for third-party referees, WebSocket JSON for the workbench
+# GTP for third-party referees; any seat behind WebSocket JSON for the clients
 .\target\release\verum.exe gtp
 .\target\release\verum.exe serve --bind 127.0.0.1:9001
+.\target\release\verum.exe serve --bind 127.0.0.1:9002 --seat "gtp:edax.exe -gtp -n 1"
 ```
 
 Workbench:
