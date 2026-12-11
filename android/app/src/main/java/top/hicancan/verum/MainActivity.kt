@@ -136,8 +136,8 @@ class MainActivity: ComponentActivity(){
 @Composable fun UpdateDialog(t:Table,u:Table.Update){
     val ctx=LocalContext.current;val current=LocalSkin.current.d.product.getString("version");val close={t.update=null}
     AlertDialog(onDismissRequest=close,
-        title={Text(when(u){is Table.Update.Found->Words("update.found","version" to u.version);Table.Update.Checking->Words("update.checking");Table.Update.Latest->Words("update.latest");Table.Update.Offline->Words("update.offline")})},
-        text=when(u){is Table.Update.Found->{{Text(Words("update.found.detail","current" to current))}};Table.Update.Checking->{{LinearProgressIndicator(Modifier.fillMaxWidth())}};Table.Update.Latest->{{Text(Words("settings.version","version" to current))}};Table.Update.Offline->null},
+        title={Text(when(u){is Table.Update.Found->Words("update.found","version" to u.version);Table.Update.Checking->Words("update.checking");Table.Update.Latest->Words("update.latest");Table.Update.Offline->Words("update.check")})},
+        text=when(u){is Table.Update.Found->{{Text(Words("update.found.detail","current" to current))}};Table.Update.Checking->{{LinearProgressIndicator(Modifier.fillMaxWidth())}};Table.Update.Latest->{{Text(Words("settings.version","version" to current))}};Table.Update.Offline->{{Text(Words("update.offline"))}}},
         confirmButton={if(u is Table.Update.Found)TextButton(onClick={close();ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(u.url)))}){Text(Words("update.download"))} else if(u!=Table.Update.Checking)TextButton(onClick=close){Text(Words("action.done"))}},
         dismissButton=if(u is Table.Update.Found){{TextButton(onClick=close){Text(Words("update.later"))}}} else null)
 }
