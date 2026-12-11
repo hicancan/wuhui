@@ -166,7 +166,7 @@ private fun positionScore(t:Table):Pair<Int,Boolean>?{
         t.audit.forEach{item->
             Column(Modifier.fillMaxWidth().clickable{t.preview=item.ply.toInt()}.padding(vertical=s.gap("s"))){
                 Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(s.gap("s"))){SideDisc(item.side);Text(Words("review.position","n" to item.ply.toInt()+1,"move" to d.square(item.played)),fontWeight=FontWeight.SemiBold)}
-                Text(Words("review.mistake","discs" to ((if(item.exact)"" else "≈")+discInteger(item.regret/100.0)))+"   "+Words("review.better","move" to d.square(item.best)),color=s.c("regret"))
+                Row(horizontalArrangement=Arrangement.spacedBy(s.gap("m"))){Text(Words("review.mistake","discs" to ((if(item.exact)"" else "≈")+discInteger(item.regret/100.0))),color=s.c("regret"));Text(Words("review.better","move" to d.square(item.best)),color=s.c("muted"))}
             }
         }
     }
