@@ -13,7 +13,7 @@ and the initial position is a draw ([Takizawa 2023](https://arxiv.org/abs/2310.1
 winning means making smaller errors. Verum's goals are to regret less than the strongest engines
 at equal compute, and to drive its own regret toward zero.
 
-![The workbench after an engine-vs-engine game: board, value curve, record and regret audit](README.assets/workbench.png)
+![Playing Verum on the web, hints on: every legal square shows the final disc difference it leads to](README.assets/play.png)
 
 ## One game, one module each
 
@@ -70,11 +70,23 @@ cargo build --release
 .\target\release\verum.exe serve --bind 127.0.0.1:9002 --seat "gtp:edax.exe -gtp -n 1"
 ```
 
-Workbench:
+## Play
+
+Verum plays in three clients with one look ([`design/`](design)) and one set of rules (the
+kernel): the web at **https://verum.hicancan.top**, Android and Windows from
+[the download page](https://verum.hicancan.top/download/). Each colour's seat holds a person, Verum
+at one of five levels, or any engine that speaks [the protocol](docs/protocol.md) (for example
+`verum serve --seat "gtp:edax.exe -gtp"`), so human-human, human-engine, engine-engine and series
+between any two seats are the same screen.
 
 ```powershell
+# web (no target-cpu flag for wasm)
 wasm-pack build crates/verum-wasm --target web --out-dir ../../web/src/wasm-pkg --profile wasm-release
-cd web; npm install; npm run dev
+cd web; npm ci; npm run build          # dist/ is the site: app, /download/, /protocol/
+# Android: kernel and Kotlin bindings, then Gradle (see android/README.md)
+.\android\kernel.ps1; cd android; .\gradlew.bat :app:assembleRelease
+# Windows: kernel and C# bindings, then publish and pack (see windows/README.md)
+.\windows\kernel.ps1; cd windows; dotnet publish -c Release -r win-x64 -o $pub; .\pack.ps1 -PublishDir $pub -OutputDir $out
 ```
 
 Training: self-play is a match of two exploring engine seats (`engine[...,eps=0.1]`) with
