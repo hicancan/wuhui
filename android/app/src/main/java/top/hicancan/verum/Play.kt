@@ -20,7 +20,7 @@ import kotlin.math.*
     val s=LocalSkin.current
     if(wide) BoxWithConstraints(Modifier.fillMaxSize()){
         val compact=maxHeight<450.dp
-        val boardLimit=if(compact)(maxHeight-104.dp).coerceAtLeast(128.dp) else s.d.num("size.boardMax").dp
+        val boardLimit=(maxHeight-if(compact)104.dp else 240.dp).coerceIn(128.dp,s.d.num("size.boardMax").dp)
         val chartHeight=if(compact)(maxHeight-140.dp).coerceIn(96.dp,160.dp) else 184.dp
         Row(Modifier.fillMaxSize().padding(horizontal=s.gap("l")),horizontalArrangement=Arrangement.spacedBy(s.gap("xl"))){
             Column(Modifier.weight(1.25f).verticalScroll(rememberScrollState()).padding(vertical=s.gap("xs")),horizontalAlignment=Alignment.CenterHorizontally){Stage(t,compact,boardLimit)}

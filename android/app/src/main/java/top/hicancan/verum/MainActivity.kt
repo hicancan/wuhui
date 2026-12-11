@@ -52,20 +52,21 @@ class MainActivity: ComponentActivity(){
             ProvideTextStyle(TextStyle(fontSize=s.d.num("type.body.size").sp,color=s.c("ink"),fontFeatureSettings="tnum")){
                 Surface(Modifier.fillMaxSize(),color=s.c("paper")){
                     BoxWithConstraints(Modifier.safeDrawingPadding().fillMaxSize()){
-                        val wide=maxWidth>=s.d.num("breakpoint.medium").dp || maxWidth>maxHeight
+                        // Two columns only side by side; a portrait tablet stacks them like a phone, centered.
+                        val wide=maxWidth>maxHeight
                         Column(Modifier.fillMaxSize()){
                             Row(Modifier.fillMaxWidth().height(s.d.num("size.header").dp).padding(horizontal=s.gap("l")),verticalAlignment=Alignment.CenterVertically){
                                 Icon(androidx.compose.ui.res.painterResource(R.drawable.wordmark),Words("app.name"),modifier=Modifier.size(34.dp,24.dp),tint=s.c("ink"));Spacer(Modifier.width(s.gap("s"))); Caption(Words("app.latin"))
                                 Spacer(Modifier.weight(1f));if(wide) Tabs(t,true)
                             }
                             HorizontalDivider(color=s.c("line"))
-                            Box(Modifier.weight(1f)){key(t.tab){ when(t.tab) {
+                            Box(Modifier.weight(1f).fillMaxWidth(),contentAlignment=Alignment.TopCenter){Box(if(wide)Modifier else Modifier.widthIn(max=(s.d.num("size.boardMax")+2*s.d.num("space.l")).dp)){key(t.tab){ when(t.tab) {
                                 "play"->Play(t,wide)
                                 "series"->SeriesPage(t,wide)
                                 "review"->Review(t,wide)
                                 else->Settings(t)
-                            }}}
-                            if(!wide) Surface(Modifier.fillMaxWidth().padding(horizontal=s.gap("m"),vertical=s.gap("xs")),shape=RoundedCornerShape(50),color=s.c("surface"),shadowElevation=3.dp){
+                            }}}}
+                            if(!wide) Surface(Modifier.align(Alignment.CenterHorizontally).widthIn(max=s.d.num("size.boardMax").dp).fillMaxWidth().padding(horizontal=s.gap("m"),vertical=s.gap("xs")),shape=RoundedCornerShape(50),color=s.c("surface"),shadowElevation=3.dp){
                                 Row(Modifier.fillMaxWidth().height(s.d.num("size.tabBar").dp),verticalAlignment=Alignment.CenterVertically){Tabs(t,false)}
                             }
                         }
