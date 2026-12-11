@@ -144,7 +144,6 @@
   "download.windows.action": "下载安装包",
   "download.footer": "无悔 Verum {version}",
 
-  "move.pass": "停一手",
   "play.over.margin_with_empty": "计入剩余空格，净胜 {discs} 子",
   "action.retry": "重试",
   "app.unavailable": "暂时无法继续，请重试",
