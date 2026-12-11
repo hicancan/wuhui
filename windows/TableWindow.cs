@@ -41,7 +41,7 @@ internal sealed partial class TableWindow : Window
         root.RowDefinitions.Add(new(){Height=new GridLength(N("size.header"))});root.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});
         root.Children.Add(header);root.Children.Add(body);Grid.SetRow(body,1);Content=root;SetTheme();table.Suggest=pref.Suggest;
         root.Loaded+=(_,_)=>{loaded=true;ApplyTheme();table.Run();};root.SizeChanged+=(_,_)=>{if(loaded)Draw();};root.ActualThemeChanged+=(_,_)=>{if(loaded)ApplyTheme();};
-        notice.Margin=new(N("space.l"));root.Children.Add(notice);Grid.SetRow(notice,1);Updates.Changed+=()=>DispatcherQueue.TryEnqueue(Offer);
+        notice.Margin=new(N("space.l"));notice.Background=Ink("surfaceRaised");notice.BorderBrush=Ink("line");notice.CornerRadius=new(N("radius.card"));notice.Shadow=new ThemeShadow();notice.Translation=new System.Numerics.Vector3(0,0,32);root.Children.Add(notice);Grid.SetRow(notice,1);Updates.Changed+=()=>DispatcherQueue.TryEnqueue(Offer);
         table.Changed+=()=>{if(loaded)Draw();};Closed+=(_,_)=>{loaded=false;table.Stop();};
         Key(VirtualKey.Z,VirtualKeyModifiers.Control,table.Undo);Key(VirtualKey.N,VirtualKeyModifiers.Control,NewGame);
         foreach(var k in new[]{VirtualKey.Left,VirtualKey.Right,VirtualKey.Up,VirtualKey.Down})Key(k,VirtualKeyModifiers.None,()=>Arrow(k));
