@@ -71,6 +71,7 @@ class MainActivity: ComponentActivity(){
                         }
                         t.picker?.let{Chooser(t,it)}
                         t.errorKey?.let{Surface(Modifier.align(Alignment.TopCenter).padding(s.gap("l")).clickable{t.errorKey=null},shape=RoundedCornerShape(50),shadowElevation=4.dp){Text(Words(it),Modifier.padding(s.gap("m")))}}
+                        t.update?.let{UpdateDialog(t,it)}
                     }
                 }
             }
@@ -126,10 +127,19 @@ class MainActivity: ComponentActivity(){
         HorizontalDivider();Title(Words("settings.engines"));if(t.urls.isEmpty())Caption(Words("settings.engines.none"))
         else t.urls.forEach{Caption(it)}
         HorizontalDivider();Title(Words("settings.about"));Caption(Words("settings.version","version" to s.d.product.getString("version")))
+        TextButton(onClick={t.checkUpdate(asked=true)}){Text(Words("update.check"))}
         for((k,path) in listOf("license" to "","integration" to "/protocol/","other_clients" to "")){
             TextButton(onClick={if(k=="license")license=true else ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(s.d.product.getString("origin")+path)))}){Text(Words("settings."+k))}
         }
     }
+}
+@Composable fun UpdateDialog(t:Table,u:Table.Update){
+    val ctx=LocalContext.current;val current=LocalSkin.current.d.product.getString("version");val close={t.update=null}
+    AlertDialog(onDismissRequest=close,
+        title={Text(when(u){is Table.Update.Found->Words("update.found","version" to u.version);Table.Update.Checking->Words("update.checking");Table.Update.Latest->Words("update.latest");Table.Update.Offline->Words("update.offline")})},
+        text=when(u){is Table.Update.Found->{{Text(Words("update.found.detail","current" to current))}};Table.Update.Checking->{{LinearProgressIndicator(Modifier.fillMaxWidth())}};Table.Update.Latest->{{Text(Words("settings.version","version" to current))}};Table.Update.Offline->null},
+        confirmButton={if(u is Table.Update.Found)TextButton(onClick={close();ctx.startActivity(Intent(Intent.ACTION_VIEW,Uri.parse(u.url)))}){Text(Words("update.download"))} else if(u!=Table.Update.Checking)TextButton(onClick=close){Text(Words("action.done"))}},
+        dismissButton=if(u is Table.Update.Found){{TextButton(onClick=close){Text(Words("update.later"))}}} else null)
 }
 @Composable fun Files(t:Table) {
     val ctx=LocalContext.current;val scope=rememberCoroutineScope()

@@ -42,6 +42,8 @@ function styles(route: string) {
 export function staticPages(): Plugin {
   return { name: 'static-pages',
     generateBundle() {
+      // The released product: installed clients read it to learn of a newer version.
+      this.emitFile({ type: 'asset', fileName: 'product.json', source: readFileSync(new URL('../product.json', import.meta.url)) });
       this.emitFile({ type: 'asset', fileName: 'edgeone.json', source: readFileSync(new URL('../edgeone.json', import.meta.url)) });
       this.emitFile({ type: 'asset', fileName: '404.html', source: `<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

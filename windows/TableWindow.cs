@@ -19,6 +19,7 @@ internal sealed partial class TableWindow : Window
     Preferences pref=Preferences.Load();string page="play";bool loaded;
     Seat a=new Seat.Verum(Level.Novice),b=new Seat.Verum(Level.Casual);uint pairs=1;double seconds=2;
     int cursor=-1;Flyout? chooser;
+    readonly InfoBar notice=new(){IsOpen=false,Severity=InfoBarSeverity.Informational,VerticalAlignment=VerticalAlignment.Top,HorizontalAlignment=HorizontalAlignment.Center,MaxWidth=560};string? checkNote;
     static Geometry Wordmark => (Geometry)Microsoft.UI.Xaml.Markup.XamlBindingHelper.ConvertValue(typeof(Geometry),System.Xml.Linq.XDocument.Load(System.IO.Path.Combine(AppContext.BaseDirectory,"Assets/Wordmark.svg")).Root!.Elements().First().Attribute("d")!.Value);
     readonly Palette colors=new();
     bool Dark=>root.ActualTheme==ElementTheme.Dark;
@@ -40,11 +41,15 @@ internal sealed partial class TableWindow : Window
         root.RowDefinitions.Add(new(){Height=new GridLength(N("size.header"))});root.RowDefinitions.Add(new(){Height=new GridLength(1,GridUnitType.Star)});
         root.Children.Add(header);root.Children.Add(body);Grid.SetRow(body,1);Content=root;SetTheme();table.Suggest=pref.Suggest;
         root.Loaded+=(_,_)=>{loaded=true;ApplyTheme();table.Run();};root.SizeChanged+=(_,_)=>{if(loaded)Draw();};root.ActualThemeChanged+=(_,_)=>{if(loaded)ApplyTheme();};
+        notice.Margin=new(N("space.l"));root.Children.Add(notice);Grid.SetRow(notice,1);Updates.Changed+=()=>DispatcherQueue.TryEnqueue(Offer);
         table.Changed+=()=>{if(loaded)Draw();};Closed+=(_,_)=>{loaded=false;table.Stop();};
         Key(VirtualKey.Z,VirtualKeyModifiers.Control,table.Undo);Key(VirtualKey.N,VirtualKeyModifiers.Control,NewGame);
         foreach(var k in new[]{VirtualKey.Left,VirtualKey.Right,VirtualKey.Up,VirtualKey.Down})Key(k,VirtualKeyModifiers.None,()=>Arrow(k));
         Key(VirtualKey.Enter,VirtualKeyModifiers.None,()=>{if(cursor>=0 && table.Turn is Turn.Human)table.Play((byte)cursor);});
     }
+    /** A fetched release is offered once, over whatever page is open. */
+    void Offer(){notice.Title=T("update.ready",("version",Updates.Ready!));notice.Message=T("update.ready.detail");notice.ActionButton=Button(T("update.restart"),Updates.RestartNow,"update-restart",true);notice.IsOpen=true;}
+    async Task CheckNow(){checkNote=T("update.checking");Draw();var found=await Updates.Check();checkNote=found switch{Updates.Outcome.Ready=>T("update.ready",("version",Updates.Ready!)),Updates.Outcome.Latest=>T("update.latest"),Updates.Outcome.Offline=>T("update.offline"),_=>T("update.portable")};Draw();}
     void Key(VirtualKey k,VirtualKeyModifiers mods,Action call){var acc=new KeyboardAccelerator{Key=k,Modifiers=mods};acc.Invoked+=(_,e)=>{if(mods==VirtualKeyModifiers.None && (page!="play" || root.XamlRoot!=null && FocusManager.GetFocusedElement(root.XamlRoot) is TextBox))return;if(k==VirtualKey.Enter && (cursor<0 || FocusManager.GetFocusedElement(root.XamlRoot) is not Button focus || !AutomationProperties.GetAutomationId(focus).StartsWith("square-")))return;call();e.Handled=true;};root.KeyboardAccelerators.Add(acc);}
     void Arrow(VirtualKey k){if(table.Turn is not Turn.Human h || h.Legal.Length==0)return;var order=k is VirtualKey.Up or VirtualKey.Down?h.Legal.OrderBy(n=>n%8).ThenBy(n=>n/8).ToArray():h.Legal;var step=k is VirtualKey.Left or VirtualKey.Up?-1:1;cursor=order[(Array.IndexOf(order,(byte)cursor)+step+order.Length)%order.Length];var cell=FindBoardButton(board,"square-"+cursor);cell?.Focus(FocusState.Keyboard);}
     static Button? FindBoardButton(DependencyObject o,string id){if(o is Button b && AutomationProperties.GetAutomationId(b)==id)return b;for(int i=0;i<VisualTreeHelper.GetChildrenCount(o);i++){var found=FindBoardButton(VisualTreeHelper.GetChild(o,i),id);if(found!=null)return found;}return null;}

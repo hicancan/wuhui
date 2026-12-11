@@ -61,7 +61,29 @@ class Table(app: Application) : AndroidViewModel(app) {
     private val hintBudget = SearchBudget(null,null,4u,true,null,true)
     val index: Int get() = if(preview<0) view.plies.size else preview.coerceIn(0,view.plies.size)
     fun seat(side: Side) = if(side==Side.BLACK) view.black else view.white
-    init { drive() }
+    init { drive(); checkUpdate(asked=false) }
+
+    /** What a check for a newer release found: the site's product.json is the released product. */
+    sealed interface Update { data object Checking: Update; data object Latest: Update; data object Offline: Update; data class Found(val version: String, val url: String): Update }
+    var update by mutableStateOf<Update?>(null)
+    private fun order(version: String) = version.split('.').fold(0) { code, part -> code * 100 + part.toInt() }
+    /** On start a newer release is offered once; asked from settings, every answer is shown. */
+    fun checkUpdate(asked: Boolean) {
+        if (asked) update = Update.Checking
+        viewModelScope.launch {
+            val released = withContext(Dispatchers.IO) { runCatching {
+                sockets.newCall(Request.Builder().url(design.product.getString("origin") + "/product.json").header("Cache-Control", "no-cache").build()).execute()
+                    .use { check(it.isSuccessful); org.json.JSONObject(it.body!!.string()) }
+            }.getOrNull() }
+            val version = released?.optString("version")?.takeIf { Regex("\\d+(\\.\\d+)*").matches(it) }
+            val newer = version != null && order(version) > order(design.product.getString("version"))
+            val found = if (newer) Update.Found(version!!, released!!.getJSONObject("downloads").getString("android")) else null
+            if (asked) { if (update == Update.Checking) update = found ?: if (version == null) Update.Offline else Update.Latest }
+            else if (found != null && prefs.getString("offered", "") != found.version && update == null) {
+                prefs.edit().putString("offered", found.version).apply(); update = found
+            }
+        }
+    }
 
     private fun halt() { ++generation; engine.stop(); work?.cancel(); work=null }
     private fun stopReview() { ++auditGeneration; reviewer.stop(); auditJob?.cancel(); auditing=false }
