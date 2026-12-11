@@ -66,3 +66,13 @@ from tag `archive/research-20261210`.
 - **ResNet policy/value network with PUCT MCTS**: removed in the 2026-12-10 refactor. It had not
   been the playing engine since the pattern model; no head-to-head numbers were kept, so this
   entry records the removal, not a measured refutation.
+
+## Clients
+
+- **Caching the Android board as bitmaps, or deferring the off-screen move list**, to remove the
+  dropped frame at each flip. Same run on the x86_64 emulator (human vs human, suggestions off,
+  3 x 24 moves): 2.86% janky frames at baseline, 2.83% with the search on a background-priority
+  thread, 2.87% with settled discs and board rasterized, 2.75% with the move list composed
+  lazily. Perfetto shows one missed deadline per move, spent in the render thread's buffer
+  swap and queue; no Compose composition, measure or draw phase exceeds 16 ms, and the emulator
+  reports no GPU stages. Only the background-priority search shipped (1.0.1).
