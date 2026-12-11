@@ -2,14 +2,14 @@
   "name": "无悔",
   "latin": "Verum",
   "id": "top.hicancan.verum",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "origin": "https://verum.hicancan.top",
   "downloadOrigin": "https://dl.hicancan.top/verum",
   "downloads": {
-    "android": "https://dl.hicancan.top/verum/android/verum-1.0.0.apk",
+    "android": "https://dl.hicancan.top/verum/android/verum-1.0.1.apk",
     "windows": "https://dl.hicancan.top/verum/windows/top.hicancan.verum-win-Setup.exe"
   },
   "repository": "https://github.com/hicancan/verum-reversi",
   "sizes": { "android": "38 MB", "windows": "48 MB" },
-  "android": { "versionName": "1.0.0", "versionCode": 1, "minSdk": 26 }
+  "android": { "minSdk": 26 }
 }

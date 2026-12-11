@@ -23,8 +23,9 @@ android {
         applicationId = product.id
         minSdk = product.android.minSdk
         targetSdk = 36
-        versionCode = product.android.versionCode
-        versionName = product.android.versionName
+        versionName = product.version
+        // The release number orders installs: 1.2.3 is 10203.
+        versionCode = product.version.tokenize('.').inject(0) { code, part -> code * 100 + part.toInteger() }
         resValue 'string', 'app_name', product.name
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
