@@ -96,3 +96,20 @@ end on the same ply.
 
 Current build, portable WASM in one worker of headless Chromium, initial position, 400 ms
 budget: depth 20, 1,280,001 nodes in 410 ms (3.1 M nodes/s).
+
+## Android frames
+
+`dumpsys gfxinfo` janky frames on release builds 1.0.2–1.0.3, suggestions off unless stated.
+
+| Device | Game | Frames | Janky |
+| --- | --- | ---: | ---: |
+| Phone, Kirin 8000, touch-driven 120 Hz | human vs human, 24 moves | 2,365 | 1.27% |
+| Phone, Kirin 8000 | human vs Verum Expert, 24 human moves | 1,967 | 2.08% |
+| Phone, Kirin 8000, no touch (60 Hz) | Verum Novice vs Verum Novice, 60 s | 1,665 | 36.5% |
+| Tablet, Huawei BKY-W20 | Verum Novice vs Verum Novice, 60 s | 1,477 | 4.47% |
+| x86_64 emulator | human vs human, 72 moves | 3,639 | 2.86% |
+
+Every device drops about one frame per move on the UI thread, the frame that composes the new
+position. The phone's untouched engine game is slower everywhere else as well: issue-draw-commands
+waits about 11 ms per frame for a buffer and the GPU takes about 9 ms, so most frames span two
+vsyncs.
