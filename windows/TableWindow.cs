@@ -1,3 +1,4 @@
+using Linen.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -29,6 +30,7 @@ internal sealed partial class TableWindow : Window
     bool loaded;
     static readonly SeriesOptions Options = WuhuiAppMethods.SeriesOptions();
     SeriesPlan plan = Options.Plan;
+    Action? resizeSetup;
     int cursor = -1;
     Flyout? chooser;
     readonly InfoBar notice = new()
@@ -47,48 +49,41 @@ internal sealed partial class TableWindow : Window
     bool Dark => root.ActualTheme == ElementTheme.Dark;
     bool Narrow => root.ActualWidth < N("breakpoint.medium");
 
-    SolidColorBrush Ink(string role) => colors.Brush("color.$." + role);
+    static SolidColorBrush Ink(string role) => Linen.UI.Paint.Brush(role);
 
     static void Identify(DependencyObject e, string name) =>
         AutomationProperties.SetAutomationId(e, name);
 
     static StackPanel Stack(double gap = 0, bool row = false) =>
-        new() { Spacing = gap, Orientation = row ? Orientation.Horizontal : Orientation.Vertical };
+        row ? Kit.Line(gap) : Kit.Column(gap);
 
-    TextBlock Text(string label, string style = "body", string color = "ink")
+    static TextBlock Text(string label, string style = "body", string color = "ink")
     {
-        var t = new TextBlock
+        var role = style switch
         {
-            Text = label,
-            FontSize = N("type." + style + ".size"),
-            Foreground = Ink(color),
-            FontFamily = new FontFamily("Segoe UI Variable, Microsoft YaHei UI"),
-            TextWrapping = TextWrapping.Wrap,
-            VerticalAlignment = VerticalAlignment.Center,
+            "title" or "display" => Role.Title,
+            "heading" => Role.Heading,
+            "label" => Role.Label,
+            "caption" => Role.Caption,
+            _ => Role.Body,
         };
-        if (style is "heading" or "title")
-            t.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-        Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(t, FontNumeralAlignment.Tabular);
-        return t;
+        var text = Kit.Text(label, role, color, wrap: true);
+        text.VerticalAlignment = VerticalAlignment.Center;
+        if (style == "display")
+        {
+            text.FontSize = N("type.display.size");
+            text.LineHeight = N("type.display.line");
+        }
+        return text;
     }
 
-    Button Button(string label, Action? click = null, string id = "", bool primary = false)
+    static Tap Button(string label, Action click, string id = "", bool primary = false)
     {
-        var b = new Button
-        {
-            Content = label,
-            MinHeight = N("size.control"),
-            CornerRadius = new(N("radius.control")),
-            Padding = new(N("space.m"), N("space.xs"), N("space.m"), N("space.xs")),
-            Foreground = Ink(primary ? "onAction" : "ink"),
-            Background = Ink(primary ? "action" : "surface"),
-            BorderThickness = new(0),
-        };
-        if (id != "")
-            Identify(b, id);
-        if (click != null)
-            b.Click += (_, _) => click();
-        return b;
+        var button = Kit.Action(label, click, primary);
+        button.HorizontalAlignment = HorizontalAlignment.Left;
+        if (id.Length > 0)
+            Identify(button, id);
+        return button;
     }
 
     public TableWindow()
@@ -116,7 +111,14 @@ internal sealed partial class TableWindow : Window
         };
         root.SizeChanged += (_, _) =>
         {
-            if (loaded)
+            if (!loaded)
+                return;
+            if (resizeSetup != null)
+            {
+                Header();
+                resizeSetup();
+            }
+            else
                 Draw();
         };
         root.ActualThemeChanged += (_, _) =>
@@ -238,6 +240,7 @@ internal sealed partial class TableWindow : Window
             var focus = FocusManager.GetFocusedElement(root.XamlRoot);
             if (
                 focus is TextBox or NumberBox or Slider or ComboBox
+                || mods == VirtualKeyModifiers.None && focus is SelectionButton
                 || root.XamlRoot.Content is null
             )
                 return;
@@ -340,7 +343,7 @@ internal sealed partial class TableWindow : Window
             _ => ElementTheme.Default,
         };
 
-    void Save(Preferences p)
+    void Save(Preferences p, bool redraw = true)
     {
         pref = p;
         try
@@ -358,7 +361,8 @@ internal sealed partial class TableWindow : Window
             if (page == "play")
                 practice.Live();
         }
-        Draw();
+        if (redraw)
+            Draw();
     }
 
     void ShowFailure(string key)
@@ -372,6 +376,7 @@ internal sealed partial class TableWindow : Window
     void Top()
     {
         viewport.ChangeView(null, 0, null, true);
+        inspector = null;
         cursor = -1;
     }
 
@@ -443,36 +448,27 @@ internal sealed partial class TableWindow : Window
     }
 
     readonly Grid dragRegion = new();
-    readonly StackPanel brandSlot = Stack(8, true),
-        navSlot = Stack(4, true),
-        settingsSlot = Stack(0, true);
+    readonly StackPanel brandSlot = Stack(8, true);
+    SelectionGroup? tabs;
 
-    static SolidColorBrush ClearBrush() => new(Microsoft.UI.Colors.Transparent);
+    static SolidColorBrush ClearBrush() => Linen.UI.Paint.Clear;
 
     void Header()
     {
-        var style = (Narrow, page);
-        if (headerStyle == style)
+        if (tabs != null && headerNarrow == Narrow)
+        {
+            tabs.SelectedKey = "nav-" + page;
             return;
-        headerStyle = style;
+        }
+        headerNarrow = Narrow;
         if (header.ColumnDefinitions.Count == 0)
         {
-            foreach (
-                var col in new[]
-                {
-                    GridLength.Auto,
-                    GridLength.Auto,
-                    new GridLength(1, GridUnitType.Star),
-                    GridLength.Auto,
-                }
-            )
-                header.ColumnDefinitions.Add(new() { Width = col });
-            var parts = new FrameworkElement[] { brandSlot, navSlot, dragRegion, settingsSlot };
-            for (int n = 0; n < parts.Length; n++)
-            {
-                Grid.SetColumn(parts[n], n);
-                header.Children.Add(parts[n]);
-            }
+            header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            header.ColumnDefinitions.Add(new());
+            header.Children.Add(brandSlot);
+            Grid.SetColumn(dragRegion, 2);
+            header.Children.Add(dragRegion);
             dragRegion.Background = ClearBrush();
             SetTitleBar(dragRegion);
         }
@@ -488,10 +484,8 @@ internal sealed partial class TableWindow : Window
         header.BorderBrush = Ink("line");
         header.BorderThickness = new(0, 0, 0, 1);
         brandSlot.Children.Clear();
-        navSlot.Children.Clear();
-        settingsSlot.Children.Clear();
         brandSlot.VerticalAlignment = VerticalAlignment.Center;
-        brandSlot.Margin = new(0, 0, N(Narrow ? "space.xs" : "space.xl"), 0);
+        brandSlot.Margin = new(0, 0, N(Narrow ? "space.l" : "space.xxl"), 0);
         var mark = new Microsoft.UI.Xaml.Shapes.Path
         {
             Data = Wordmark,
@@ -504,94 +498,35 @@ internal sealed partial class TableWindow : Window
         brandSlot.Children.Add(mark);
         if (!Narrow)
             brandSlot.Children.Add(Text(Design.Latin, "label", "muted"));
-        foreach (var key in new[] { "play", "series", "review", "settings" })
-        {
-            var btn = Button(T("nav." + key), () => Go(key), "nav-" + key);
-            Flat(btn);
-            btn.Foreground = Ink(key == page ? "ink" : "muted");
-            var caption = Text(T("nav." + key), "body", key == page ? "ink" : "muted");
-            if (key == page)
-                caption.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-            btn.UseSystemFocusVisuals = false;
-            btn.CornerRadius = new(0);
-            btn.Content = caption;
-            AutomationProperties.SetName(btn, T("nav." + key));
-            btn.GotFocus += (_, _) =>
-                caption.TextDecorations =
-                    btn.FocusState == FocusState.Keyboard
-                        ? Windows.UI.Text.TextDecorations.Underline
-                        : Windows.UI.Text.TextDecorations.None;
-            btn.LostFocus += (_, _) =>
-                caption.TextDecorations = Windows.UI.Text.TextDecorations.None;
-            (key == "settings" ? settingsSlot : navSlot).Children.Add(btn);
-        }
+        if (tabs != null)
+            header.Children.Remove(tabs);
+        tabs = Kit.Tabs(
+            new[] { "play", "series", "review", "settings" }
+                .Select(k => ("nav-" + k, T("nav." + k)))
+                .ToArray(),
+            "nav-" + page,
+            key => Go(key[4..]),
+            Narrow ? 12 : 28,
+            label: Design.Name
+        );
+        tabs.VerticalAlignment = VerticalAlignment.Center;
+        tabs.BorderThickness = new(0);
+        Grid.SetColumn(tabs, 1);
+        header.Children.Add(tabs);
     }
 
-    void Flat(Button button)
+    static Tap Tool(string key, string glyph, Action action, string id, bool iconOnly = false)
     {
-        button.Background = ClearBrush();
-        button.BorderThickness = new(0);
-        button.FocusVisualPrimaryThickness = new(0, 0, 0, 1);
-        button.FocusVisualSecondaryThickness = new(0);
-        button.FocusVisualPrimaryBrush = Ink("muted");
-    }
-
-    Microsoft.UI.Xaml.Shapes.Path Glyph(string glyph, Brush ink) =>
-        new()
-        {
-            Data = (Geometry)
-                Microsoft.UI.Xaml.Markup.XamlBindingHelper.ConvertValue(
-                    typeof(Geometry),
-                    At("glyph." + glyph).GetString()!
-                ),
-            Stroke = ink,
-            StrokeThickness = 1.4,
-            Stretch = Stretch.Uniform,
-            Width = 15,
-            Height = 15,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-
-    Button Tool(
-        string key,
-        string glyph,
-        Action action,
-        string id,
-        bool primary = false,
-        bool selected = false
-    )
-    {
-        var button = Button(T(key), action, id, primary);
-        Flat(button);
-        if (primary)
-            button.Background = Ink("action");
-        else if (selected)
-            button.Background = Ink("ink");
-        var ink = Ink(
-            primary ? "onAction"
-            : selected ? "paper"
-            : "ink"
-        );
-        var row = Stack(N("space.xs"), true);
-        var icon = Glyph(glyph, ink);
-        row.Children.Add(icon);
-        row.Children.Add(
-            Text(
-                T(key),
-                "label",
-                primary ? "onAction"
-                    : selected ? "paper"
-                    : "ink"
-            )
-        );
-        button.Content = row;
-        AutomationProperties.SetName(button, T(key));
+        var button = Kit.Button(T(key), action, At("glyph." + glyph).GetString(), 24, iconOnly);
+        Identify(button, id);
+        button.MinHeight = N("size.control");
         return button;
     }
 
     bool restorePlotFocus;
     bool paintingQueued;
-    (bool narrow, string page)? headerStyle;
+    bool headerNarrow;
+    ScrollViewer? inspector;
 
     void Draw()
     {
@@ -611,26 +546,41 @@ internal sealed partial class TableWindow : Window
         if (table.View == null || root.ActualWidth < 1)
             return;
         Header();
-        if (page == "review")
+        var focused = FocusManager.GetFocusedElement(root.XamlRoot)
+            is Button { FocusState: FocusState.Keyboard } b
+            ? AutomationProperties.GetAutomationId(b)
+            : null;
+        resizeSetup = null;
+        var next = page switch
         {
-            viewport.Content = ReviewPage();
-            return;
-        }
-        if (page == "settings")
-        {
-            viewport.Content = Settings();
-            return;
-        }
-        if (page == "series" && table.Contest == null)
-        {
-            var setup = Stack(N("space.l"));
-            setup.Width = Math.Max(220, Math.Min(540, root.ActualWidth - 2 * N("space.xl")));
-            setup.Margin = new(N("space.xl"));
-            setup.HorizontalAlignment = HorizontalAlignment.Center;
-            SeriesPanel(setup);
-            viewport.Content = setup;
-            return;
-        }
+            "review" => ReviewPage(),
+            "settings" => Settings(),
+            "series" when competition.Contest == null => SeriesSetup(),
+            _ => GamePage(),
+        };
+        if (!ReferenceEquals(viewport.Content, next))
+            viewport.Content = next;
+        if (!string.IsNullOrEmpty(focused))
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (ReferenceEquals(viewport.Content, next))
+                    FindBoardButton(next, focused)?.Focus(FocusState.Keyboard);
+            });
+    }
+
+    ScrollViewer Inspector(StackPanel content, double height)
+    {
+        var offset = inspector?.VerticalOffset ?? 0;
+        var side = Scroll(content);
+        side.MaxHeight = Math.Max(300, height);
+        if (offset > 0)
+            side.Loaded += (_, _) => side.ChangeView(null, offset, null, true);
+        inspector = side;
+        return side;
+    }
+
+    FrameworkElement GamePage()
+    {
         var wide = !Narrow;
         double space = N(wide && root.ActualHeight >= 740 ? "space.xl" : "space.m");
         double w = wide
@@ -643,7 +593,7 @@ internal sealed partial class TableWindow : Window
             )
             : Math.Max(
                 220,
-                Math.Min(root.ActualWidth - space * 2 - 16, Math.Max(340, root.ActualHeight - 240))
+                Math.Min(root.ActualWidth - space * 2 - 16, Math.Max(312, root.ActualHeight - 240))
             );
         double iw = wide
             ? Math.Max(240, Math.Min(N("size.inspector"), root.ActualWidth - w - space * 4))
@@ -659,8 +609,8 @@ internal sealed partial class TableWindow : Window
         inspect.Width = iw;
         if (wide)
         {
-            var side = Scroll(inspect);
-            side.MaxHeight = Math.Max(350, root.ActualHeight - N("size.header") - 2 * space);
+            var side = Inspector(inspect, root.ActualHeight - N("size.header") - 2 * space);
+            side.VerticalAlignment = VerticalAlignment.Center;
             pane.Children.Add(side);
         }
         else
@@ -674,12 +624,12 @@ internal sealed partial class TableWindow : Window
         sounded = v.Plies.Length;
         int i = v.Plies.Length;
         var p = v.Positions[i];
-        stage.Children.Add(Seats(v, p, w));
+        var series = table.Contest?.View();
+        stage.Children.Add(Seats(v, p, w, series));
         // A board instance belongs to a single host between renders.
         board = new Board(colors) { Previous = board.Previous };
-        var area = new Grid { Width = w, Height = w };
-        area.Children.Add(board);
-        stage.Children.Add(area);
+        board.Width = board.Height = w;
+        stage.Children.Add(board);
         var hint = table.Hint;
         board.Draw(v.Positions, i, pref, table.CanPlay ? table.Play : null, hint, table.Heat);
         var line = new LineView(v.Positions, v.Plies, v.Result);
@@ -709,18 +659,27 @@ internal sealed partial class TableWindow : Window
         }
         if (page == "play")
         {
-            var tools = Stack(N("space.xs"), true);
+            var tools = new WrapRow { Gap = N("space.s") };
             tools.HorizontalAlignment = HorizontalAlignment.Center;
             var undo = Tool("action.undo", "undo", table.Undo, "undo");
             undo.IsEnabled = v.UndoAt != null;
             tools.Children.Add(undo);
-            var study = Tool("nav.review", "branch", ReviewCurrent, "review");
-            study.IsEnabled = i > 0;
-            tools.Children.Add(study);
-            var advice = Tool("action.hint", "hint", table.HintMode, "hint", false, table.Heat);
-            advice.IsEnabled = table.CanPlay;
-            tools.Children.Add(advice);
-            tools.Children.Add(Tool("action.new", "new", NewGame, "new", true));
+            if (v.Result == null)
+            {
+                var study = Tool("nav.review", "branch", ReviewCurrent, "review");
+                study.IsEnabled = i > 0;
+                tools.Children.Add(study);
+                var advice = Kit.Pick(
+                    T("action.hint"),
+                    table.Heat,
+                    table.HintMode,
+                    N("size.control")
+                );
+                Identify(advice, "hint");
+                advice.IsEnabled = table.CanPlay;
+                tools.Children.Add(advice);
+                tools.Children.Add(Tool("action.new", "new", NewGame, "new"));
+            }
             stage.Children.Add(tools);
             if (
                 (v.Black is not Seat.Human && v.White is not Seat.Human && v.Result == null)
@@ -733,11 +692,7 @@ internal sealed partial class TableWindow : Window
         if (table.StorageError != null)
             inspect.Children.Add(Text(table.StorageError, "label", "regret"));
         if (table.Notice != null && v.Result == null)
-        {
-            var notice = Card(table.Notice);
-            notice.VerticalAlignment = VerticalAlignment.Top;
-            area.Children.Add(notice);
-        }
+            inspect.Children.Add(Text(table.Notice, "heading"));
         if (page == "play" && v.Result != null)
         {
             var over = Stack(N("space.m"));
@@ -746,8 +701,8 @@ internal sealed partial class TableWindow : Window
             over.Children.Add(Button(T("play.over.again"), NewGame, "again"));
             inspect.Children.Add(over);
         }
-        if (page == "series")
-            SeriesPanel(inspect);
+        if (series != null)
+            SeriesPanel(inspect, stage, series);
         if (page == "play")
         {
             if (hint?.Reply.Best is { } best && (pref.Suggest || table.Heat))
@@ -782,15 +737,18 @@ internal sealed partial class TableWindow : Window
                     Text(T("play.opening", ("side", Table.SideName(p.Turn))), "title")
                 );
                 inspect.Children.Add(Text(T("play.opening_rule"), "body", "muted"));
-                var change = Button(T("play.switch"), null, "change-opponent");
                 var side = p.Turn == Side.Black ? Side.White : Side.Black;
-                change.Click += (_, _) =>
-                    Choose(
-                        change,
-                        side == Side.Black ? v.Black : v.White,
-                        x => ChooseSeat(side, x),
-                        side == Side.White && v.Black is Seat.Human
-                    );
+                var opponent = side == Side.Black ? v.Black : v.White;
+                var second = side == Side.White && v.Black is Seat.Human;
+                ListEntry? change = null;
+                change = Kit.ListRow(
+                    Table.Name(opponent, second),
+                    SeatNote(opponent),
+                    Stone(side, 24),
+                    value: Kit.Text(T("play.switch"), Role.Label, "brand"),
+                    open: () => Choose(change!.Command!, opponent, x => ChooseSeat(side, x), second)
+                );
+                Identify(change.Command!, "change-opponent");
                 inspect.Children.Add(change);
             }
             if (pref.Details && hint != null)
@@ -808,11 +766,11 @@ internal sealed partial class TableWindow : Window
         }
         if (page == "play" && i > 0)
         {
-            if (v.Plies.Any(x => x.Value != null) || v.Result?.BlackDiscs != null)
+            if (v.Plies.Count(x => x.Value != null) > 1 || v.Result?.BlackDiscs != null)
                 Chart(inspect, line, i, iw, n => ReviewCurrent(n));
             Moves(inspect, v, i);
         }
-        viewport.Content = pane;
+        return pane;
     }
 
     static ScrollViewer Scroll(UIElement e) =>
@@ -822,20 +780,6 @@ internal sealed partial class TableWindow : Window
             HorizontalScrollMode = ScrollMode.Disabled,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-        };
-
-    Border Card(object content) =>
-        new()
-        {
-            Child = content is UIElement u ? u : Text(content.ToString()!, "heading"),
-            CornerRadius = new(N("radius.card")),
-            Padding = new(N("space.l")),
-            Margin = new(N("space.l")),
-            Background = Ink("surfaceRaised"),
-            HorizontalAlignment = HorizontalAlignment.Center,
-            VerticalAlignment = VerticalAlignment.Center,
-            BorderBrush = Ink("line"),
-            BorderThickness = new(1),
         };
 
     Microsoft.UI.Xaml.Shapes.Ellipse Stone(Side side, double size = 12) =>
@@ -861,7 +805,7 @@ internal sealed partial class TableWindow : Window
         );
     }
 
-    Grid Seats(GameView v, PositionView p, double width)
+    Grid Seats(GameView v, PositionView p, double width, SeriesView? series)
     {
         bool compact = width < 465;
         var row = new Grid();
@@ -874,7 +818,6 @@ internal sealed partial class TableWindow : Window
             }
         )
             row.ColumnDefinitions.Add(new() { Width = column });
-        var series = table.Contest?.View();
         var firstBlack =
             series == null
             || series.Games[(int)(series.Current ?? (uint)(series.Games.Length - 1))].ABlack;
@@ -887,40 +830,30 @@ internal sealed partial class TableWindow : Window
             var name = Table.Name(seat, second);
             var labels = Stack(1);
             labels.VerticalAlignment = VerticalAlignment.Center;
-            var btn = Button(
-                name + (page == "play" ? " ⌄" : ""),
-                null,
-                black ? "black-seat" : "white-seat"
-            );
-            Flat(btn);
-            btn.Padding = new(0);
-            btn.MinHeight = 0;
-            btn.FontSize = N(compact ? "type.label.size" : "type.body.size");
-            btn.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-            btn.HorizontalAlignment = black ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            var alignment = black ? HorizontalAlignment.Left : HorizontalAlignment.Right;
+            var title = Text(name, compact ? "label" : "body");
+            title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+            title.HorizontalAlignment = alignment;
             if (page == "play")
             {
-                btn.Click += (_, _) => Choose(btn, seat, x => ChooseSeat(side, x), second);
-                labels.Children.Add(btn);
+                var caption = Kit.Line(2, title, Kit.Icon("M3.5,6 L8,10.5 L12.5,6", 14, "muted"));
+                caption.HorizontalAlignment = alignment;
+                labels.Children.Add(caption);
             }
             else
-            {
-                var title = Text(name, "label");
-                title.HorizontalAlignment = btn.HorizontalAlignment;
                 labels.Children.Add(title);
-            }
-            var status = Text(
-                active
-                    ? (
-                        seat is Seat.Human && !second
-                            ? T("play.turn.yours")
-                            : T("play.turn.side", ("side", Table.SideName(side)))
-                    )
-                    : T(black ? "seat.plays_black" : "seat.plays_white"),
-                "caption",
-                active ? "action" : "muted"
-            );
-            status.HorizontalAlignment = btn.HorizontalAlignment;
+            var color = T(black ? "seat.plays_black" : "seat.plays_white");
+            var turn = seat switch
+            {
+                _ when !active => color,
+                Seat.Human when series == null && v.Plies.Length == 0 && table.Hint == null =>
+                    color,
+                Seat.Human when second => T("play.turn.side", ("side", Table.SideName(side))),
+                Seat.Human => T("play.turn.yours"),
+                _ => T(table.Paused ? "action.pause" : "seat.thinking"),
+            };
+            var status = Text(turn, "caption", active ? "brand" : "muted");
+            status.HorizontalAlignment = alignment;
             labels.Children.Add(status);
             var count = Text(
                 (black ? p.BlackCount : p.WhiteCount).ToString(),
@@ -934,7 +867,7 @@ internal sealed partial class TableWindow : Window
                 Height = d + 6,
                 CornerRadius = new(d),
                 BorderThickness = new(active ? 1.7 : 0),
-                BorderBrush = Ink("action"),
+                BorderBrush = Ink("brand"),
                 Child = Stone(side, d),
                 VerticalAlignment = VerticalAlignment.Center,
             };
@@ -955,8 +888,27 @@ internal sealed partial class TableWindow : Window
                 stripe.Children.Add(labels);
                 stripe.Children.Add(disc);
             }
-            Grid.SetColumn(stripe, black ? 0 : 2);
-            row.Children.Add(stripe);
+            FrameworkElement player = stripe;
+            if (page == "play")
+            {
+                var seatButton = new Tap(ClearBrush(), Ink("surface"))
+                {
+                    Content = stripe,
+                    MinHeight = N("size.target"),
+                    CornerRadius = new(N("radius.control")),
+                    HorizontalAlignment = alignment,
+                };
+                Identify(seatButton, black ? "black-seat" : "white-seat");
+                AutomationProperties.SetName(
+                    seatButton,
+                    $"{Table.SideName(side)} · {name} · {count.Text} · {status.Text}"
+                );
+                seatButton.Click += (_, _) =>
+                    Choose(seatButton, seat, x => ChooseSeat(side, x), second);
+                player = seatButton;
+            }
+            Grid.SetColumn(player, black ? 0 : 2);
+            row.Children.Add(player);
         }
         if (width < 380)
             return row;
@@ -1080,7 +1032,7 @@ internal sealed partial class TableWindow : Window
             {
                 Width = d,
                 Height = d,
-                Fill = Ink(index == n ? "action" : "ink"),
+                Fill = Ink(index == n ? "brand" : "ink"),
                 IsHitTestVisible = false,
             };
             Canvas.SetLeft(mark, X(n) - d * .5);
@@ -1171,15 +1123,18 @@ internal sealed partial class TableWindow : Window
             int n = j + 1;
             bool current = n == index;
             string name = Table.Square(v.Plies[j].Mv);
-            var b = Button(name, () => ReviewCurrent(n - 1), "move-" + n);
-            Flat(b);
+            var b = new Tap(
+                current ? colors.Brush("board.disc.black.mid") : ClearBrush(),
+                current ? null : Ink("surfaceSunken")
+            );
+            Identify(b, "move-" + n);
+            b.Click += (_, _) => ReviewCurrent(n - 1);
             b.Padding = new(4, 1, 4, 1);
             b.MinHeight = 28;
             b.CornerRadius = new(N("radius.tile"));
             b.HorizontalAlignment = HorizontalAlignment.Stretch;
             if (current)
             {
-                b.Background = new SolidColorBrush(ColorOf("board.disc.black.mid"));
                 b.BorderBrush = Ink("faint");
                 b.BorderThickness = new(1);
             }

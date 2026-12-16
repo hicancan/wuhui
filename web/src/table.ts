@@ -48,8 +48,8 @@ class Search {
 
   private async start() {
     if (!this.worker) {
-      this.worker = new WorkerBridge();
-      this.ready = this.worker.call('init');
+      this.worker = new WorkerBridge(() => this.stop(true));
+      this.ready = this.worker.init();
     }
     const worker = this.worker;
     try {
@@ -89,12 +89,18 @@ class Search {
   }
 }
 export class Table {
-  readonly game = new WorkerBridge();
+  readonly game = new WorkerBridge(() => {
+    // This worker owns the referee. No outstanding turn can survive its loss.
+    this.stop(false);
+    this.set({ error: 'app.unavailable', paused: true, locked: false });
+  });
 
   async probe(url: string, signal: AbortSignal) {
     const address = new URL(url);
     if (!/^wss?:$/.test(address.protocol) || address.username || address.password || address.hash)
       throw new Error('invalid engine address');
+    await this.ready;
+    if (!this.state.view || signal.aborted) throw new Error('engine unavailable');
     const answer = await exchange(url, await this.game.call('ping'), signal, 3500);
     return this.game.call('accepts_pong', answer);
   }
@@ -115,7 +121,7 @@ export class Table {
     this.ready = this.init().catch(() => this.set({ error: 'app.unavailable' }));
   }
   private async init() {
-    let view = await this.game.call('init');
+    let view = await this.game.init();
     if (this.competition) {
       this.set({ view, setup: await this.game.call('series_options') });
       return;
@@ -243,7 +249,7 @@ export class Table {
   practice() {
     return this.edit(() => this.game.call('practice'), true);
   }
-  configure(change: Partial<SeriesPlan>) {
+  configure(change: Partial<Omit<SeriesPlan, 'first'>>) {
     const { setup, series, locked } = this.state;
     if (!setup || series || locked) return;
     this.set({ setup: { ...setup, plan: { ...setup.plan, ...change } } });

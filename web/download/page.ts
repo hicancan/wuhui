@@ -11,6 +11,7 @@ const source = `${name}-source.zip`;
 const packages = {
   android: `android/${name}.apk`,
   windows: `windows/${product.id}-win-Setup.exe`,
+  portable: `windows/${product.id}-win-Portable.zip`,
   source: `source/${source}`,
 };
 
@@ -63,9 +64,12 @@ function cards(esc: (s: string) => string) {
           : s('.meta')
               .replace('{version}', product.version)
               .replace('，{size}', size ? '，' + size : '');
+      const portable = key === 'windows'
+        ? `<a class="button plain" href="${esc(downloads.portable)}">${esc(words['download.portable'])}</a>`
+        : '';
       return `<article><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="${tokens.glyph[key]}"/></svg>
       <h2>${esc(s())}</h2><p>${esc(s('.note'))}</p><small>${esc(meta)}</small>
-      <a class="button${key === 'web' ? ' primary' : ''}" href="${esc(href)}">${esc(s('.action'))}</a></article>`;
+      <div class="links"><a class="button${key === 'web' ? ' primary' : ''}" href="${esc(href)}">${esc(s('.action'))}</a>${portable}</div></article>`;
     })
     .join('\n');
 }
@@ -74,5 +78,5 @@ export const downloadContent = (esc: (s: string) => string) => ({
   board: illustration(),
   platforms: cards(esc),
   sourceUrl: esc(downloads.source),
-  sourceFile: esc([source, packageSize('source')].filter(Boolean).join(' · ')),
+  sourceLabel: esc([words['download.source'], packageSize('source')].filter(Boolean).join(' · ')),
 });

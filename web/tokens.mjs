@@ -1,29 +1,26 @@
 import { readFileSync, writeFileSync } from 'node:fs';
+import { dimensions, properties, theme } from '@hicancan/linen-ui/theme';
 const t = JSON.parse(readFileSync(new URL('../design/tokens.json', import.meta.url)));
-const kebab = (k) => k.replace(/[A-Z]/g, (s) => '-' + s.toLowerCase());
-const vars = (entries) =>
-  Object.entries(entries)
-    .map(([k, v]) => '  --' + kebab(k) + ': ' + v + ';')
-    .join('\n');
-const units = (o, prefix, unit) =>
-  Object.fromEntries(Object.entries(o).map(([k, v]) => [prefix + k, v + unit]));
+const disc = (side, prefix) =>
+  Object.fromEntries(Object.entries(t.board.disc[side]).map(([k, v]) => [prefix + k, v]));
 const palette = (theme) => {
   const { edge, shadow, ...board } = t.board[theme];
   return { ...t.color[theme], ...board, feltEdge: edge, boardShadow: shadow.join(',') };
 };
 const common = {
-  ...units(t.size, 'size-', 'px'),
-  ...units(t.radius, 'r-', 'px'),
-  ...units(t.space, 's-', 'px'),
-  ...units(
-    Object.fromEntries(
-      Object.entries(t.motion).filter(([, v]) => typeof v === 'number' && Number.isInteger(v)),
-    ),
-    'm-',
-    'ms',
+  ...dimensions(
+    theme({
+      size: t.size,
+      radius: t.radius,
+      space: t.space,
+      motion: Object.fromEntries(Object.entries(t.motion).filter(([, v]) => Number.isInteger(v))),
+      type: Object.fromEntries(
+        Object.entries(t.type).map(([k, { size, line, weight }]) => [k, { size, line, weight }]),
+      ),
+    }),
   ),
-  ...units(t.board.disc.black, 'disc-b-', ''),
-  ...units(t.board.disc.white, 'disc-w-', ''),
+  ...disc('black', 'disc-b-'),
+  ...disc('white', 'disc-w-'),
   legalSize: t.board.marks.legal.diameter,
   legalOpacity: t.board.marks.legal.opacity,
   recSize: t.board.marks.recommended.diameter,
@@ -59,7 +56,7 @@ for (const [k, v] of Object.entries(t.type)) {
 for (const [k, v] of Object.entries(t.motion.curve))
   if (Array.isArray(v)) common['ease-' + k] = 'cubic-bezier(' + v.join(',') + ')';
 const section = (selector, theme, o) =>
-  selector + ' {\n  color-scheme: ' + theme + ';\n' + vars(o) + '\n}\n';
+  selector + ' {\n  color-scheme: ' + theme + ';\n' + properties(o) + '\n}\n';
 writeFileSync(
   new URL('./src/tokens.css', import.meta.url),
   section(':root', 'light', { ...common, ...palette('light') }) +

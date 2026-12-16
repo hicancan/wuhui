@@ -29,6 +29,8 @@ public sealed partial class App : Application
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
+        Linen.UI.Paint.Configure(Design.At("color"));
+        Resources.MergedDictionaries.Add(Linen.UI.LinenTheme.Build());
         window = new TableWindow();
         window.Activate();
         Installation.Updates?.Keep(window.DispatcherQueue);

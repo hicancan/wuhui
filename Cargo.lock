@@ -1425,7 +1425,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wuhui"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "rand 0.8.8",
  "serde",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "wuhui-app"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1445,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "wuhui-cli"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "clap",
  "futures-util",
@@ -1461,7 +1461,7 @@ dependencies = [
 
 [[package]]
 name = "wuhui-protocol"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "wuhui-py"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "numpy",
  "pyo3",
@@ -1479,7 +1479,7 @@ dependencies = [
 
 [[package]]
 name = "wuhui-wasm"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "serde",
  "serde_json",

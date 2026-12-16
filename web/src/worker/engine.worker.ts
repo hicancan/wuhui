@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import init, { Wuhui } from '../wasm-pkg/wuhui_wasm';
+import { initSync, Wuhui } from '../wasm-pkg/wuhui_wasm';
 import type { Commands } from '../types';
 
 let wuhui: Wuhui;
@@ -9,8 +9,8 @@ type Handlers = {
 };
 
 const handlers: Handlers = {
-  init: async () => {
-    await init();
+  init: (module) => {
+    initSync({ module });
     wuhui = new Wuhui();
     return JSON.parse(wuhui.view());
   },

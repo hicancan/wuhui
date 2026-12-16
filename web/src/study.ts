@@ -39,6 +39,10 @@ export class Study {
       this.set({ error: 'storage.failed' });
     }
   }
+  get hasGame() {
+    const view = this.play.read().view;
+    return !!(view?.plies.length || view?.result);
+  }
   async enter() {
     this.active = true;
     const id = this.generation;
@@ -47,7 +51,7 @@ export class Study {
     if (!this.active || id !== this.generation || this.state.opening) return;
     if (this.state.view) this.audit();
     else if (this.state.shelf.length) await this.open(this.state.shelf[0]);
-    else await this.current();
+    else if (this.hasGame) await this.current();
   }
   leave() {
     this.active = false;

@@ -1,3 +1,4 @@
+using Linen.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -62,69 +63,111 @@ internal sealed partial class TableWindow
 
     void Place(byte mv) => notebook.Act(new StudyAction.Place(mv));
 
-    UIElement ReviewPage()
+    readonly StackPanel reviewSheet = Stack(N("space.l"));
+    (uint count, uint index, bool narrow, string? error)? reviewScope;
+    StackPanel reviewStage = null!,
+        reviewDetails = null!;
+
+    PageHeader ReviewHeader(uint count, uint index)
+    {
+        var toolbar = new WrapRow { Gap = N("space.s") };
+        toolbar.Children.Add(Tool("review.library", "branch", () => _ = Shelf(), "library"));
+        toolbar.Children.Add(Tool("action.import", "import", () => _ = FileIn(), "import"));
+        if (count > 0)
+            toolbar.Children.Add(
+                Tool("action.export", "export", () => _ = FileOut(notebook.Export), "export")
+            );
+        UIElement? games = null;
+        if (count > 1)
+        {
+            void SelectGame(uint n)
+            {
+                if (index == n)
+                    return;
+                notebook.Act(new StudyAction.Select(n));
+                Top();
+            }
+            var prev = Tool(
+                "review.prev_game",
+                "prev",
+                () => SelectGame(index - 1),
+                "prev-game",
+                true
+            );
+            var next = Tool(
+                "review.next_game",
+                "next",
+                () => SelectGame(index + 1),
+                "next-game",
+                true
+            );
+            prev.IsEnabled = index > 0;
+            next.IsEnabled = index + 1 < count;
+            ToolTipService.SetToolTip(prev, T("review.prev_game"));
+            ToolTipService.SetToolTip(next, T("review.next_game"));
+            var chapters = Enumerable
+                .Range(0, (int)count)
+                .Select(i => new Option(i.ToString(), T("review.game", ("n", i + 1))))
+                .ToArray();
+            var picker = Kit.TextPicker(
+                T("review.choose"),
+                chapters,
+                index.ToString(),
+                key => SelectGame(uint.Parse(key)),
+                search: count > 8 ? (T("action.search"), T("search.empty")) : null
+            );
+            Identify(picker, "select-game");
+            games = Kit.Line(N("space.s"), prev, picker, next);
+        }
+        return new PageHeader(T("nav.review"), scope: games, actions: toolbar);
+    }
+
+    FrameworkElement ReviewPage()
     {
         var v = notebook.View;
         double gap = N(Narrow ? "space.m" : "space.xl");
         double width = Math.Max(240, Math.Min(1110, root.ActualWidth - gap * 2 - 16));
-        var all = Stack(N("space.l"));
+        var all = reviewSheet;
         all.Width = width;
         all.Margin = new(gap);
         all.HorizontalAlignment = HorizontalAlignment.Center;
-        var toolbar = Stack(N("space.xs"), true);
-        toolbar.Children.Add(Button(T("review.library"), () => _ = Shelf(), "library"));
-        toolbar.Children.Add(Tool("action.import", "import", () => _ = FileIn(), "import"));
-        if (v != null)
-            toolbar.Children.Add(
-                Tool("action.export", "export", () => _ = FileOut(notebook.Export), "export")
+        // Keep the chapter picker and the scroll host alive while the audit advances.
+        // A new result changes their contents, never the reader's place in the list.
+        var scope = (count: v?.Count ?? 0, index: v?.Index ?? 0, Narrow, notebook.Error);
+        if (scope != reviewScope || (!Narrow && inspector == null))
+        {
+            all.Children.Clear();
+            all.Children.Add(ReviewHeader(scope.count, scope.index));
+            if (notebook.Error != null)
+                all.Children.Add(Text(notebook.Error, "label", "regret"));
+            if (v == null)
+            {
+                all.Children.Add(Text(T("review.empty")));
+                reviewScope = null;
+                return all;
+            }
+            var columns = Stack(gap, !Narrow);
+            all.Children.Add(columns);
+            reviewStage = Stack(N("space.s"));
+            reviewDetails = Stack(N("space.m"));
+            columns.Children.Add(reviewStage);
+            columns.Children.Add(
+                Narrow ? reviewDetails : Inspector(reviewDetails, root.ActualHeight - 165)
             );
-        all.Children.Add(toolbar);
-        if (notebook.Error != null)
-            all.Children.Add(Text(notebook.Error, "label", "regret"));
+            reviewScope = scope;
+        }
         if (v == null)
-        {
-            all.Children.Add(Text(T("review.empty")));
             return all;
-        }
-        if (v.Count > 1)
-        {
-            var select = new ComboBox
-            {
-                ItemsSource = Enumerable
-                    .Range(1, (int)v.Count)
-                    .Select(n => T("review.game", ("n", n)))
-                    .ToArray(),
-                SelectedIndex = (int)v.Index,
-            };
-            AutomationProperties.SetName(select, T("review.choose"));
-            Identify(select, "select-game");
-            select.SelectionChanged += (_, _) =>
-            {
-                if (select.SelectedIndex >= 0 && select.SelectedIndex != v.Index)
-                {
-                    notebook.Act(new StudyAction.Select((uint)select.SelectedIndex));
-                    Top();
-                }
-            };
-            (Narrow ? all : toolbar).Children.Add(select);
-        }
-        var columns = Stack(gap, !Narrow);
-        all.Children.Add(columns);
-        var stage = Stack(N("space.s"));
+        var stage = reviewStage;
+        var details = reviewDetails;
+        stage.Children.Clear();
+        details.Children.Clear();
         stage.Width = Narrow
             ? width
             : Math.Min((width - gap) * .57, Math.Max(300, root.ActualHeight - 251));
-        var details = Stack(N("space.m"));
         details.Width = Narrow ? width : width - gap - stage.Width;
-        columns.Children.Add(stage);
-        if (Narrow)
-            columns.Children.Add(details);
-        else
-        {
-            var scroll = Scroll(details);
-            scroll.MaxHeight = Math.Max(315, root.ActualHeight - 165);
-            columns.Children.Add(scroll);
-        }
+        if (!Narrow)
+            inspector!.MaxHeight = Math.Max(300, root.ActualHeight - 165);
         var g = v.Original;
         int i = (int)v.At;
         var draft = v.Draft;
@@ -133,7 +176,7 @@ internal sealed partial class TableWindow
         var p = line.Positions[index];
         var decision = v.Rows.FirstOrDefault(r => r.Ply == v.At);
         bool hide = notebook.Concealed;
-        var at = Stack(N("space.s"), true);
+        var at = new WrapRow { Gap = N("space.s") };
         int last = draft == null ? -1 : Array.FindLastIndex(draft.Plies, x => x.Mv != 64);
         string name =
             draft != null
@@ -224,7 +267,7 @@ internal sealed partial class TableWindow
                         true
                     )
                 );
-            var navigate = Stack(N("space.s"), true);
+            var navigate = new WrapRow { Gap = N("space.s") };
             navigate.Children.Add(
                 Button(
                     i < g.Plies.Length ? T("review.back", ("n", i + 1)) : T("review.return"),
@@ -274,10 +317,10 @@ internal sealed partial class TableWindow
                 }
             )
             {
-                var btn = Button("", () => Seek(step), "step-" + key);
+                var btn = Tool("action." + key, key, () => Seek(step), "step-" + key, true);
                 btn.IsEnabled = step >= 0 && step <= g.Plies.Length && step != i;
-                btn.Content = Glyph(key, Ink(btn.IsEnabled ? "ink" : "faint"));
-                AutomationProperties.SetName(btn, T("action." + key));
+                btn.MinWidth = N("size.target");
+                ToolTipService.SetToolTip(btn, T("action." + key));
                 controls.Children.Add(btn);
             }
             stage.Children.Add(controls);
@@ -317,7 +360,7 @@ internal sealed partial class TableWindow
                             ("move", best)
                         );
                 details.Children.Add(Text(first + description));
-                var actions = Stack(N("space.s"), true);
+                var actions = new WrapRow { Gap = N("space.s") };
                 actions.Children.Add(
                     Button(
                         T("review.try_move", ("move", best)),
@@ -385,7 +428,7 @@ internal sealed partial class TableWindow
             );
         if (p.Legal.Length > 0)
         {
-            var row = Stack(N("space.s"), true);
+            var row = new WrapRow { Gap = N("space.s") };
             row.Children.Add(
                 decision?.Best == null
                     ? Button(T("review.try"), () => notebook.Act(new StudyAction.Begin()), "trial")
@@ -397,35 +440,29 @@ internal sealed partial class TableWindow
         if (v.Saved.Length > 0)
         {
             details.Children.Add(Text(T("review.saved"), "heading"));
+            var saved = Stack();
             for (int j = 0; j < v.Saved.Length; j++)
             {
                 uint idx = (uint)j;
                 var variation = v.Saved[j];
-                var row = Stack(N("space.s"), true);
-                var caption =
-                    T("review.before", ("n", variation.At + 1))
-                    + "   "
-                    + string.Join("  ", variation.Moves.Select(Table.Square));
-                var open = Button(
-                    caption,
-                    () =>
+                var remove = Kit.TextAction(T("action.remove"), () =>
+                    notebook.Act(new StudyAction.Remove(idx))
+                );
+                Identify(remove, "remove-" + j);
+                var entry = Kit.ListRow(
+                    T("review.before", ("n", variation.At + 1)),
+                    string.Join("  ", variation.Moves.Select(Table.Square)),
+                    trailing: remove,
+                    open: () =>
                     {
                         notebook.Act(new StudyAction.Revisit(idx));
                         Top();
-                    },
-                    "saved-" + j
+                    }
                 );
-                open.MaxWidth = details.Width - 90;
-                row.Children.Add(open);
-                row.Children.Add(
-                    Button(
-                        T("action.remove"),
-                        () => notebook.Act(new StudyAction.Remove(idx)),
-                        "remove-" + j
-                    )
-                );
-                details.Children.Add(row);
+                Identify(entry.Command!, "saved-" + j);
+                saved.Children.Add(entry);
             }
+            details.Children.Add(saved);
         }
         Decisions(details, v);
         return all;
@@ -504,33 +541,28 @@ internal sealed partial class TableWindow
                 "decisions"
             )
         );
-        var rows = Stack(N("space.xs"));
+        var rows = Stack();
         var displayed = allChoices ? v.Rows.OrderBy(a => a.Ply) : v.Rows.Where(a => a.Regret > 0);
         foreach (var a in displayed)
         {
             var name = T("review.position", ("n", a.Ply + 1), ("move", Table.Square(a.Played)));
-            var item = Button(name, () => Seek((int)a.Ply), "decision-" + a.Ply);
-            var content = Stack(3);
-            var move = Stack(N("space.s"), true);
-            move.Children.Add(Stone(a.Side, 14));
-            move.Children.Add(Text(name, "label"));
-            if (a.Best is byte recommendation && recommendation != a.Played)
-                move.Children.Add(
-                    Text(
-                        T(
-                            a.BestProved && a.Loss.Lower > 0 ? "review.better" : "play.suggest",
-                            ("move", Table.Square(recommendation))
-                        ),
-                        "caption",
-                        "muted"
+            string? alternative =
+                a.Best is byte recommendation && recommendation != a.Played
+                    ? T(
+                        a.BestProved && a.Loss.Lower > 0 ? "review.better" : "play.suggest",
+                        ("move", Table.Square(recommendation))
                     )
-                );
-            content.Children.Add(move);
-            content.Children.Add(Text(Lost(a), "label", a.Regret > 0 ? "regret" : "muted"));
-            item.Content = content;
-            item.HorizontalAlignment = HorizontalAlignment.Stretch;
-            item.HorizontalContentAlignment = HorizontalAlignment.Left;
-            AutomationProperties.SetName(item, name + "  " + Lost(a));
+                    : null;
+            var item = Kit.ListRow(
+                name,
+                alternative,
+                Stone(a.Side, 14),
+                value: Kit.Text(Lost(a), Role.Label, a.Regret > 0 ? "regret" : "muted"),
+                open: () => Seek((int)a.Ply)
+            );
+            Identify(item.Command!, "decision-" + a.Ply);
+            if (a.Ply == v.At)
+                item.Command!.Ground(Ink("surface"));
             rows.Children.Add(item);
         }
         if (rows.Children.Count == 0)
@@ -550,6 +582,7 @@ internal sealed partial class TableWindow
         var dialog = new ContentDialog
         {
             XamlRoot = root.XamlRoot,
+            RequestedTheme = root.ActualTheme,
             Title = T("review.library"),
             Content = Scroll(content),
             CloseButtonText = T("action.cancel"),
@@ -565,13 +598,11 @@ internal sealed partial class TableWindow
                 "current"
             )
         );
-        var text = new TextBox
-        {
-            Header = T("review.diagram"),
-            PlaceholderText = T("review.paste"),
-            TextWrapping = TextWrapping.Wrap,
-            Description = T("review.format"),
-        };
+        var text = Kit.Field("", T("review.paste"), T("review.diagram"));
+        text.Header = T("review.diagram");
+        text.TextWrapping = TextWrapping.Wrap;
+        text.Description = T("review.format");
+        text.TextChanging += (_, _) => text.Description = T("review.format");
         Identify(text, "diagram");
         content.Children.Add(text);
         content.Children.Add(
@@ -590,58 +621,65 @@ internal sealed partial class TableWindow
                         text.Description = T("review.file_failed");
                     }
                 },
-                "open-diagram"
+                "open-diagram",
+                true
             )
         );
         try
         {
+            var books = Stack();
+            content.Children.Add(books);
             foreach (var file in Library.Books())
             {
-                var row = Stack(N("space.s"), true);
                 var name = file.LastWriteTime.ToString("yyyy-MM-dd    HH:mm:ss");
-                var open = Button(
-                    name,
-                    () =>
-                    {
-                        dialog.Hide();
-                        notebook.Open(file.FullName);
-                        Top();
-                    },
-                    "book-" + content.Children.Count,
-                    file.FullName == notebook.FileName
-                );
-                row.Children.Add(open);
-                if (file.FullName != notebook.FileName)
+                var row = Stack(N("space.s"));
+                var active = file.FullName == notebook.FileName;
+                var id = "book-" + (books.Children.Count + 3);
+                void ConfirmRemoval()
                 {
-                    var remove = Button(T("action.remove"));
-                    remove.Click += (_, _) =>
-                    {
-                        row.Children.Clear();
-                        row.Orientation = Orientation.Vertical;
-                        row.Children.Add(Text(T("review.confirm_remove", ("title", name))));
-                        row.Children.Add(Button(T("action.remove"), () =>
+                    row.Children.Clear();
+                    row.Children.Add(Text(T("review.confirm_remove", ("title", name))));
+                    var remove = Kit.Action(
+                        T("action.remove"),
+                        () =>
+                        {
+                            try
                             {
-                                try
-                                {
-                                    file.Delete();
-                                    content.Children.Remove(row);
-                                }
-                                catch (IOException)
-                                {
-                                    ShowFailure("file.failed");
-                                }
-                            }));
-                        row.Children.Add(Button(T("action.cancel"), () =>
+                                file.Delete();
+                                books.Children.Remove(row);
+                            }
+                            catch (Exception e)
+                                when (e is IOException or UnauthorizedAccessException)
                             {
-                                row.Children.Clear();
-                                row.Orientation = Orientation.Horizontal;
-                                row.Children.Add(open);
-                                row.Children.Add(remove);
-                            }));
-                    };
-                    row.Children.Add(remove);
+                                row.Children.Add(Text(T("file.failed"), "label", "regret"));
+                            }
+                        },
+                        colour: "regret"
+                    );
+                    row.Children.Add(Kit.Picks(Button(T("action.cancel"), ShowBook), remove));
                 }
-                content.Children.Add(row);
+                void ShowBook()
+                {
+                    row.Children.Clear();
+                    var entry = Kit.ListRow(
+                        name,
+                        trailing: active
+                            ? null
+                            : Kit.TextAction(T("action.remove"), ConfirmRemoval),
+                        value: active ? Kit.Text("✓", Role.Body, "brand", true) : null,
+                        open: () =>
+                        {
+                            dialog.Hide();
+                            if (!active)
+                                notebook.Open(file.FullName);
+                            Top();
+                        }
+                    );
+                    Identify(entry.Command!, id);
+                    row.Children.Add(entry);
+                }
+                ShowBook();
+                books.Children.Add(row);
             }
         }
         catch (Exception)

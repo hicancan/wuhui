@@ -26,21 +26,23 @@
     {{definitions}}
     <header>
       <a class="brand" href="/" aria-label="{{title}}">{{mark}}<span>{{app.latin}}</span></a>
-      <a class="button plain" href="/">{{download.play_web}}</a>
+      <a class="button plain" href="{{sourceUrl}}">{{sourceLabel}}</a>
     </header>
     <main>
       <section class="hero" aria-labelledby="identity">
-        <h1 id="identity"><span class="sr">{{download.title}}</span>{{mark}}</h1>
-        <p class="subtitle">{{download.subtitle}}</p>
-        <p class="lead">{{download.lead}}</p>
-        <div class="actions">
-          <a class="button primary" href="/">{{download.play_web}}</a>
-          <a class="button" href="#clients">{{download.get_apps}}</a>
+        <div class="intro">
+          <h1 id="identity"><span class="sr">{{download.title}}</span>{{mark}}</h1>
+          <p class="subtitle">{{download.subtitle}}</p>
+          <p class="lead">{{download.lead}}</p>
+          <div class="actions">
+            <a class="button primary" href="/">{{download.play_web}}</a>
+            <a class="button" href="#clients">{{download.get_apps}}</a>
+          </div>
         </div>
         <div class="table" aria-hidden="true">{{board}}</div>
       </section>
       <section class="clients" id="clients" aria-label="{{download.get_apps}}">{{platforms}}</section>
     </main>
-    <footer><span>{{footer}}</span><a href="{{sourceUrl}}">{{sourceFile}}</a></footer>
+    <footer><span>{{footer}}</span><a href="/protocol/">{{settings.integration}}</a></footer>
   </body>
 </html>

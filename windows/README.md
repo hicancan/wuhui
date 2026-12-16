@@ -4,9 +4,10 @@
 
 ## 构建
 
-准备 Visual Studio 2022 的 x64 C++ 开发工具、.NET 10 SDK、Rust MSVC、`uniffi-bindgen-cs` 和 Velopack 的 `vpk`。用 PowerShell 7 从仓库根目录执行，输出目录使用空目录。
+准备 Visual Studio 2022 的 x64 C++ 开发工具、.NET 10 SDK、Rust MSVC、Node.js、`uniffi-bindgen-cs` 和 Velopack 的 `vpk`。用 PowerShell 7 从仓库根目录执行，输出目录使用空目录。三端共用根目录锁定的 Linen UI，Windows 直接导入其中的 WinUI 源码、控件模板和设计值。
 
 ```powershell
+npm ci
 & ./windows/kernel.ps1
 $publish = Join-Path $PWD 'windows/bin/publish'
 $release = Join-Path $PWD 'windows/bin/release'

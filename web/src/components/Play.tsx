@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Button, Heading } from '@hicancan/linen-ui';
 import { Board } from './Board';
 import './Play.css';
 import { ScoreGraph, Moves } from './ScoreGraph';
@@ -26,14 +27,9 @@ export function Play({
     r = g.result,
     both = g.white.kind !== 'human' && g.black.kind !== 'human';
   const human = s.canPlay && !r;
-  const lens = heat || prefs.suggestion ? s.hint : null;
-  const black =
-    r?.black_discs != null
-      ? r.black_discs * 100
-      : lens?.reply.value != null
-        ? pov(p, lens.reply.value)
-        : null;
-  const exact = r?.black_discs != null || !!lens?.reply.exact;
+  const lens = human && (heat || prefs.suggestion) ? s.hint : null;
+  const black = lens?.reply.value != null ? pov(p, lens.reply.value) : null;
+  const exact = !!lens?.reply.exact;
   const best = lens?.reply.best;
   const suggestion = p.legal.find((m) => m.mv === best);
   const label = (side: Side) => name(g[side], side === 'white' && g.black.kind === 'human');
@@ -41,12 +37,24 @@ export function Play({
     if (s.canPlay && (heat || prefs.suggestion)) void table.lens(heat);
   }, [p.position, table, heat, prefs.suggestion, s.canPlay, g.white.kind, g.black.kind]);
   const graph = { view: g, at: n, hover, onHover: setHover, jump: review };
+  const start = () => {
+    setHeat(false);
+    setHover(null);
+    void table.newGame();
+  };
+  const undo = (
+    <Button variant="text" disabled={g.undo_at == null || s.locked} onClick={() => void table.undo()}>
+      <Icon n="undo" />
+      {t('action.undo')}
+    </Button>
+  );
   const seat = (side: Side) => (
     <button
       className={'seat ' + side[0] + (p.turn === side && !r ? ' is-turn' : '')}
       data-seat={side}
       disabled={s.locked}
       aria-haspopup="dialog"
+      aria-describedby={'count-' + side}
       aria-label={t('seat.plays_' + side) + ' · ' + label(side)}
       onClick={() => choose(side)}
     >
@@ -67,13 +75,15 @@ export function Play({
             : t('seat.plays_' + side)}
         </span>
       </span>
-      <b className="seat-count">{side === 'black' ? p.black_count : p.white_count}</b>
+      <b className="seat-count" id={'count-' + side}>
+        {side === 'black' ? p.black_count : p.white_count}
+      </b>
     </button>
   );
   return (
     <main className="play">
       <section className="stage">
-        <div className="seats">
+        <div className="seats" aria-live="polite">
           {seat('black')}
           <div className="seat-mid">
             <b>{t('play.move_number', { n: n + (r ? 0 : 1) })}</b>
@@ -96,90 +106,71 @@ export function Play({
               })}
             </div>
           )}
-          {r && (
-            <div className="result glass">
-              <h2>{resultText(g)}</h2>
-              {r.black_discs != null && (
-                <p>
-                  {t(
-                    r.black_discs === p.black_count - p.white_count
-                      ? 'series.margin'
-                      : 'play.over.margin_with_empty',
-                    { discs: Math.abs(r.black_discs) },
-                  )}
-                </p>
-              )}
-              <div className="row">
-                <button className="btn" onClick={() => review()}>
-                  {t('play.over.review')}
-                </button>
-                <button className="btn primary" onClick={() => table.newGame()}>
-                  {t('play.over.again')}
-                </button>
-              </div>
-            </div>
-          )}
         </Board>
         <div className="under">
-          {black !== null && (
-            <div className="vbar" aria-label={t('play.chart')}>
-              <i style={{ width: 50 + 50 * Math.tanh((black ?? 0) / 2000) + '%' }} />
+          {r ? (
+            <div className="result" role="status">
+              <h2>{resultText(g)}</h2>
+              {r.black_discs != null && r.black_discs !== p.black_count - p.white_count && (
+                <p>{t('play.over.margin_with_empty', { discs: Math.abs(r.black_discs) })}</p>
+              )}
+              <div className="result-actions">
+                {g.undo_at != null && undo}
+                <Button variant="primary" onClick={() => review()}>
+                  {t('play.over.review')}
+                </Button>
+                <Button onClick={start}>{t('play.over.again')}</Button>
+              </div>
             </div>
-          )}
-          {black !== null && (
-            <div className="readout">
-              <b>{lead(black, exact)}</b>
-            </div>
-          )}
-          <div className="toolbar">
-            <button
-              className="btn plain"
-              disabled={g.undo_at == null || s.locked}
-              onClick={() => void table.undo()}
-            >
-              <Icon n="undo" />
-              {t('action.undo')}
-            </button>
-            <button className="btn plain" disabled={!n || s.locked} onClick={() => review()}>
-              <Icon n="branch" />
-              {t('nav.review')}
-            </button>
-            <button
-              className="btn plain"
-              disabled={!human}
-              aria-pressed={heat}
-              onClick={() => setHeat(!heat)}
-            >
-              <Icon n="hint" />
-              {t('action.hint')}
-            </button>
-            <button
-              className="btn primary"
-              onClick={() => {
-                setHeat(false);
-                setHover(null);
-                void table.newGame();
-              }}
-            >
-              <Icon n="new" />
-              {t('action.new')}
-            </button>
-          </div>
-          {(both || s.paused) && !r && (
-            <button className="btn" onClick={() => (s.paused ? table.resume() : table.pause())}>
-              {t(s.paused ? 'action.resume' : 'action.pause')}
-            </button>
+          ) : (
+            <>
+              {black !== null && (
+                <div className="vbar" aria-label={t('play.chart')}>
+                  <i style={{ width: 50 + 50 * Math.tanh((black ?? 0) / 2000) + '%' }} />
+                </div>
+              )}
+              {black !== null && (
+                <div className="readout">
+                  <b>{lead(black, exact)}</b>
+                </div>
+              )}
+              <div className="toolbar">
+                {undo}
+                <Button variant="text" disabled={!n || s.locked} onClick={() => review()}>
+                  <Icon n="branch" />
+                  {t('nav.review')}
+                </Button>
+                <Button variant="text" disabled={!human} aria-pressed={heat} onClick={() => setHeat(!heat)}>
+                  <Icon n="hint" />
+                  {t('action.hint')}
+                </Button>
+                <Button variant="text" disabled={s.locked} onClick={start}>
+                  <Icon n="new" />
+                  {t('action.new')}
+                </Button>
+              </div>
+              {(both || s.paused) && !s.error && (
+                <Button onClick={() => (s.paused ? table.resume() : table.pause())}>
+                  {t(s.paused ? 'action.resume' : 'action.pause')}
+                </Button>
+              )}
+            </>
           )}
         </div>
       </section>
       <aside className="insp">
-        {!n && !r && best == null && (
+        {!r && best == null && !both && !s.paused && (
           <section className="opening">
-            <h2>{t('play.opening', { side: t('side.' + p.turn) })}</h2>
-            <p>{t('play.opening_rule')}</p>
-            <button className="btn plain" onClick={() => choose(p.turn === 'black' ? 'white' : 'black')}>
-              {t('play.switch')}
-            </button>
+            <Heading
+              title={t('play.opening', { side: t('side.' + p.turn) })}
+              detail={!n && p.empties === 60 && t('play.opening_rule')}
+            />
+            {!n && (
+              <Button variant="text" onClick={() => choose(g.black.kind === 'human' ? 'white' : 'black')}>
+                {t('play.switch')}
+                <Icon n="next" />
+              </Button>
+            )}
           </section>
         )}
         {best != null && (
@@ -205,7 +196,7 @@ export function Play({
             )}
           </section>
         )}
-        {(g.plies.some((m) => m.value != null) || r?.black_discs != null) && (
+        {g.plies.some((m) => m.value != null) && (
           <section>
             <h2>{t('play.chart')}</h2>
             <ScoreGraph {...graph} />

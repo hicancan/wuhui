@@ -4,10 +4,14 @@ import android.os.SystemClock
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
-import androidx.compose.ui.unit.dp
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.*
+import dev.linen.ui.*
 import kotlin.math.*
 import kotlinx.coroutines.delay
 
@@ -34,56 +38,68 @@ fun SeriesPage(t: Table, wide: Boolean) {
     val s = LocalSkin.current
     val sv = t.standing
     if (sv == null) {
-        SeriesSetup(t)
+        SeriesSetup(t, wide)
         return
     }
+    val played = sv.current?.toInt() ?: sv.games.size
     BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = s.gap("l"))) {
-        val limit = (maxHeight - 112.dp).coerceIn(148.dp, s.d.num("size.boardMax").dp)
+        val compact = wide && maxHeight < 430.dp
+        val limit =
+            (maxHeight - if (compact) 16.dp else 116.dp).coerceIn(
+                180.dp,
+                s.d.num("size.boardMax").dp,
+            )
         Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(s.gap("xl"))) {
             if (wide)
                 Column(
-                    Modifier.weight(1.25f).verticalScroll(rememberScrollState()),
+                    Modifier.weight(1.25f)
+                        .verticalScroll(rememberScrollState())
+                        .padding(vertical = s.gap("s")),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    SeriesBoard(t, sv, limit)
+                    if (!compact) SeriesStatus(t, sv)
+                    Board(t, Modifier.widthIn(max = limit).fillMaxWidth())
                 }
             LazyColumn(
                 Modifier.weight(1f),
                 contentPadding = PaddingValues(vertical = s.gap("s")),
                 verticalArrangement = Arrangement.spacedBy(s.gap("s")),
             ) {
-                if (!wide && sv.current != null) item { SeriesBoard(t, sv, limit) }
-                item { Standing(t, sv) }
-                if (!wide && sv.current == null) item { SeriesBoard(t, sv, limit) }
-                val played = sv.current?.toInt() ?: sv.games.size
+                val summaryFirst = !wide && sv.current == null
+                if (summaryFirst) item { Standing(t, sv) }
+                if (!wide || compact) item { SeriesStatus(t, sv) }
+                if (!wide) item { Board(t, Modifier.fillMaxWidth()) }
+                if (!summaryFirst) item { Standing(t, sv) }
                 if (played > 0) item { Title(words("series.results")) }
                 items(played) { n ->
                     val game = sv.games[n]
                     val score = checkNotNull(game.score)
-                    Row(
-                        Modifier.fillMaxWidth()
-                            .clickable { t.reviewGame(n) }
-                            .heightIn(min = s.d.num("size.target").dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(words("review.game", "n" to n + 1))
-                        Caption(game.opening.uppercase())
-                        Caption(words(if (game.aBlack) "seat.plays_black" else "seat.plays_white"))
-                        val result =
-                            when (score.points) {
-                                1.0 -> "series.win"
-                                0.0 -> "series.loss"
-                                else -> "series.draw"
-                            }
-                        Text(
-                            words(result) +
-                                " " +
-                                (score.discs?.toString() ?: words("series.forfeit")) +
-                                " ›",
-                            color = s.c("action"),
-                        )
-                    }
+                    val result =
+                        when (score.points) {
+                            1.0 -> "series.win"
+                            0.0 -> "series.loss"
+                            else -> "series.draw"
+                        }
+                    val desc =
+                        words("review.game", "n" to n + 1) +
+                            " · " +
+                            words(if (game.aBlack) "seat.plays_black" else "seat.plays_white")
+                    KeyRow(
+                        null,
+                        desc,
+                        game.opening.uppercase(),
+                        chevron = true,
+                        trailing = {
+                            Plain(
+                                words(result) +
+                                    " " +
+                                    (score.discs?.let { abs(it).toString() }
+                                        ?: words("series.forfeit")),
+                                color = Ink.text,
+                            )
+                        },
+                        onClick = { t.reviewGame(n) },
+                    )
                 }
             }
         }
@@ -91,72 +107,121 @@ fun SeriesPage(t: Table, wide: Boolean) {
 }
 
 @Composable
-private fun SeriesSetup(t: Table) {
+private fun SeriesSetup(t: Table, wide: Boolean) {
     val s = LocalSkin.current
     val d = s.d
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(s.gap("l")),
-        verticalArrangement = Arrangement.spacedBy(s.gap("m")),
+    val p = t.plan
+    val maxPairs = t.options.openings - p.first
+    var pairs by rememberSaveable { mutableStateOf(p.pairs.toString()) }
+    var seconds by rememberSaveable { mutableStateOf(p.seconds.toString()) }
+    val validPairs = pairs.toUIntOrNull()?.let { it in 1u..maxPairs } == true
+    val validSeconds = seconds.toUIntOrNull()?.let { it in 1u..t.options.maxSeconds } == true
+    val pairRange = "1–" + maxPairs
+    val timeRange = words("unit.seconds", "n" to "1–" + t.options.maxSeconds)
+    BoardPage(
+        wide,
+        board = { height ->
+            val preview = t.options.preview
+            val limit = if (wide) height - 56.dp else (height - 394.dp).coerceAtMost(360.dp)
+            Column(
+                Modifier.align(Alignment.CenterHorizontally)
+                    .widthIn(max = limit.coerceAtLeast(154.dp))
+                    .fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                Board(t, Modifier.fillMaxWidth(), preview = preview)
+                Caption(
+                    words("series.preview") +
+                        " · " +
+                        words("play.turn.side", "side" to d.side(preview.turn))
+                )
+            }
+        },
     ) {
-        Title(words("series.title"), true)
-        Caption(words("series.setup"))
-        val plan = t.plan
-        Row(horizontalArrangement = Arrangement.spacedBy(s.gap("s"))) {
-            OutlinedButton(onClick = { t.picker = 2 }) { Text(d.seat(plan.a)) }
-            OutlinedButton(onClick = { t.picker = 3 }) {
-                Text(d.seat(plan.b, plan.a == Seat.Human))
+        Heading(words("series.title"), words("series.setup"))
+        Column {
+            for ((i, seat) in listOf(p.a, p.b).withIndex()) {
+                val black = i == 0
+                KeyRow(
+                    null,
+                    d.seat(seat, !black && p.a == Seat.Human),
+                    note = if (seat is Seat.Remote) seat.url else null,
+                    leading = { SideDisc(if (black) Side.BLACK else Side.WHITE, 21.dp) },
+                    trailing = {
+                        Caption(
+                            words(
+                                "series.firstColor",
+                                "side" to
+                                    words(if (black) "seat.plays_black" else "seat.plays_white"),
+                            )
+                        )
+                    },
+                    chevron = true,
+                    onClick = { t.picker = i + 2 },
+                )
             }
         }
-        Stepper(
-            words("series.pairs"),
-            plan.pairs.toString(),
-            { t.plan = plan.copy(pairs = max(1u, plan.pairs - 1u)) },
-            { t.plan = plan.copy(pairs = min(t.options.openings - plan.first, plan.pairs + 1u)) },
-        )
-        Stepper(
-            words("series.per_move"),
-            words("unit.seconds", "n" to plan.seconds),
-            { t.plan = plan.copy(seconds = max(1u, plan.seconds - 1u)) },
-            { t.plan = plan.copy(seconds = min(t.options.maxSeconds, plan.seconds + 1u)) },
-        )
-        Button(onClick = t::startSeries) {
-            Text(words("action.start") + "   " + words("series.games", "n" to plan.pairs * 2u))
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(s.gap("m"))) {
+            Field(
+                pairs,
+                words("series.pairs"),
+                { input ->
+                    pairs = input
+                    input
+                        .toUIntOrNull()
+                        ?.takeIf { it in 1u..maxPairs }
+                        ?.let { t.plan = t.plan.copy(pairs = it) }
+                },
+                Modifier.weight(1f),
+                problem = pairRange.takeUnless { validPairs },
+                help = pairRange,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            )
+            Field(
+                seconds,
+                words("series.per_move"),
+                { input ->
+                    seconds = input
+                    input
+                        .toUIntOrNull()
+                        ?.takeIf { it in 1u..t.options.maxSeconds }
+                        ?.let { t.plan = t.plan.copy(seconds = it) }
+                },
+                Modifier.weight(1f),
+                problem = timeRange.takeUnless { validSeconds },
+                help = timeRange,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            )
         }
+        val total = if (validPairs) " · " + words("series.games", "n" to p.pairs * 2u) else ""
+        ActionButton(
+            words("series.start") + total,
+            true,
+            Modifier.fillMaxWidth(),
+            enabled = validPairs && validSeconds,
+            onClick = t::startSeries,
+        )
     }
 }
 
 @Composable
-private fun SeriesBoard(t: Table, sv: SeriesView, limit: androidx.compose.ui.unit.Dp) {
-    val s = LocalSkin.current
-    val d = s.d
+private fun SeriesStatus(t: Table, sv: SeriesView) {
     val n = sv.current?.toInt() ?: sv.games.lastIndex
-    val firstBlack = sv.games[n].aBlack
-    val twoPeople = sv.a == Seat.Human && sv.b == Seat.Human
-    Column(
-        Modifier.widthIn(max = limit).fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(s.gap("s")),
-    ) {
+    Column(Modifier.fillMaxWidth()) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Caption(words("series.progress", "n" to n + 1, "total" to sv.total))
-            t.deadline?.let { Remaining(t, it) }
+            t.deadline?.takeIf { sv.current != null }?.let { Remaining(t, it) }
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Caption(
-                words("seat.plays_black") + "  " + d.seat(t.view.black, twoPeople && !firstBlack)
-            )
-            Caption(
-                words("seat.plays_white") + "  " + d.seat(t.view.white, twoPeople && firstBlack)
-            )
-        }
-        Board(t, Modifier.fillMaxWidth())
-        if (sv.current == null) t.view.result?.let { Caption(d.result(t.view)) }
+        Players(t, sv.games[n].aBlack)
+        if (sv.current == null) t.view.result?.let { Caption(t.design.result(t.view)) }
     }
 }
 
 @Composable
 private fun Standing(t: Table, sv: SeriesView) {
     val d = t.design
-    Column(verticalArrangement = Arrangement.spacedBy(LocalSkin.current.gap("s"))) {
+    val s = LocalSkin.current
+    Column(verticalArrangement = Arrangement.spacedBy(s.gap("s"))) {
         Title(
             words(
                 "seat.versus",
@@ -164,20 +229,21 @@ private fun Standing(t: Table, sv: SeriesView) {
                 "second" to d.seat(sv.b, sv.a == Seat.Human),
             )
         )
-        Title(
-            sv.wins.toString() +
-                " " +
-                words("series.win") +
-                "   " +
-                sv.draws +
-                " " +
-                words("series.draw") +
-                "   " +
-                sv.losses +
-                " " +
-                words("series.loss")
-        )
-        Caption(words("series.perspective"))
+        val results =
+            listOf(sv.wins to "series.win", sv.draws to "series.draw", sv.losses to "series.loss")
+        val scores = results.map { (n, key) -> n.toString() + " " + d.text(key) }
+        if (sv.wins + sv.draws + sv.losses > 0u) {
+            Title(scores.joinToString("   "), true)
+            if (results.count { it.first > 0u } > 1)
+                SegmentedBar(
+                    listOf(
+                        ProgressSegment(sv.wins.toInt(), Ink.brand, scores[0]),
+                        ProgressSegment(sv.draws.toInt(), Ink.line, scores[1]),
+                        ProgressSegment(sv.losses.toInt(), Ink.muted, scores[2]),
+                    )
+                )
+            Caption(words("series.perspective"))
+        }
         sv.paired?.let { p ->
             Caption(
                 words("series.margin_per_game", "discs" to "%.2f".format(p.margin)) +
@@ -189,23 +255,12 @@ private fun Standing(t: Table, sv: SeriesView) {
             if (p.bMin > 0uL)
                 Caption(words("series.lower", "seat" to words("series.second"), "n" to p.bMin))
         }
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             if (sv.current == null)
-                OutlinedButton(onClick = t::resetSeries) { Text(words("series.new")) }
+                ActionButton(words("series.new"), go = true, onClick = t::resetSeries)
             else if (sv.games.size.toUInt() < sv.total)
-                OutlinedButton(onClick = t::finishPair) { Text(words("series.finish")) }
-            Spacer(Modifier.weight(1f))
+                TextAction(words("series.finish"), t::finishPair)
             if (sv.games.first().score != null) Files(t, false)
         }
-    }
-}
-
-@Composable
-private fun Stepper(k: String, value: String, less: () -> Unit, more: () -> Unit) {
-    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(k, Modifier.weight(1f))
-        TextButton(onClick = less) { Text("−") }
-        Text(value)
-        TextButton(onClick = more) { Text("+") }
     }
 }

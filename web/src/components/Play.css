@@ -6,6 +6,7 @@
   gap: 16px;
 }
 .seat {
+  color: var(--ink);
   display: flex;
   align-items: center;
   text-align: left;
@@ -46,7 +47,7 @@
   flex-direction: row-reverse;
 }
 .seat:hover .occupant {
-  color: var(--action);
+  color: var(--brand);
 }
 .seat-state {
   font: var(--t-caption);
@@ -54,7 +55,7 @@
   white-space: nowrap;
 }
 .seat.is-turn .seat-state {
-  color: var(--action);
+  color: var(--brand);
   font-weight: 500;
 }
 .seat-count {
@@ -69,7 +70,7 @@
 .seat.is-turn .seat-disc {
   box-shadow:
     0 0 0 2.5px var(--paper),
-    0 0 0 4px var(--action);
+    0 0 0 4px var(--brand);
 }
 .seat-mid {
   text-align: center;
@@ -93,8 +94,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: var(--s-xl);
-  padding-block: var(--s-xxl);
+  gap: var(--space-xl);
+  padding-block: var(--space-xxl);
 }
 .stage .board-wrap {
   margin-top: 6px;
@@ -118,13 +119,21 @@
 }
 .toolbar {
   display: flex;
-  justify-content: center;
-  gap: 4px;
+  justify-content: space-between;
+  gap: var(--space-xs);
+}
+.toolbar .linen-button {
+  color: var(--ink);
+  padding-inline: var(--space-s);
+}
+.toolbar .linen-button[aria-pressed='true'] {
+  background: var(--brand-container);
+  color: var(--on-brand-container);
 }
 .insp {
   width: clamp(252px, 33vw, var(--size-inspector));
   flex: none;
-  padding-block: var(--s-xxl);
+  padding-block: var(--space-xxl);
   display: flex;
   flex-direction: column;
   gap: 30px;
@@ -164,52 +173,40 @@
   color: var(--muted);
 }
 .opening {
-  max-width: 18em;
+  max-width: 22em;
 }
-.insp .opening h2 {
-  font: var(--t-title);
-}
-.opening p {
+.opening .linen-subtitle {
+  font: var(--t-body);
   line-height: 1.7;
-  color: var(--muted);
-  margin: 0 0 var(--s-l);
+  margin-top: var(--space-m);
+  text-wrap: pretty;
 }
-.opening .btn {
-  padding-inline: 0;
-  color: var(--action);
+.opening .linen-button {
+  margin-top: var(--space-s);
+  padding-left: 0;
 }
 .moves-title {
   display: flex;
   align-items: center;
-  gap: var(--s-s);
-}
-.moves-title button {
-  margin-left: auto;
+  gap: var(--space-s);
 }
 .result {
-  --glass-fill: color-mix(in srgb, var(--paper) 58%, transparent);
-  border-radius: var(--r-sheet);
-  padding: 26px 30px 22px;
   text-align: center;
-  min-width: 280px;
-  pointer-events: auto;
 }
 .result h2 {
   font: var(--t-title);
-  margin: 0.3em 0 0.5em;
+  margin: 0;
 }
 .result p {
-  margin: 0 0 18px;
-  font: var(--t-label);
+  margin: var(--space-xs) 0;
   color: var(--muted);
-  font-weight: 400;
 }
-.result .row {
+.result-actions {
   display: flex;
-  gap: 8px;
+  gap: var(--space-s);
   justify-content: center;
-  align-items: center;
-  min-height: 52px;
+  flex-wrap: wrap;
+  margin-block: var(--space-m);
 }
 .toast {
   position: absolute;
@@ -269,28 +266,20 @@
   }
 }
 @container stage (max-width: 410px) {
-  .toolbar {
-    justify-content: space-between;
-  }
-  .toolbar .btn {
+  .toolbar .linen-button {
     flex-direction: column;
-    height: 52px;
-    gap: 4px;
-    font-size: 11px;
-    padding: 0 6px;
-    background: transparent;
+    gap: var(--space-xs);
+    font: var(--t-label);
     flex: 1;
+    padding: var(--space-xs);
   }
-  .toolbar .btn .i {
+  .toolbar .linen-button .i {
     width: 22px;
     height: 22px;
   }
-  .toolbar .btn[aria-pressed='true'] {
-    background: var(--ink);
-  }
-  .toolbar .btn.primary {
-    background: transparent;
-    color: var(--action);
+  .result-actions .linen-button {
+    padding-inline: var(--space-s);
+    font-size: var(--type-label-size);
   }
 }
 @media (max-height: 560px) {
@@ -327,10 +316,10 @@
     padding: 0;
     gap: 26px;
   }
-  .result {
-    min-width: 220px;
+  .opening {
+    max-width: none;
   }
-  .moves-title .btn {
-    color: var(--action);
+  .opening h1 {
+    font: var(--t-heading);
   }
 }

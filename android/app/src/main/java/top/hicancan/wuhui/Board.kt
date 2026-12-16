@@ -4,7 +4,7 @@ import android.graphics.Paint
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
@@ -16,6 +16,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.*
 import androidx.core.graphics.createBitmap
+import dev.linen.ui.*
 import kotlin.math.*
 
 private fun finish(d: Design, face: String): ImageBitmap {
@@ -239,12 +240,25 @@ private fun MovingDisc(
 }
 
 @Composable
+fun SideDisc(side: Side, diameter: Dp = 16.dp) {
+    val d = LocalSkin.current.d
+    val face = if (side == Side.BLACK) "black" else "white"
+    val sprite = remember(d, face) { finish(d, face) }
+    Image(
+        sprite,
+        contentDescription = d.side(side),
+        modifier = Modifier.size(diameter).border(.5.dp, Ink.faint, CircleShape),
+    )
+}
+
+@Composable
 fun Board(
     t: Table,
     modifier: Modifier = Modifier,
     study: StudyView? = null,
     hidden: Boolean = false,
     play: ((UByte) -> Unit)? = null,
+    preview: PositionView? = null,
 ) {
     val s = LocalSkin.current
     val d = s.d
@@ -256,11 +270,11 @@ fun Board(
             study.draft != null -> positions.lastIndex
             else -> study.at.toInt()
         }
-    val p = positions[i]
+    val p = preview ?: positions[i]
     val plies = study?.draft?.plies ?: study?.original?.plies ?: v.plies
     val prev = positions.getOrNull(i - if (plies.getOrNull(i - 1)?.mv?.toInt() == 64) 2 else 1)
     val last = p.last?.toInt() ?: -1
-    val liveGame = study == null && !t.paused
+    val liveGame = study == null && preview == null && !t.paused
     val hints = t.analysis?.takeIf { liveGame && t.hint }
     val best =
         t.analysis?.reply?.best?.toInt()?.takeIf {
@@ -270,7 +284,11 @@ fun Board(
     val materials = remember(d) { finish(d, "black") to finish(d, "white") }
     val cells = p.cells
     val view = LocalView.current
-    val animate = (liveGame || study?.draft != null) && last in 0..63 && prev != null
+    // A restored board, an undo or a jump through the record is not a new placement.
+    val displayed = remember { mutableStateOf<Position?>(null) }
+    val advanced = remember(p.position) { prev != null && prev.position == displayed.value }
+    SideEffect { displayed.value = p.position }
+    val animate = advanced && (liveGame || study?.draft != null) && last in 0..63 && prev != null
     val moving =
         remember(p.position, animate) {
             if (!animate) emptySet()
@@ -299,7 +317,7 @@ fun Board(
         }
     }
     val showCoords = t.enabled("show_coords")
-    val showLegal = t.enabled("show_legal")
+    val showLegal = preview == null && t.enabled("show_legal")
     val live = play != null || liveGame && t.turn is Turn.Human
     val paint = remember {
         Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -363,8 +381,6 @@ fun Board(
                                     Color.White,
                                 )
                             } else if (showLegal && n in legal) {
-                                if (p.turn == Side.BLACK)
-                                    drawCircle(Color.White.copy(alpha = .33f), legalR + 1f, at)
                                 drawCircle(mover.copy(alpha = legalAlpha), legalR, at)
                             }
                             if (
@@ -423,44 +439,20 @@ fun Board(
                         }
                 )
             }
-        if (study == null) {
-            t.passSide
-                ?.takeIf { v.result == null }
-                ?.let {
-                    val other = if (it == Side.BLACK) Side.WHITE else Side.BLACK
-                    Surface(
-                        Modifier.align(Alignment.TopCenter).padding(top = s.gap("xl")),
-                        shape = RoundedCornerShape(50),
-                        tonalElevation = 4.dp,
-                    ) {
-                        Text(
-                            d.text("play.pass", "side" to d.side(it), "other" to d.side(other)),
-                            Modifier.padding(s.gap("m")),
-                        )
-                    }
-                }
-            if (v.result != null && t.tab == "play")
+        if (liveGame && v.result == null)
+            t.passSide?.let {
+                val other = if (it == Side.BLACK) Side.WHITE else Side.BLACK
                 Surface(
-                    Modifier.align(Alignment.Center),
-                    shape = RoundedCornerShape(d.num("radius.card").dp),
-                    shadowElevation = 5.dp,
-                    color = s.c("surfaceRaised"),
+                    Modifier.align(Alignment.TopCenter).padding(top = s.gap("xl")),
+                    shape = MaterialTheme.shapes.medium,
+                    color = Ink.paper,
+                    shadowElevation = Linen.Elevation.control.dp,
                 ) {
-                    Column(
-                        Modifier.padding(s.gap("xl")),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        Text(d.result(v), fontSize = d.num("type.title.size").sp)
-                        Row {
-                            TextButton(onClick = { t.current() }) {
-                                Text(d.text("play.over.review"))
-                            }
-                            TextButton(onClick = { t.newGame() }) {
-                                Text(d.text("play.over.again"))
-                            }
-                        }
-                    }
+                    Text(
+                        d.text("play.pass", "side" to d.side(it), "other" to d.side(other)),
+                        Modifier.padding(s.gap("m")),
+                    )
                 }
-        }
+            }
     }
 }

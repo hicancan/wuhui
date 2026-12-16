@@ -1,5 +1,16 @@
 import './Review.css';
+import {
+  Button,
+  Heading,
+  Notice,
+  Progress,
+  Input,
+  Sheet,
+  TextareaField,
+  requestConfirmation,
+} from '@hicancan/linen-ui';
 import { useRef, useState, useSyncExternalStore } from 'react';
+import { GameIndex } from './GameIndex';
 import { ScoreGraph, Moves } from './ScoreGraph';
 import { StudyBoard, moment } from './StudyBoard';
 import { t, credit, sq, resultText, Icon, type Prefs } from '../ui';
@@ -13,7 +24,11 @@ type ReviewProps = { study: Study; prefs: Prefs; practice: () => void };
 export function Review({ study, prefs, practice }: ReviewProps) {
   const { view: v, book, shelf, error, opening } = useSyncExternalStore(study.subscribe, study.read);
   const file = useRef<HTMLInputElement>(null);
-  const library = useRef<HTMLDialogElement>(null);
+  const [library, showLibrary] = useState(false);
+  const [filter, setFilter] = useState('');
+  const books = filter.trim()
+    ? shelf.filter((b) => b.title.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()))
+    : shelf;
   const board = useRef<HTMLDivElement>(null);
   const [origin, setOrigin] = useState<{ from: HTMLElement | SVGSVGElement; top: number; y: number }>();
   const [concealed, conceal] = useState(false);
@@ -21,7 +36,7 @@ export function Review({ study, prefs, practice }: ReviewProps) {
   const change = () => {
     conceal(false);
     setOrigin(undefined);
-    library.current?.close();
+    showLibrary(false);
     window.scrollTo(0, 0);
   };
   const act = (a: StudyAction) => {
@@ -46,139 +61,175 @@ export function Review({ study, prefs, practice }: ReviewProps) {
         window.scrollTo(0, y);
       }
     });
+  const importFile = (
+    <Button
+      variant={v ? 'plain' : 'primary'}
+      aria-label={t('action.import')}
+      onClick={() => file.current?.click()}
+    >
+      <Icon n="import" />
+      <span>{t('action.import')}</span>
+    </Button>
+  );
+  const diagram = (
+    <details>
+      <summary>{t('review.diagram')}</summary>
+      <form
+        onSubmit={async (e) => {
+          e.preventDefault();
+          if (await study.diagram(position)) {
+            setPosition('');
+            change();
+          }
+        }}
+      >
+        <TextareaField
+          required
+          label={t('review.paste')}
+          hint={t('review.format')}
+          value={position}
+          onChange={(e) => setPosition(e.target.value)}
+        />
+        <Button type="submit" variant="primary" busy={opening} disabled={!position.trim()}>
+          {t('review.open')}
+        </Button>
+      </form>
+    </details>
+  );
+  const current = study.hasGame && (
+    <Button
+      onClick={async () => {
+        if (await study.current()) change();
+      }}
+    >
+      {t('review.current')}
+    </Button>
+  );
+  const issue = error && <Notice tone="error">{t(error)}</Notice>;
   return (
     <main className="page review" aria-busy={opening}>
-      <div className="study-bar">
-        <button
-          className="book-title"
-          onClick={() => library.current?.showModal()}
-          aria-label={t('review.library')}
-        >
-          <span>{concealed ? t('review.library') : book?.title || t('review.library')}</span> ⌄
-        </button>
-        {v && v.count > 1 && (
-          <select
-            disabled={opening}
-            aria-label={t('review.choose')}
-            value={v.index}
-            onChange={(e) => {
-              change();
-              act({ kind: 'select', index: +e.target.value });
-            }}
-          >
-            {Array.from({ length: v.count }, (_, i) => (
-              <option key={i} value={i}>
-                {t('review.game', { n: i + 1 })}
-              </option>
-            ))}
-          </select>
-        )}
-        <div className="actions">
-          <input
-            type="file"
-            accept=".games"
-            hidden
-            ref={file}
-            onChange={async (e) => {
-              const f = e.target.files?.[0];
-              e.target.value = '';
-              if (f && (await study.file(f))) change();
-            }}
-          />
-          <button className="btn" aria-label={t('action.import')} onClick={() => file.current?.click()}>
-            <Icon n="import" />
-            <span>{t('action.import')}</span>
-          </button>
+      <input
+        type="file"
+        accept=".games"
+        hidden
+        ref={file}
+        onChange={async (e) => {
+          const f = e.target.files?.[0];
+          e.target.value = '';
+          if (f && (await study.file(f))) change();
+        }}
+      />
+      {v || shelf.length ? (
+        <div className="study-bar">
           <button
-            className="btn"
-            aria-label={t('action.export')}
-            disabled={!v || opening}
-            onClick={async () => download(await study.export())}
-          >
-            <Icon n="export" />
-            <span>{t('action.export')}</span>
-          </button>
-        </div>
-      </div>
-      {error && (
-        <p className="issue" role="alert">
-          {t(error)}
-        </p>
-      )}
-      <dialog ref={library} className="picker bookshelf">
-        <div className="picker-head">
-          <h2>{t('review.library')}</h2>
-          <button className="btn plain" onClick={change}>
-            {t('action.done')}
-          </button>
-        </div>
-        <div className="actions">
-          <button
-            className="btn primary"
+            className="book-title"
             onClick={() => {
-              change();
-              void study.current();
+              setFilter('');
+              showLibrary(true);
             }}
+            aria-haspopup="dialog"
+            aria-label={t('review.library')}
           >
-            {t('review.current')}
+            <span>{concealed ? t('review.library') : book?.title || t('review.library')}</span>
+            <Icon n="next" />
           </button>
-          <button
-            className="btn"
-            onClick={() => {
-              change();
-              file.current?.click();
-            }}
-          >
-            {t('action.import')}
-          </button>
-        </div>
-        <details>
-          <summary>{t('review.diagram')}</summary>
-          <form
-            onSubmit={async (e) => {
-              e.preventDefault();
-              change();
-              if (await study.diagram(position)) setPosition('');
-            }}
-          >
-            <p>{t('review.format')}</p>
-            <textarea
-              required
-              aria-label={t('review.paste')}
-              placeholder={t('review.paste')}
-              value={position}
-              onChange={(e) => setPosition(e.target.value)}
-            />
-            <button className="btn">{t('review.open')}</button>
-          </form>
-        </details>
-        {shelf.map((b) => (
-          <div className="book" key={b.id}>
-            <button
-              onClick={() => {
+          {v && v.count > 1 && (
+            <GameIndex
+              disabled={opening}
+              index={v.index}
+              count={v.count}
+              choose={(index) => {
                 change();
-                void study.open(b);
+                act({ kind: 'select', index });
               }}
-              aria-current={b.id === book?.id}
+            />
+          )}
+          <div className="actions">
+            {importFile}
+            <Button
+              aria-label={t('action.export')}
+              disabled={!v || opening}
+              onClick={async () => download(await study.export())}
             >
-              <b>{b.title}</b>
-              <time>
-                {new Date(b.updated).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })}
-              </time>
-            </button>
-            {b.id !== book?.id && (
-              <button
-                className="btn plain"
-                onClick={() => {
-                  if (confirm(t('review.confirm_remove', { title: b.title }))) void study.remove(b);
-                }}
-              >
-                {t('action.remove')}
-              </button>
-            )}
+              <Icon n="export" />
+              <span>{t('action.export')}</span>
+            </Button>
           </div>
-        ))}
-      </dialog>
+        </div>
+      ) : (
+        <section className="empty-shelf">
+          <Heading title={t('review.library')} detail={t('review.empty')} />
+          <div className="actions">
+            {importFile}
+            {current}
+          </div>
+          {diagram}
+        </section>
+      )}
+      {!library && issue}
+      {library && (
+        <Sheet
+          title={t('review.library')}
+          layerClassName="bookshelf"
+          closeLabel={t('action.done')}
+          onClose={() => showLibrary(false)}
+        >
+          <div className="actions">
+            {current}
+            {importFile}
+          </div>
+          {diagram}
+          {issue}
+          {(shelf.length > 1 || !!filter) && (
+            <Input
+              type="search"
+              value={filter}
+              placeholder={t('action.search')}
+              aria-label={t('action.search')}
+              onChange={(e) => setFilter(e.target.value)}
+            />
+          )}
+          {!books.length && filter.trim() && (
+            <p role="status" className="muted">
+              {t('search.empty')}
+            </p>
+          )}
+          {books.map((b) => (
+            <div className="book" key={b.id}>
+              <button
+                onClick={() => {
+                  change();
+                  void study.open(b);
+                }}
+                aria-current={b.id === book?.id}
+              >
+                <b>{b.title}</b>
+                <time>
+                  {new Date(b.updated).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })}
+                </time>
+              </button>
+              {b.id !== book?.id && (
+                <Button
+                  variant="text"
+                  onClick={async () => {
+                    if (
+                      await requestConfirmation({
+                        title: t('review.confirm_remove', { title: b.title }),
+                        accept: t('action.remove'),
+                        cancel: t('action.cancel'),
+                        destructive: true,
+                      })
+                    )
+                      await study.remove(b);
+                  }}
+                >
+                  {t('action.remove')}
+                </Button>
+              )}
+            </div>
+          ))}
+        </Sheet>
+      )}
       {v && (
         <div className="review-body" inert={opening} ref={board} tabIndex={-1}>
           <StudyBoard
@@ -203,7 +254,7 @@ export function Review({ study, prefs, practice }: ReviewProps) {
                   ? resultText(v.original)
                   : v.original.plies.length
                     ? t('review.record', { n: v.original.plies.length })
-                    : t('review.empty')}
+                    : t('review.turn', { side: t('side.' + v.original.positions[0].turn) })}
               </p>
             </header>
             <div hidden={!!v.draft}>
@@ -227,9 +278,9 @@ export function Review({ study, prefs, practice }: ReviewProps) {
                       <small>{t('review.before', { n: s.at + 1 })}</small>
                       <b>{s.moves.map(sq).join(' ')}</b>
                     </button>
-                    <button className="btn plain" onClick={() => act({ kind: 'remove', index: i })}>
+                    <Button variant="text" onClick={() => act({ kind: 'remove', index: i })}>
                       {t('action.remove')}
-                    </button>
+                    </Button>
                   </div>
                 ))}
               </section>
@@ -257,7 +308,7 @@ function Decisions({ view: v, inspect }: { view: StudyView; inspect: Inspect }) 
             <span>{t('review.checked', { n: v.rows.length, total: v.decisions })}</span>
             <span>{t('review.proved', { n: v.rows.filter((a) => point(a.loss)).length })}</span>
           </div>
-          <progress value={v.rows.length} max={v.decisions} />
+          <Progress aria-label={t('review.decisions')} value={v.rows.length} max={v.decisions} />
           <div className="moments">
             {[...moments].map((i) => {
               const a = v.rows.find((r) => r.ply === i);
@@ -304,9 +355,9 @@ function Decisions({ view: v, inspect }: { view: StudyView; inspect: Inspect }) 
         <section>
           <div className="progress">
             <h2>{t('review.decisions')}</h2>
-            <button className="btn plain" aria-pressed={all} onClick={() => showAll(!all)}>
+            <Button variant="text" aria-pressed={all} onClick={() => showAll(!all)}>
               {t(all ? 'review.key' : 'review.all')}
-            </button>
+            </Button>
           </div>
           <div className="loss-cards">
             {v.losses.map(({ side, checked, proved, mistakes, cents, lower, upper }) => (

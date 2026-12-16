@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Button, Notice, StatusView } from '@hicancan/linen-ui';
 import { Table } from './table';
 import { Study } from './study';
 import { Nav, t, usePrefs, type Page, type Prefs } from './ui';
@@ -53,8 +54,13 @@ export function App() {
     const s = page === 'series' ? b : a,
       v = s.view,
       n = v?.plies.length ?? 0,
-      stamp = v?.positions[0].position ?? '';
-    if (page !== 'review' && v && stamp === previous.current.game && n > previous.current.n) {
+      stamp = page + (s.series?.current ?? '') + v?.positions[0].position;
+    if (
+      (page === 'play' || page === 'series') &&
+      v &&
+      stamp === previous.current.game &&
+      n > previous.current.n
+    ) {
       if (prefs.haptics && navigator.vibrate) navigator.vibrate(v.result ? 32 : 10);
       const ac = audio.current;
       if (prefs.sound && ac?.state === 'running') {
@@ -71,7 +77,7 @@ export function App() {
       }
     }
     previous.current = { n, game: stamp };
-  }, [a.view?.plies.length, b.view?.plies.length, page, prefs.sound, prefs.haptics]);
+  }, [a.view?.plies.length, b.view?.plies.length, b.series?.current, page, prefs.sound, prefs.haptics]);
   const go = (p: Page) => {
     show(null);
     location.hash = p;
@@ -81,6 +87,21 @@ export function App() {
   const change = (p: Partial<Prefs>) => setPrefs((v) => ({ ...v, ...p }));
   const save = (url: string) => setPrefs((v) => ({ ...v, urls: [...new Set([...v.urls, url])] }));
   const current = page === 'series' ? b : a;
+  const table = page === 'series' ? series : play;
+  if (table.game.stopped || (current.error && !current.view)) {
+    return (
+      <>
+        <Nav page={page} jump={go} />
+        <main className="page">
+          <StatusView
+            state="error"
+            title={t('app.unavailable')}
+            action={<Button onClick={() => location.reload()}>{t('action.retry')}</Button>}
+          />
+        </main>
+      </>
+    );
+  }
   const picked =
     sheet?.kind === 'play'
       ? a.view?.[sheet.side]
@@ -94,23 +115,11 @@ export function App() {
   return (
     <>
       <Nav page={page} jump={go} />
-      {current.storageError && (
-        <div className="issue" role="alert">
-          {t('storage.failed')}
-        </div>
-      )}
+      {current.storageError && <Notice tone="error">{t('storage.failed')}</Notice>}
       {current.error && (
-        <div className="issue" role="alert">
-          {t(current.error)}{' '}
-          <button
-            className="btn"
-            onClick={() => {
-              (page === 'series' ? series : play).resume();
-            }}
-          >
-            {t('action.retry')}
-          </button>
-        </div>
+        <Notice tone="error" action={<Button onClick={() => table.resume()}>{t('action.retry')}</Button>}>
+          {t(current.error)}
+        </Notice>
       )}
       {page === 'settings' ? (
         <Settings prefs={prefs} change={change} add={() => show({ kind: 'settings' })} />
@@ -147,8 +156,8 @@ export function App() {
           />
         )
       ) : (
-        <main className="page" role="status">
-          {t('play.hint_pending')}
+        <main className="page">
+          {!current.error && <StatusView state="loading" title={t('play.hint_pending')} />}
         </main>
       )}
       {sheet && picked && (

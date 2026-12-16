@@ -1,10 +1,13 @@
 package top.hicancan.wuhui
 
+import android.app.Instrumentation
+import android.content.Intent
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.uiautomator.*
 import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -110,6 +113,7 @@ class PlayThrough {
                 it.themeTo("light")
             }
             until { onTable { it.turn is Turn.Human } }
+            shot("opening")
             val seat = onTable { it.design.seat(it.view.white) }
             tap(By.text(seat))
             two("seat")
@@ -347,6 +351,143 @@ class PlayThrough {
     }
 
     @Test
+    fun libraryAndSettings() {
+        screen = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val d = onTable { it.design }
+            val practice = onTable { it.view.positions.last().position }
+            val legal = onTable { it.enabled("show_legal") }
+            tap(By.text(d.text("nav.settings")))
+            tap(By.text(d.text("settings.show_legal")))
+            until { onTable { it.enabled("show_legal") != legal } }
+            tap(By.text(d.text("settings.show_legal")))
+            until { onTable { it.enabled("show_legal") == legal } }
+            val destination = AtomicReference<String?>()
+            val links =
+                object : Instrumentation.ActivityMonitor() {
+                    override fun onStartActivity(intent: Intent): Instrumentation.ActivityResult? {
+                        if (intent.action != Intent.ACTION_VIEW) return null
+                        destination.set(intent.dataString)
+                        return Instrumentation.ActivityResult(0, null)
+                    }
+                }
+            inst.addMonitor(links)
+            try {
+                val clients = By.text(d.text("settings.other_clients"))
+                until {
+                    if (!device.hasObject(clients))
+                        device.swipe(
+                            device.displayWidth / 2,
+                            device.displayHeight * 3 / 4,
+                            device.displayWidth / 2,
+                            device.displayHeight / 3,
+                            20,
+                        )
+                    device.hasObject(clients)
+                }
+                shot("settings-bottom")
+                tap(clients)
+                until { destination.get() != null }
+                assertEquals(
+                    d.product.getString("origin") + "/download/",
+                    destination.getAndSet(null),
+                )
+                tap(By.text(d.text("settings.integration")))
+                until { destination.get() != null }
+                assertEquals(d.product.getString("origin") + "/protocol/", destination.get())
+            } finally {
+                inst.removeMonitor(links)
+            }
+            val diagram = "OOOOOXXOOOOOXXXOOOOXXXOXX-XOXXO--XOXOOX-XOXXXXXXOOOOOOXX-OO-XXXX X"
+            val before = onTable {
+                it.diagram(diagram)
+                it.studyFile
+            }
+            tap(By.text(d.text("review.library")))
+            tap(By.text(d.text("review.paste")))
+            val input = By.clazz("android.widget.EditText")
+            until { device.hasObject(input) }
+            device.findObject(input).text = "X"
+            tap(By.text(d.text("review.open")))
+            until { device.hasObject(By.text(d.text("review.invalid"))) }
+            assertEquals(before, onTable { it.studyFile })
+            device.findObject(input).text = diagram
+            until { device.findObject(input)?.text == diagram }
+            shot("library")
+            tap(By.text(d.text("review.open")))
+            until {
+                onTable { it.studyFile != before && it.review?.original?.plies?.isEmpty() == true }
+            }
+            tap(By.text(d.text("nav.play")))
+            until { onTable { it.tab == "play" } }
+            assertEquals(practice, onTable { it.view.positions.last().position })
+        } finally {
+            screen.close()
+        }
+    }
+
+    @Test
+    fun seriesSetup() {
+        screen = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val d = onTable { it.design }
+            tap(By.text(d.text("nav.series")))
+            until { device.hasObject(By.textContains(d.text("series.preview"))) }
+            onTable { t ->
+                assertNull(t.standing)
+                assertNull(t.deadline)
+                assertTrue(t.options.preview.legal.isNotEmpty())
+            }
+            two("series-setup")
+            fun pairs(value: String) = By.clazz("android.widget.EditText").text(value)
+            val disabled = By.text(d.text("series.start"))
+            until { device.hasObject(pairs("1")) }
+            device.findObject(pairs("1")).text = "0"
+            until { device.hasObject(pairs("0")) }
+            until {
+                if (!device.hasObject(disabled))
+                    device.swipe(
+                        device.displayWidth / 2,
+                        device.displayHeight * 3 / 4,
+                        device.displayWidth / 2,
+                        device.displayHeight / 3,
+                        20,
+                    )
+                device.hasObject(disabled)
+            }
+            tap(disabled)
+            assertNull(onTable { it.standing })
+            device.findObject(pairs("0")).text = "2"
+            until { onTable { it.plan.pairs == 2u } }
+            onTable { t ->
+                t.select(2, Seat.Human)
+                t.select(3, Seat.Human)
+            }
+            val start = By.textContains(d.text("series.games", "n" to 4))
+            until {
+                if (!device.hasObject(start))
+                    device.swipe(
+                        device.displayWidth / 2,
+                        device.displayHeight * 3 / 4,
+                        device.displayWidth / 2,
+                        device.displayHeight / 3,
+                        20,
+                    )
+                device.hasObject(start)
+            }
+            tap(start)
+            until { onTable { it.standing?.total == 4u } }
+            onTable { t ->
+                assertEquals(t.options.preview.position, t.view.positions.last().position)
+                assertTrue(t.standing!!.games.first().aBlack)
+                assertFalse(t.standing!!.games.last().aBlack)
+            }
+        } finally {
+            screen.close()
+        }
+    }
+
+    @Test
     fun pairedGames() {
         screen = ActivityScenario.launch(MainActivity::class.java)
         try {
@@ -483,6 +624,7 @@ class PlayThrough {
                 it.design
             }
             tap(By.text(d.seat(Seat.Human)))
+            tap(By.text(d.text("seat.remote.add")))
             val input = By.clazz("android.widget.EditText")
             until { device.hasObject(input) }
             fun connect(value: String) {

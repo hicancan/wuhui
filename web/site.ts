@@ -15,7 +15,7 @@ const esc = (s: string) =>
   s.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 const words: Record<string, string> = strings;
 function palette(theme: 'light' | 'dark') {
-  const { paper, surface, surfaceSunken, ink, muted, line, action, onAction, focus, selection } =
+  const { paper, surface, surfaceSunken, ink, muted, line, brand, onBrand, focus, selection } =
     tokens.color[theme];
   const { felt, feltLit, feltShade, edge, grid, star, shadow } = tokens.board[theme];
   return vars({
@@ -25,8 +25,8 @@ function palette(theme: 'light' | 'dark') {
     ink,
     muted,
     line,
-    action,
-    onAction,
+    brand,
+    onBrand,
     focus,
     selection,
     felt,

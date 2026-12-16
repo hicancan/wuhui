@@ -34,16 +34,7 @@ internal static class Design
             s.Replace("{" + v.Item1 + "}", v.Item2.ToString())
         );
 
-    public static Color ColorOf(string path)
-    {
-        var hex = At(path).GetString()!.AsSpan(1);
-        return Color.FromArgb(
-            hex.Length == 8 ? Convert.ToByte(hex[6..8].ToString(), 16) : (byte)255,
-            Convert.ToByte(hex[..2].ToString(), 16),
-            Convert.ToByte(hex[2..4].ToString(), 16),
-            Convert.ToByte(hex[4..6].ToString(), 16)
-        );
-    }
+    public static Color ColorOf(string path) => Linen.UI.Paint.Parse(At(path).GetString()!);
 }
 
 internal sealed record Preferences(

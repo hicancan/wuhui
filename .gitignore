@@ -1,6 +1,6 @@
 /target/
 
-/web/node_modules/
+node_modules/
 /web/dist/
 /web/src/wasm-pkg/
 /web/src/tokens.css
@@ -26,6 +26,6 @@ __pycache__/
 *.bin
 !/weights/model.bin
 
-/web/.wrangler/
+/web/.edgeone/
 *.DS_Store
 Thumbs.db

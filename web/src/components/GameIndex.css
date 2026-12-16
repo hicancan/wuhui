@@ -1,0 +1,29 @@
+.game-index {
+  display: flex;
+  align-items: center;
+  flex: none;
+}
+.game-index .linen-input {
+  width: 6ch;
+  padding-inline: var(--space-xs);
+  appearance: textfield;
+  text-align: center;
+}
+.game-index input::-webkit-inner-spin-button,
+.game-index input::-webkit-outer-spin-button {
+  appearance: none;
+}
+.game-index span {
+  margin-left: var(--space-s);
+  white-space: nowrap;
+  color: var(--muted);
+  font: var(--t-label);
+}
+.game-index input:invalid {
+  border-color: var(--danger);
+}
+@media (max-width: 719px) {
+  .game-index .icon-btn {
+    width: var(--size-control);
+  }
+}

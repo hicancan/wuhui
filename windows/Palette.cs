@@ -1,3 +1,4 @@
+using Linen.UI;
 using Microsoft.UI.Xaml.Media;
 using Windows.Foundation;
 using Windows.UI;
@@ -5,16 +6,12 @@ using static Wuhui.Design;
 
 namespace Wuhui;
 
-// Brushes belong to a window, not a render. A system theme change recolors the live
-// controls and board in place, without replacing an input target, selection or scroll view.
+// Linen updates shared brushes in place. The felt gradient also follows the window theme.
 internal sealed class Palette
 {
-    readonly Dictionary<string, SolidColorBrush> brushes = [];
     readonly string[] feltStops = ["feltLit", "felt", "feltShade"];
     public LinearGradientBrush Felt { get; } =
         new() { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
-    bool dark;
-    string Mode => dark ? "dark" : "light";
 
     public Palette()
     {
@@ -25,30 +22,23 @@ internal sealed class Palette
 
     public void Use(bool useDark)
     {
-        dark = useDark;
-        foreach (var (key, brush) in brushes)
-            brush.Color = Resolve(key);
+        Paint.Turn(useDark);
         for (int n = 0; n < feltStops.Length; n++)
-            Felt.GradientStops[n].Color = Resolve("board.$." + feltStops[n]);
+            Felt.GradientStops[n].Color = Resolve("board.$." + feltStops[n], useDark);
     }
 
-    public SolidColorBrush Brush(string key)
-    {
-        if (!brushes.TryGetValue(key, out var brush))
-            brushes[key] = brush = new SolidColorBrush(Resolve(key));
-        return brush;
-    }
+    public SolidColorBrush Brush(string key) => Paint.Mix(key, dark => Resolve(key, dark));
 
-    public Color Resolve(string key)
+    static Color Resolve(string key, bool dark)
     {
         if (key is not ("plot-wash" or "title-wash"))
-            return ColorOf(key.Replace("$", Mode));
-        var paper = ColorOf("color." + Mode + ".paper");
-        var ink = ColorOf("color." + Mode + ".ink");
+            return ColorOf(key.Replace("$", dark ? "dark" : "light"));
+        var paper = Paint.Of("paper", dark);
+        var ink = Paint.Of("ink", dark);
         if (key == "plot-wash")
         {
             // A thin ink wash reaches the shared surface tone over the actual paper.
-            var surface = ColorOf("color." + Mode + ".surface");
+            var surface = Paint.Of("surface", dark);
             double amount =
                 (surface.R + surface.G + surface.B - paper.R - paper.G - paper.B)
                 / (double)(ink.R + ink.G + ink.B - paper.R - paper.G - paper.B);
@@ -61,8 +51,8 @@ internal sealed class Palette
         }
         // Keep the material visible while ensuring the quieter title text remains readable
         // even when the system supplies the opposite extreme behind the title strip.
-        var muted = ColorOf("color." + Mode + ".muted");
-        int a = ColorOf("color." + Mode + ".glassFill").A;
+        var muted = Paint.Of("muted", dark);
+        int a = Paint.Of("glassFill", dark).A;
         byte behind = dark ? (byte)255 : (byte)0;
         for (; a < 255; a++)
         {

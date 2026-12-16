@@ -1,7 +1,9 @@
 import './Seats.css';
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { Icon, t, name, product, type Prefs } from '../ui';
-import type { Seat, Level } from '../types';
+import { Button, Choice, Heading, Input, Page, Row, RowGroup, Sheet } from '@hicancan/linen-ui';
+import { t, name, product, type Prefs } from '../ui';
+import type { Seat } from '../types';
+
 export function SeatPicker({
   label,
   second,
@@ -24,14 +26,8 @@ export function SeatPicker({
   const [kind, setKind] = useState(seat.kind),
     [url, setUrl] = useState(seat.kind === 'remote' ? seat.url : ''),
     [status, setStatus] = useState('');
-  const dlg = useRef<HTMLDialogElement>(null),
-    ac = useRef<AbortController | null>(null);
-  useEffect(() => {
-    dlg.current?.showModal();
-    return () => {
-      ac.current?.abort();
-    };
-  }, []);
+  const ac = useRef<AbortController | null>(null);
+  useEffect(() => () => ac.current?.abort(), []);
   const cancel = () => {
     ac.current?.abort();
     setStatus('');
@@ -45,6 +41,7 @@ export function SeatPicker({
     ac.current?.abort();
     const c = new AbortController();
     ac.current = c;
+    setUrl(value);
     setStatus('seat.remote.connecting');
     try {
       const ok = await probe(value, c.signal);
@@ -59,80 +56,64 @@ export function SeatPicker({
       if (!c.signal.aborted) setStatus('seat.remote.failed');
     }
   }
+  const human = name({ kind: 'human' }, second);
+  const check = (selected: boolean) => (
+    <span aria-hidden="true" className="selected-seat">
+      {selected && '✓'}
+    </span>
+  );
   return (
-    <dialog
-      ref={dlg}
-      className="picker glass"
-      onCancel={close}
-      onClick={(e) => {
-        if (e.target === dlg.current) {
-          const b = dlg.current!.getBoundingClientRect();
-          if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) close();
-        }
-      }}
+    <Sheet
+      title={label ? t('seat.title') + ' · ' + label : t('seat.remote.add')}
+      className="seat-picker"
+      closeLabel={t('action.cancel')}
+      onClose={close}
     >
-      <div className="picker-head">
-        <h2>{t(label ? 'seat.title' : 'seat.remote.add')}</h2>
-        {label && <span>{label}</span>}
-      </div>
       {label && (
-        <div className="seg" role="radiogroup" aria-label={label}>
-          {(['human', 'wuhui', 'remote'] as const).map((k) => (
-            <button
-              key={k}
-              aria-checked={kind === k}
-              role="radio"
-              onClick={() => {
-                cancel();
-                setKind(k);
-              }}
-            >
-              <Icon n={k === 'wuhui' ? 'engine' : k} />
-              {k === 'wuhui'
-                ? product.latin
-                : t(k === 'human' ? (second ? 'seat.opponent' : 'seat.you') : 'seat.remote')}
-            </button>
-          ))}
-        </div>
+        <Choice<Seat['kind']>
+          label={label}
+          selected={kind}
+          items={[
+            { key: 'human', label: human },
+            { key: 'wuhui', label: product.latin },
+            { key: 'remote', label: t('seat.remote') },
+          ]}
+          onSelect={(key) => {
+            cancel();
+            setKind(key);
+          }}
+        />
       )}
       {kind === 'wuhui' ? (
-        <div className="opts">
-          {(['novice', 'casual', 'club', 'expert', 'master'] as Level[]).map((l) => (
-            <button
-              className="opt"
-              aria-pressed={seat.kind === 'wuhui' && seat.level === l}
-              key={l}
-              onClick={() => select({ kind: 'wuhui', level: l })}
-            >
-              <div>
-                <b>{t('level.' + l)}</b>
-                <span>{t('level.' + l + '.note')}</span>
-              </div>
-            </button>
+        <RowGroup>
+          {(['novice', 'casual', 'club', 'expert', 'master'] as const).map((level) => (
+            <Row
+              key={level}
+              title={t('level.' + level)}
+              detail={t('level.' + level + '.note')}
+              trailing={check(seat.kind === 'wuhui' && seat.level === level)}
+              onClick={() => select({ kind: 'wuhui', level })}
+            />
           ))}
-        </div>
+        </RowGroup>
       ) : kind === 'human' ? (
-        <button
-          className="opt"
-          aria-pressed={seat.kind === 'human'}
-          onClick={() => select({ kind: 'human' })}
-        >
-          <b>{name({ kind: 'human' }, second)}</b>
-        </button>
+        <Button variant="primary" className="human-seat" onClick={() => select({ kind: 'human' })}>
+          {human} · {label}
+        </Button>
       ) : (
         <>
-          <div className="opts">
-            {urls.map((u) => (
-              <button
-                key={u}
-                className="opt"
-                aria-pressed={seat.kind === 'remote' && seat.url === u}
-                onClick={() => connect(u)}
-              >
-                {u}
-              </button>
-            ))}
-          </div>
+          {label && urls.length > 0 && (
+            <RowGroup>
+              {urls.map((u) => (
+                <Row
+                  key={u}
+                  title={u}
+                  onClick={() => void connect(u)}
+                  trailing={check(seat.kind === 'remote' && seat.url === u)}
+                />
+              ))}
+            </RowGroup>
+          )}
           <form
             className="add-endpoint"
             onSubmit={(e) => {
@@ -140,8 +121,10 @@ export function SeatPicker({
               void connect(url.trim());
             }}
           >
-            <input
-              className="field"
+            <Input
+              type="url"
+              required
+              data-initial-focus={!label || undefined}
               aria-label={t('seat.remote')}
               placeholder={t('seat.remote.placeholder')}
               value={url}
@@ -150,19 +133,21 @@ export function SeatPicker({
                 setUrl(e.target.value);
               }}
             />
-            <button className="btn" disabled={!url.trim()}>
+            <Button
+              type="submit"
+              variant="primary"
+              disabled={!url.trim()}
+              busy={status === 'seat.remote.connecting'}
+            >
               {t('action.done')}
-            </button>
+            </Button>
           </form>
-          <p role="status" className="cap">
+          <p role="status" className="muted">
             {status && t(status)}
           </p>
         </>
       )}
-      <button className="btn plain cancel-picker" onClick={close}>
-        {t('action.cancel')}
-      </button>
-    </dialog>
+    </Sheet>
   );
 }
 
@@ -181,103 +166,75 @@ export function Settings({
   add: () => void;
 }) {
   const offline = useSyncExternalStore(watchOffline, () => !!navigator.serviceWorker?.controller);
-  const group = (title: string, content: React.ReactNode) => (
-    <section className="group">
-      <h2>{t(title)}</h2>
-      <div className="list">{content}</div>
-    </section>
-  );
+  const options = [
+    ['legal', 'show_legal'],
+    ['suggestion', 'show_suggestion'],
+    ['coords', 'show_coords'],
+    ['details', 'show_details'],
+    ['haptics', 'haptics'],
+    ['sound', 'sound'],
+  ] as const;
   return (
     <main className="page settings">
-      <div className="page-head">
-        <h1>{t('nav.settings')}</h1>
-      </div>
-      {group(
-        'settings.appearance',
-        <div className="row">
-          <div className="seg" role="radiogroup" aria-label={t('settings.appearance')}>
-            {['system', 'light', 'dark'].map((v) => (
-              <button
-                key={v}
-                role="radio"
-                aria-checked={prefs.theme === v}
-                onClick={() => change({ theme: v })}
-              >
-                {t('settings.theme.' + v)}
-              </button>
-            ))}
-          </div>
-        </div>,
-      )}
-      {group(
-        'settings.board',
-        (
-          [
-            ['legal', 'show_legal'],
-            ['suggestion', 'show_suggestion'],
-            ['coords', 'show_coords'],
-            ['details', 'show_details'],
-            ...('vibrate' in navigator ? [['haptics', 'haptics']] : []),
-            ['sound', 'sound'],
-          ] as [keyof Prefs, string][]
-        ).map(([k, s]) => (
-          <label className="row" key={k}>
-            <b>{t('settings.' + s)}</b>
-            <input
-              className="switch"
-              type="checkbox"
-              checked={Boolean(prefs[k])}
-              onChange={(e) => change({ [k]: e.target.checked })}
-            />
-          </label>
-        )),
-      )}
-      {group(
-        'settings.engines',
-        <>
-          {!prefs.urls.length && (
-            <div className="row">
-              <span className="muted">{t('settings.engines.none')}</span>
-            </div>
+      <Page width="reading">
+        <Heading title={t('nav.settings')} />
+        <section>
+          <h2>{t('settings.appearance')}</h2>
+          <Choice
+            label={t('settings.appearance')}
+            items={['system', 'light', 'dark'].map((key) => ({ key, label: t('settings.theme.' + key) }))}
+            selected={prefs.theme}
+            onSelect={(theme) => change({ theme })}
+          />
+        </section>
+        <section>
+          <h2>{t('settings.board')}</h2>
+          {options.map(
+            ([key, text]) =>
+              (key !== 'haptics' || 'vibrate' in navigator) && (
+                <Row
+                  key={key}
+                  title={t('settings.' + text)}
+                  checked={prefs[key]}
+                  onClick={() => change({ [key]: !prefs[key] })}
+                />
+              ),
           )}
-          {prefs.urls.map((u) => (
-            <div className="row" key={u}>
-              <code>{u}</code>
-              <button className="btn" onClick={() => change({ urls: prefs.urls.filter((v) => v !== u) })}>
-                {t('action.remove')}
-              </button>
-            </div>
+        </section>
+        <section>
+          <h2>{t('settings.engines')}</h2>
+          {prefs.urls.map((url) => (
+            <Row
+              key={url}
+              title={<code>{url}</code>}
+              trailing={
+                <Button
+                  variant="danger"
+                  onClick={() => change({ urls: prefs.urls.filter((v) => v !== url) })}
+                >
+                  {t('action.remove')}
+                </Button>
+              }
+            />
           ))}
-          <div className="row">
-            <button className="btn" onClick={add}>
-              {t('seat.remote.add')}
-            </button>
-          </div>
-        </>,
-      )}
-      {group(
-        'settings.about',
-        <>
-          <div className="row">
-            <b>{t('app.tagline')}</b>
-            <span>{t('settings.version', { version: product.version })}</span>
-          </div>
-          <div className="row">
-            <b>{t('settings.offline')}</b>
-            <span role="status">{t(offline ? 'settings.ready' : 'settings.not_ready')}</span>
-          </div>
-          {[
-            ['settings.license', '/license.txt'],
-            ['settings.integration', '/protocol/'],
-            ['settings.other_clients', '/download/'],
-          ].map(([label, url]) => (
-            <a className="row" key={label} href={url}>
-              <b>{t(label)}</b>
-              <span>↗</span>
-            </a>
-          ))}
-        </>,
-      )}
+          <Row
+            title={t('seat.remote.add')}
+            detail={!prefs.urls.length && t('settings.engines.none')}
+            onClick={add}
+          />
+        </section>
+        <section>
+          <h2>{t('settings.about')}</h2>
+          <Row title={t('app.tagline')} value={t('settings.version', { version: product.version })} />
+          <Row
+            title={t('settings.offline')}
+            value={<span role="status">{t(offline ? 'settings.ready' : 'settings.not_ready')}</span>}
+          />
+          <Row title={t('settings.license')} href="/license.txt" />
+          <Row title={t('settings.integration')} href="/protocol/" />
+          <Row title={t('settings.other_clients')} href="/download/" />
+        </section>
+      </Page>
     </main>
   );
 }

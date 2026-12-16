@@ -15,6 +15,7 @@
     <!-- The file version is the product's, read from product.json. -->
     <Version>$([System.Text.RegularExpressions.Regex]::Match($([System.IO.File]::ReadAllText('$(MSBuildThisFileDirectory)..\product.json')), '"version":\s*"([^"]+)"').Groups[1].Value)</Version>
   </PropertyGroup>
+  <Import Project="..\node_modules\@hicancan\linen-ui\windows\Linen.UI.props" />
   <ItemGroup>
     <LinkerArg Include="/PDBALTPATH:$(AssemblyName).pdb" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="2.6.4"/>

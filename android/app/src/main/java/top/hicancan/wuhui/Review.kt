@@ -3,14 +3,14 @@ package top.hicancan.wuhui
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.*
+import androidx.compose.foundation.lazy.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
-import androidx.compose.ui.draw.*
-import androidx.compose.ui.graphics.*
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.*
+import dev.linen.ui.*
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
@@ -21,13 +21,13 @@ import kotlinx.coroutines.launch
 fun Review(t: Table, wide: Boolean) {
     val s = LocalSkin.current
     val v = t.review
-    var library by remember { mutableStateOf(false) }
+    var library by rememberSaveable { mutableStateOf(false) }
     if (library) Books(t) { library = false }
     key(t.studyFile, v?.index) {
         val board = rememberScrollState()
         val scope = rememberCoroutineScope()
-        var hidden by remember { mutableStateOf(false) }
-        var all by remember { mutableStateOf(false) }
+        var hidden by rememberSaveable { mutableStateOf(false) }
+        var all by rememberSaveable { mutableStateOf(false) }
         var listTail by remember(wide) { mutableStateOf<Int?>(null) }
         val canReturn = listTail != null && v?.draft == null && !hidden
         fun back() {
@@ -40,94 +40,72 @@ fun Review(t: Table, wide: Boolean) {
             scope.launch { board.scrollTo((board.maxValue - tail).coerceAtLeast(0)) }
         }
         BackHandler(!library && (hidden || canReturn), ::back)
-        Column(Modifier.fillMaxSize().padding(horizontal = s.gap("l"))) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+        Column(Modifier.fillMaxSize()) {
+            FlowRow(
+                Modifier.fillMaxWidth().padding(horizontal = s.gap("l")),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                if (canReturn)
-                    TextButton(onClick = ::back) {
-                        Glyph("prev", s.c("action"), Modifier.size(18.dp))
-                        Text(words("play.moves"))
-                    }
-                else
-                    TextButton(
-                        onClick = {
-                            t.refreshBooks()
-                            library = true
-                        }
-                    ) {
-                        Text(words("review.library"))
-                    }
+                if (canReturn) TextAction(words("play.moves"), ::back)
+                else TextAction(words("review.library"), { library = true })
                 Files(t)
             }
             if (t.loading) {
-                LinearProgressIndicator(Modifier.fillMaxWidth())
+                ProgressLine(words("review.analyzing"), Modifier.padding(horizontal = s.gap("l")))
                 return@Column
             }
-            if (v == null) return@Column
+            if (v == null) {
+                EmptyState(words("review.empty"), Modifier.padding(horizontal = s.gap("l"))) {
+                    ActionButton(words("review.paste"), onClick = { library = true })
+                }
+                return@Column
+            }
             fun jump(action: StudyAction) {
                 // The explanation above the list changes height when the user picks a move.
                 if (!wide && action !is StudyAction.Select) listTail = board.maxValue - board.value
                 t.act(action)
                 scope.launch { board.scrollTo(0) }
             }
-            @Composable
-            fun list() {
+            BoardPage(
+                wide,
+                board,
+                board = { height ->
+                    if (v.count > 1u)
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            IconButton(
+                                enabled = v.index > 0u,
+                                modifier =
+                                    Modifier.semantics {
+                                        contentDescription = s.d.text("review.prev_game")
+                                    },
+                                onClick = { jump(StudyAction.Select(v.index - 1u)) },
+                            ) {
+                                Glyph("prev", if (v.index > 0u) Ink.brand else Ink.faint)
+                            }
+                            Text(words("series.progress", "n" to v.index + 1u, "total" to v.count))
+                            IconButton(
+                                enabled = v.index + 1u < v.count,
+                                modifier =
+                                    Modifier.semantics {
+                                        contentDescription = s.d.text("review.next_game")
+                                    },
+                                onClick = { jump(StudyAction.Select(v.index + 1u)) },
+                            ) {
+                                Glyph("next", if (v.index + 1u < v.count) Ink.brand else Ink.faint)
+                            }
+                        }
+                    val limit =
+                        if (wide)
+                            (height - if (v.count > 1u) 122.dp else 62.dp).coerceAtLeast(184.dp)
+                        else s.d.num("size.boardMax").dp
+                    Position(t, v, limit, hidden) { hidden = it }
+                },
+            ) {
                 if (!hidden) Decisions(t, v, ::jump, all) { all = it }
             }
-            @Composable
-            fun stage(limit: Dp) {
-                if (v.count > 1u)
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        IconButton(
-                            enabled = v.index > 0u,
-                            onClick = { jump(StudyAction.Select(v.index - 1u)) },
-                        ) {
-                            Glyph("prev", s.c("action"))
-                        }
-                        Text(words("series.progress", "n" to v.index + 1u, "total" to v.count))
-                        IconButton(
-                            enabled = v.index + 1u < v.count,
-                            onClick = { jump(StudyAction.Select(v.index + 1u)) },
-                        ) {
-                            Glyph("next", s.c("action"))
-                        }
-                    }
-                Position(t, v, limit, hidden) { hidden = it }
-            }
-            if (wide)
-                Row(
-                    Modifier.fillMaxSize(),
-                    horizontalArrangement = Arrangement.spacedBy(s.gap("xl")),
-                ) {
-                    Column(
-                        Modifier.weight(1.1f).verticalScroll(board).padding(vertical = 8.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        stage(420.dp)
-                    }
-                    Column(
-                        Modifier.weight(1f)
-                            .verticalScroll(rememberScrollState())
-                            .padding(vertical = 8.dp)
-                    ) {
-                        list()
-                    }
-                }
-            else
-                Column(
-                    Modifier.fillMaxWidth().verticalScroll(board).padding(bottom = 18.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    stage(540.dp)
-                    list()
-                }
         }
     }
 }
@@ -157,7 +135,7 @@ private fun Design.moment(v: StudyView, a: AuditView): String =
     }
 
 @Composable
-private fun Position(
+private fun ColumnScope.Position(
     t: Table,
     v: StudyView,
     limit: Dp,
@@ -190,7 +168,7 @@ private fun Position(
             i == 0 -> d.text("review.start")
             else -> d.text("review.latest")
         }
-    var compare by remember(v.at) { mutableStateOf(false) }
+    var compare by rememberSaveable(v.at) { mutableStateOf(false) }
     var answer by remember(v.at) { mutableStateOf<UByte?>(null) }
     fun place(mv: UByte) {
         if (hidden) {
@@ -210,7 +188,13 @@ private fun Position(
         SideDisc(Side.WHITE)
         Text(p.whiteCount.toString())
     }
-    Board(t, Modifier.widthIn(max = limit).fillMaxWidth(), v, hidden, ::place)
+    Board(
+        t,
+        Modifier.align(Alignment.CenterHorizontally).widthIn(max = limit).fillMaxWidth(),
+        v,
+        hidden,
+        ::place,
+    )
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(s.gap("xs"))) {
         if (draft != null) {
             val passed = draft.plies.lastOrNull()?.mv?.toInt() == 64
@@ -241,54 +225,52 @@ private fun Position(
                 )
             if (g.result != null)
                 Caption(words("review.original", "result" to d.outcome(g, g.positions[i].turn)))
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                TextButton(
-                    onClick = {
-                        answer = null
-                        t.act(StudyAction.Return)
+            val forced = p.legal.singleOrNull()?.mv
+            FlowRow(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(s.gap("l")),
+            ) {
+                if (forced != null)
+                    ActionButton(words("review.play_move", "move" to d.square(forced)), true) {
+                        place(forced)
                     }
-                ) {
-                    Text(if (i < n) words("review.back", "n" to i + 1) else words("review.return"))
-                }
                 if (last >= 0)
-                    TextButton(
-                        onClick = {
+                    ActionButton(words("review.keep"), go = forced == null) {
+                        answer = null
+                        t.act(StudyAction.Keep)
+                    }
+                if (last >= 0)
+                    TextAction(
+                        words("review.undo"),
+                        {
                             answer = null
                             t.act(StudyAction.Undo)
-                        }
-                    ) {
-                        Text(words("review.undo"))
-                    }
-                p.legal.singleOrNull()?.mv?.let { mv ->
-                    Button(onClick = { place(mv) }) {
-                        Text(words("review.play_move", "move" to d.square(mv)))
-                    }
-                }
-            }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                if (last >= 0)
-                    FilledTonalButton(
-                        onClick = {
-                            answer = null
-                            t.act(StudyAction.Keep)
-                        }
-                    ) {
-                        Text(words("review.keep"))
-                    }
+                        },
+                    )
+                TextAction(
+                    if (i < n) words("review.back", "n" to i + 1) else words("review.return"),
+                    {
+                        answer = null
+                        t.act(StudyAction.Return)
+                    },
+                    muted = true,
+                )
                 if (draft.result == null)
-                    TextButton(onClick = t::practiceHere) { Text(words("review.practice")) }
+                    TextAction(words("review.practice"), t::practiceHere, muted = true)
             }
             return@Column
         }
         if (hidden) {
             Title(words("review.guess"), true)
-            TextButton(onClick = { conceal(false) }) { Text(words("review.show")) }
+            TextAction(words("review.show"), { conceal(false) })
             return@Column
         }
         Title(
             when {
                 a != null -> d.moment(v, a)
                 i == n && g.result != null -> d.result(g.result, p)
+                i < n && i >= v.openingLen.toInt() && p.legal.size > 1 && t.auditing ->
+                    d.text("review.pending")
                 p.legal.size == 1 -> d.text("review.forced", "move" to d.square(p.legal.first().mv))
                 p.legal.isEmpty() -> d.text("review.stopped", "side" to side)
                 else -> d.text("review.turn", "side" to side)
@@ -309,7 +291,7 @@ private fun Position(
             val detail =
                 when {
                     best == null -> d.text("review.unknown")
-                    c == null -> ""
+                    c == null || a.best == a.played -> ""
                     c.playedFlips == c.bestFlips ->
                         d.text("review.same_flips", "best" to best, "n" to c.bestFlips)
                     else ->
@@ -320,13 +302,10 @@ private fun Position(
                         )
                 }
             Text(first + detail)
-            if (c != null && a.best != null && best != null) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    TextButton(onClick = { compare = !compare }) { Text(words("review.compare")) }
-                    Button(onClick = { place(a.best) }) {
-                        Text(words("review.try_move", "move" to best))
-                    }
-                }
+            if (a.best != null && best != null)
+                ActionButton(words("review.try_move", "move" to best), true) { place(a.best) }
+            if (c != null && a.best != null && best != null && a.best != a.played) {
+                Disclosure(words("review.compare"), compare) { compare = it }
                 if (compare) {
                     Caption(words("review.value", "side" to side))
                     Text(
@@ -359,6 +338,8 @@ private fun Position(
                 listOf("first" to 0, "prev" to i - 1, "next" to i + 1, "last" to n).forEach {
                     (name, at) ->
                     IconButton(
+                        modifier =
+                            Modifier.semantics { contentDescription = d.text("action." + name) },
                         enabled = at in 0..n && at != i,
                         onClick = { t.act(StudyAction.Seek(at.toUInt())) },
                     ) {
@@ -367,12 +348,10 @@ private fun Position(
                 }
             }
         if (p.legal.isNotEmpty())
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                if (a?.best != null)
-                    TextButton(onClick = { conceal(true) }) { Text(words("review.quiz")) }
-                else
-                    TextButton(onClick = { t.act(StudyAction.Begin) }) { Text(words("review.try")) }
-                TextButton(onClick = t::practiceHere) { Text(words("review.practice")) }
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                if (a?.best != null) TextAction(words("review.quiz"), { conceal(true) })
+                else ActionButton(words("review.try"), true) { t.act(StudyAction.Begin) }
+                TextAction(words("review.practice"), t::practiceHere, muted = true)
             }
     }
 }
@@ -395,10 +374,16 @@ private fun Decisions(
             else -> d.side(side)
         }
     Column(
-        Modifier.fillMaxWidth().padding(vertical = s.gap("m")),
-        verticalArrangement = Arrangement.spacedBy(s.gap("s")),
+        Modifier.fillMaxWidth().topHairline(Ink.line).padding(vertical = s.gap("m")),
+        verticalArrangement = Arrangement.spacedBy(s.gap("m")),
     ) {
-        HorizontalDivider()
+        if (v.draft != null) {
+            if (v.draft.plies.isNotEmpty()) {
+                Title(words("review.try"))
+                Text(v.draft.plies.joinToString("  ") { d.square(it.mv) })
+            }
+            return@Column
+        }
         Title(
             if (v.black == null && v.white == null) words("review.original_moves")
             else
@@ -409,58 +394,53 @@ private fun Decisions(
                 )
         )
         if (g.result != null) Caption(d.result(g.result, g.positions.last()))
-        v.draft?.let { line ->
-            Text(line.plies.joinToString("  ") { d.square(it.mv) })
-            return@Column
-        }
         if (v.openingLen > 0u) Caption(words("review.opening", "n" to v.openingLen))
         if (v.decisions > 0u) {
-            Caption(
+            ProgressLine(
                 words("review.checked", "n" to v.rows.size, "total" to v.decisions) +
                     " · " +
-                    words("review.proved", "n" to v.losses.sumOf { it.proved })
+                    words("review.proved", "n" to v.losses.sumOf { it.proved }),
+                fraction = v.rows.size.toFloat() / v.decisions.toFloat(),
             )
-            LinearProgressIndicator(
-                progress = { v.rows.size.toFloat() / v.decisions.toFloat() },
-                modifier = Modifier.fillMaxWidth(),
-            )
-            for (i in setOf(v.lastChance, v.largest ?: v.largestKnown, v.previousLoss)) {
-                val a = v.rows.find { it.ply == i } ?: continue
-                Row(
-                    Modifier.fillMaxWidth()
-                        .background(
-                            if (i == v.at) s.c("actionContainer") else Color.Transparent,
-                            RoundedCornerShape(10.dp),
-                        )
-                        .clickable { jump(StudyAction.Seek(a.ply)) }
-                        .padding(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Caption(words("play.move_number", "n" to a.ply + 1u))
-                    Text(d.moment(v, a), Modifier.weight(1f))
-                    Caption(
-                        measured(a.bestValue, a.before) + " → " + measured(a.playedValue, a.after)
+            Column {
+                for (i in setOf(v.lastChance, v.largest ?: v.largestKnown, v.previousLoss)) {
+                    val a = v.rows.find { it.ply == i } ?: continue
+                    KeyRow(
+                        null,
+                        d.moment(v, a),
+                        words("play.move_number", "n" to a.ply + 1u),
+                        color = if (i == v.at) Ink.brand else Ink.text,
+                        chevron = true,
+                        trailing = {
+                            Caption(
+                                measured(a.bestValue, a.before) +
+                                    " → " +
+                                    measured(a.playedValue, a.after)
+                            )
+                        },
+                        onClick = { jump(StudyAction.Seek(a.ply)) },
                     )
                 }
             }
+            Chart(t, 120.dp, v) { jump(StudyAction.Seek(it.toUInt())) }
         }
-        if (v.decisions > 0u) Chart(t, 130.dp, v) { jump(StudyAction.Seek(it.toUInt())) }
         if (v.saved.isNotEmpty()) {
             Title(words("review.saved"))
-            v.saved.forEachIndexed { i, line ->
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        words("review.before", "n" to line.at + 1u) +
-                            "   " +
-                            line.moves.joinToString(" ") { d.square(it) },
-                        Modifier.weight(1f)
-                            .clickable { jump(StudyAction.Revisit(i.toUInt())) }
-                            .padding(vertical = 12.dp),
+            Column {
+                v.saved.forEachIndexed { i, line ->
+                    KeyRow(
+                        null,
+                        words("review.before", "n" to line.at + 1u),
+                        line.moves.joinToString(" ") { d.square(it) },
+                        trailing = {
+                            TextAction(
+                                words("action.remove"),
+                                { t.act(StudyAction.Remove(i.toUInt())) },
+                                muted = true,
+                            )
+                        },
+                        onClick = { jump(StudyAction.Revisit(i.toUInt())) },
                     )
-                    TextButton(onClick = { t.act(StudyAction.Remove(i.toUInt())) }) {
-                        Text(words("action.remove"))
-                    }
                 }
             }
         }
@@ -468,50 +448,45 @@ private fun Decisions(
             if (g.plies.size > v.openingLen.toInt()) Caption(words("review.untouched"))
             return@Column
         }
-        Row(
-            Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             Title(words("review.decisions"))
-            TextButton(onClick = { showAll(!all) }) {
-                Text(words(if (all) "review.key" else "review.all"))
-            }
+            TextFilter(
+                words("review.decisions"),
+                listOf(false to words("review.key"), true to words("review.all")),
+                all,
+                onSelect = showAll,
+            )
         }
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(s.gap("s"))) {
-            for (loss in v.losses) Surface(
-                Modifier.weight(1f),
-                color = s.c("surface"),
-                shape = RoundedCornerShape(d.num("radius.card").dp),
-            ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(s.gap("m"))) {
+            for (loss in v.losses) {
                 Column(
-                    Modifier.padding(s.gap("m")),
+                    Modifier.weight(1f),
                     verticalArrangement = Arrangement.spacedBy(s.gap("xs")),
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(s.gap("s")),
                     ) {
                         SideDisc(loss.side)
                         Text(d.side(loss.side))
                     }
-                    if (loss.checked > 0u)
+                    if (loss.checked > 0u) {
+                        val discs = discInteger(loss.cents / 100.0)
                         Text(
                             if (loss.proved == loss.checked)
                                 words(
                                     "review.total_lost",
-                                    "discs" to discInteger(loss.cents / 100.0),
+                                    "discs" to discs,
                                     "count" to loss.mistakes,
                                 )
                             else
                                 words(
                                     "review.loss",
-                                    "n" to
-                                        ((if (loss.lower != loss.upper) "≈" else "") +
-                                            discInteger(loss.cents / 100.0)),
+                                    "n" to ((if (loss.lower != loss.upper) "≈" else "") + discs),
                                 ),
-                            fontSize = d.num("type.label.size").sp,
+                            style = MaterialTheme.typography.labelMedium,
                         )
+                    }
                     if (loss.lower < loss.upper && loss.lower > 0)
                         Caption(words("review.minimum", "n" to loss.lower / 100))
                 }
@@ -521,39 +496,36 @@ private fun Decisions(
             Caption(words("review.estimates"))
         val rows = if (all) v.rows.sortedBy { it.ply } else v.rows.filter { it.regret > 0 }
         if (v.rows.size == v.decisions.toInt() && rows.isEmpty()) Caption(words("review.none"))
-        rows.forEach { a ->
-            Column(
-                Modifier.fillMaxWidth()
-                    .clickable { jump(StudyAction.Seek(a.ply)) }
-                    .padding(vertical = s.gap("s"))
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    SideDisc(a.side)
-                    Text(
-                        words("review.position", "n" to a.ply + 1u, "move" to d.square(a.played)),
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    if (a.best != null && a.best != a.played)
-                        Caption(
-                            words(
+        Column {
+            rows.forEach { a ->
+                val best =
+                    a.best
+                        ?.takeIf { it != a.played }
+                        ?.let {
+                            d.text(
                                 if (a.bestProved && a.loss.lower > 0) "review.better"
                                 else "play.suggest",
-                                "move" to d.square(a.best),
+                                "move" to d.square(it),
                             )
-                        )
-                }
-                Text(
+                        }
+                val loss =
                     if (a.loss.upper == 0) words("review.zero")
                     else
                         words(
                             "review.mistake",
                             "discs" to
-                                (if (a.loss.proved) "" else "≈") + discInteger(a.regret / 100.0),
-                        ),
-                    color = s.c(if (a.regret > 0) "regret" else "muted"),
+                                ((if (a.loss.proved) "" else "≈") + discInteger(a.regret / 100.0)),
+                        )
+                KeyRow(
+                    null,
+                    words("review.position", "n" to a.ply + 1u, "move" to d.square(a.played)),
+                    note = best,
+                    color = if (a.ply == v.at) Ink.brand else Ink.text,
+                    leading = { SideDisc(a.side) },
+                    trailing = {
+                        Plain(loss, 13.sp, if (a.regret > 0) s.c("regret") else Ink.muted)
+                    },
+                    onClick = { jump(StudyAction.Seek(a.ply)) },
                 )
             }
         }
@@ -562,99 +534,99 @@ private fun Decisions(
 
 @Composable
 private fun Books(t: Table, close: () -> Unit) {
-    var position by remember { mutableStateOf("") }
+    var position by rememberSaveable { mutableStateOf("") }
+    var invalid by rememberSaveable { mutableStateOf(false) }
+    var diagram by rememberSaveable { mutableStateOf(t.review == null) }
     var removing by remember { mutableStateOf<File?>(null) }
     val format = remember { DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.MEDIUM) }
-    AlertDialog(
-        onDismissRequest = close,
-        title = { Title(words("review.library")) },
-        text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                TextButton(
+    val s = LocalSkin.current
+    fun name(file: File) = format.format(Date(file.lastModified()))
+    LaunchedEffect(t) { t.refreshBooks() }
+    PlainSheet(words("review.library"), close) {
+        LazyColumn(Modifier.imePadding().weight(1f, fill = false)) {
+            item {
+                KeyRow(
+                    null,
+                    words("review.current"),
+                    chevron = true,
+                    leading = { LineIcon("BookOpen") },
                     onClick = {
                         close()
                         t.current()
-                    }
-                ) {
-                    Text(words("review.current"))
-                }
-                OutlinedTextField(
-                    position,
-                    { position = it },
-                    label = { Text(words("review.paste")) },
+                    },
                 )
-                TextButton(
-                    onClick = {
+                Disclosure(words("review.paste"), diagram, Modifier.topHairline(Ink.line)) {
+                    diagram = it
+                }
+            }
+            if (diagram)
+                item {
+                    Field(
+                        position,
+                        words("review.diagram"),
+                        {
+                            position = it
+                            invalid = false
+                        },
+                        help = words("review.format"),
+                        problem = if (invalid) words("review.invalid") else null,
+                        minLines = 2,
+                        maxLines = 4,
+                    )
+                    ActionButton(
+                        words("review.open"),
+                        true,
+                        Modifier.padding(vertical = s.gap("s")),
+                        enabled = position.isNotBlank(),
+                    ) {
                         runCatching {
                             t.diagram(position)
                             close()
                         }
-                            .onFailure { t.errorKey = "review.invalid" }
-                    },
-                    enabled = position.isNotBlank(),
-                ) {
-                    Text(words("review.diagram"))
-                }
-                for (file in t.books) Row(
-                    Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        format.format(Date(file.lastModified())),
-                        Modifier.weight(1f)
-                            .clickable {
-                                close()
-                                t.open(file)
-                            }
-                            .padding(vertical = 14.dp),
-                    )
-                    if (file != t.studyFile)
-                        TextButton(onClick = { removing = file }) { Text(words("action.remove")) }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = close) { Text(words("action.done")) } },
-    )
-    removing?.let { file ->
-        AlertDialog(
-            onDismissRequest = { removing = null },
-            text = {
-                Text(
-                    words(
-                        "review.confirm_remove",
-                        "title" to format.format(Date(file.lastModified())),
-                    )
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        t.remove(file)
-                        removing = null
+                            .onFailure { invalid = true }
                     }
-                ) {
-                    Text(words("action.remove"))
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { removing = null }) { Text(words("action.cancel")) }
-            },
-        )
-    }
-}
-
-@Composable
-private fun SideDisc(side: Side) {
-    val s = LocalSkin.current
-    val mat = "board.disc." + if (side == Side.BLACK) "black." else "white."
-    Spacer(
-        Modifier.size(15.dp)
-            .clip(CircleShape)
-            .background(
-                Brush.radialGradient(
-                    listOf(s.d.color(mat + "lit"), s.d.color(mat + "mid"), s.d.color(mat + "core"))
+            items(t.books, key = { it.name }) { file ->
+                val current = file == t.studyFile
+                val summary by
+                    produceState(s.d.text("review.file"), file) {
+                        value = t.bookSummary(file)
+                    }
+                KeyRow(
+                    null,
+                    summary,
+                    note = name(file),
+                    color = if (current) Ink.brand else Ink.text,
+                    trailing =
+                        if (current) null
+                        else
+                            ({
+                                TextAction(
+                                    words("action.remove"),
+                                    { removing = file },
+                                    muted = true,
+                                )
+                            }),
+                    onClick = {
+                        close()
+                        if (!current) t.open(file)
+                    },
                 )
-            )
-            .border(1.dp, s.c("faint"), CircleShape)
-    )
+            }
+        }
+        TextAction(words("action.done"), close)
+    }
+    removing?.let { file ->
+        ConfirmDialog(
+            words("action.remove"),
+            words("review.confirm_remove", "title" to name(file)),
+            words("action.remove"),
+            words("action.cancel"),
+            { removing = null },
+            destructive = true,
+        ) {
+            t.remove(file)
+            removing = null
+        }
+    }
 }

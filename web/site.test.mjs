@@ -8,13 +8,11 @@ const file = (name) => new URL(name, import.meta.url);
 
 test('the uploaded directory is self-contained and misses never return the board', async (t) => {
   const identity = JSON.parse(await readFile(file('../product.json'), 'utf8'));
-  const config = JSON.parse(await readFile(file('./wrangler.jsonc'), 'utf8'));
-  assert.equal(config.assets.directory, './dist');
-  assert.equal(config.assets.not_found_handling, '404-page');
-  assert.deepEqual(config.routes, [{ pattern: new URL(identity.origin).hostname, custom_domain: true }]);
-  const redirects = (await readFile(file('./dist/_redirects'), 'utf8')).split(/\r?\n/);
+  const config = JSON.parse(await readFile(file('./dist/edgeone.json'), 'utf8'));
   for (const path of ['/download', '/protocol']) {
-    assert(redirects.includes(`${path} ${path}/ 301`));
+    assert.deepEqual(config.redirects.find((r) => r.source === path), {
+      source: path, destination: path + '/', statusCode: 301,
+    });
   }
   assert.deepEqual(await readFile(file('./dist/license.txt')), await readFile(file('../LICENSE')));
   const release = JSON.parse(await readFile(file('./dist/product.json'), 'utf8'));
@@ -23,6 +21,7 @@ test('the uploaded directory is self-contained and misses never return the board
   assert.deepEqual(published, identity);
   assert.equal(downloads.android, `${identity.downloadOrigin}/android/wuhui-${identity.version}.apk`);
   assert.equal(downloads.windows, `${identity.downloadOrigin}/windows/${identity.id}-win-Setup.exe`);
+  assert.equal(downloads.portable, `${identity.downloadOrigin}/windows/${identity.id}-win-Portable.zip`);
   assert.equal(downloads.source, `${identity.downloadOrigin}/source/wuhui-${identity.version}-source.zip`);
   for (const url of Object.values(downloads)) assert(download.includes(`href="${url}"`));
   const board = await readFile(file('./dist/index.html'), 'utf8');

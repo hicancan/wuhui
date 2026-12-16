@@ -14,8 +14,8 @@ header { height: 56px; padding: 0 28px; display: flex; align-items: center; just
   color: var(--ink); background: var(--surface); font: var(--label); }
 .button:hover { background: var(--surfaceSunken); }
 .plain { background: none; }
-.primary { background: var(--action); color: var(--onAction); }
-.primary:hover { background: color-mix(in srgb, var(--action) 90%, var(--ink)); }
+.primary { background: var(--brand); color: var(--onBrand); }
+.primary:hover { background: color-mix(in srgb, var(--brand) 90%, var(--ink)); }
 footer { display: flex; justify-content: center; flex-wrap: wrap; gap: var(--s) 28px; padding: 28px var(--xl) 40px; border-top: 1px solid var(--line); }
 footer { font: var(--caption); color: var(--muted); }
 @media (--compact) {

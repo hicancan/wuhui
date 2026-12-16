@@ -47,12 +47,23 @@ export function ScoreGraph({ view, rows, at, hover, onHover, jump }: Props) {
         aria-valuemin={0}
         aria-valuemax={n}
         aria-valuenow={at}
+        aria-valuetext={
+          at < n ? t('review.before', { n: at + 1 }) : t(g.result ? 'review.end' : 'review.latest')
+        }
         tabIndex={0}
         onKeyDown={(e) => {
-          if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-            e.preventDefault();
-            jump(Math.min(n, Math.max(0, at + (e.key === 'ArrowLeft' ? -1 : 1))), e.currentTarget);
-          }
+          const keys: Record<string, number> = {
+            Home: 0,
+            End: n,
+            ArrowLeft: at - 1,
+            ArrowDown: at - 1,
+            ArrowRight: at + 1,
+            ArrowUp: at + 1,
+          };
+          const index = keys[e.key];
+          if (index == null) return;
+          e.preventDefault();
+          jump(Math.min(n, Math.max(0, index)), e.currentTarget);
         }}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -86,7 +97,7 @@ export function ScoreGraph({ view, rows, at, hover, onHover, jump }: Props) {
                 cx={d.x}
                 cy={d.y}
                 r={d.exact ? 2.5 : 1.9}
-                fill={d.exact ? 'var(--action)' : 'var(--muted)'}
+                fill={d.exact ? 'var(--brand)' : 'var(--muted)'}
               />
             </g>
           );
@@ -103,25 +114,28 @@ export function ScoreGraph({ view, rows, at, hover, onHover, jump }: Props) {
 }
 export function Moves({ view, at, hover, onHover, jump }: Props) {
   const box = useRef<HTMLDivElement>(null);
+  // A move, its value and the position where the player chose it all share one index.
+  const selected = Math.min(hover ?? at, view.plies.length - 1);
   useEffect(() => {
     const b = box.current,
-      el = b?.children[(hover ?? at) - 1] as HTMLElement | undefined;
+      el = b?.children[selected] as HTMLElement | undefined;
     if (b && el) {
-      const y = el.offsetTop - b.offsetTop;
+      const y = el.offsetTop;
       if (y < b.scrollTop) b.scrollTop = y;
       else if (y + el.offsetHeight > b.scrollTop + b.clientHeight)
         b.scrollTop = y + el.offsetHeight - b.clientHeight;
     }
-  }, [at, hover]);
+  }, [selected]);
   return (
     <div className="moves" ref={box} onMouseLeave={() => onHover(null)}>
       {view.plies.map((p, i) => (
         <button
           key={i}
-          className={'mv ' + ((hover ?? at) === i + 1 ? 'on' : '')}
-          onFocus={() => onHover(i + 1)}
+          className={'mv ' + (selected === i ? 'on' : '')}
+          aria-current={at === i ? 'step' : undefined}
+          onFocus={() => onHover(i)}
           onBlur={() => onHover(null)}
-          onMouseEnter={() => onHover(i + 1)}
+          onMouseEnter={() => onHover(i)}
           aria-label={t('review.position', { n: i + 1, move: sq(p.mv) })}
           onClick={(e) => jump(i, e.currentTarget)}
         >

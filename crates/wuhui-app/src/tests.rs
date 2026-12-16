@@ -511,9 +511,14 @@ fn a_series_swaps_colours_and_keeps_the_score() {
 fn the_plan_defines_both_the_schedule_and_the_clock() {
     let SeriesOptions {
         plan,
+        preview,
         openings,
         max_seconds,
     } = series_options();
+    let first_game = Series::new(plan.clone()).unwrap().game().view();
+    assert_eq!(first_game.positions.last(), Some(&preview));
+    assert_eq!(first_game.black, plan.a);
+    assert_eq!(first_game.white, plan.b);
     assert_eq!(plan.pairs, 1);
     assert_eq!(plan.seconds, 2);
     for (first, pairs, seconds) in [

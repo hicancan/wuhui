@@ -2,7 +2,7 @@
 //! the running score. Pairing and scoring are the kernel's, the same as `wuhui match`.
 
 use crate::archive::{Archive, Chapter};
-use crate::{Level, Match, Seat, WuhuiError, xot};
+use crate::{Level, Match, PositionView, Seat, WuhuiError, xot};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +25,8 @@ pub struct SeriesPlan {
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SeriesOptions {
     pub plan: SeriesPlan,
+    /// The first opening, without a live game or a running clock.
+    pub preview: PositionView,
     pub openings: u32,
     pub max_seconds: u32,
 }
@@ -33,18 +35,23 @@ const MAX_SECONDS: u32 = 60;
 
 #[cfg_attr(feature = "uniffi", uniffi::export)]
 pub fn series_options() -> SeriesOptions {
-    SeriesOptions {
-        plan: SeriesPlan {
-            a: Seat::Wuhui {
-                level: Level::Novice,
-            },
-            b: Seat::Wuhui {
-                level: Level::Casual,
-            },
-            first: 0,
-            pairs: 1,
-            seconds: 2,
+    let plan = SeriesPlan {
+        a: Seat::Wuhui {
+            level: Level::Novice,
         },
+        b: Seat::Wuhui {
+            level: Level::Casual,
+        },
+        first: 0,
+        pairs: 1,
+        seconds: 2,
+    };
+    let preview = crate::view::positions(&xot()[plan.first as usize])
+        .pop()
+        .expect("a record includes its initial position");
+    SeriesOptions {
+        plan,
+        preview,
         openings: xot().len() as u32,
         max_seconds: MAX_SECONDS,
     }

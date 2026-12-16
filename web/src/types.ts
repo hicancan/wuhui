@@ -174,6 +174,7 @@ export interface SeriesPlan {
 }
 export interface SeriesOptions {
   plan: SeriesPlan;
+  preview: PositionView;
   openings: number;
   max_seconds: number;
 }
@@ -190,7 +191,7 @@ export interface SeriesView {
 }
 /** Worker commands: payload and result. */
 export interface Commands {
-  init: [undefined, GameView];
+  init: [WebAssembly.Module, GameView];
   series_options: [undefined, SeriesOptions];
   start_series: [SeriesPlan, GameView];
   advance_series: [undefined, GameView];

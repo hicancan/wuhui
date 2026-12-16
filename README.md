@@ -4,6 +4,8 @@
 
 ![无悔对局。打开提示后，棋盘在各个落点标出行棋方的预计子差](README.assets/play.png)
 
+[在线对局](https://wuhui.hicancan.top/) · [安装包和源码](https://wuhui.hicancan.top/download/) · [远程引擎协议](https://wuhui.hicancan.top/protocol/)
+
 ## 试一手
 
 把 [两局示例棋谱](bench/chance.games) 导入「复盘」，选第一局的第 59 手。你执黑，盘面还剩两个空格。D8 和 H4 都翻四子。先点「自己再想想」，选一个落点。
@@ -15,7 +17,7 @@
 
 ![从第 59 手比较两条变化，原局、替代走法和整盘失分分开显示](README.assets/review.png)
 
-三个客户端共用棋规、裁判、引擎和棋谱。各自的构建与操作说明见 [网页](web/README.md)、[Android](android/README.md)、[Windows](windows/README.md)。在「对局」里点棋手可以换人、选择棋力或接入[远程引擎](docs/protocol.md)。「对抗赛」把同一开局交换黑白下两盘。长赛可以选「下完这组就停」，双方下完本组的两盘才收尾。「复盘」也可以从一幅棋图开始。
+三个客户端共用棋规、裁判、引擎和棋谱。通用控件采用 [Linen UI](https://github.com/hicancan/linen-ui)，在仓库根目录运行 `npm ci` 即可为三端准备同一份依赖。各自的构建与操作说明见 [网页](web/README.md)、[Android](android/README.md)、[Windows](windows/README.md)。在「对局」里点棋手可以换人、选择棋力或接入[远程引擎](docs/protocol.md)。「对抗赛」把同一开局交换黑白下两盘。长赛可以选「下完这组就停」，双方下完本组的两盘才收尾。「复盘」也可以从一幅棋图开始。
 
 ## 子差、选着与失分
 

@@ -4,15 +4,16 @@
 
 ## 构建
 
-准备 JDK 21、Android SDK 36、Build Tools 36.1.0、NDK 28.2.13676358、cargo-ndk，以及 Rust 的 `aarch64-linux-android` 和 `x86_64-linux-android` 目标。设置 `JAVA_HOME` 和 `ANDROID_HOME`，从仓库根目录执行。
+准备 Node.js、JDK 21、Android SDK 36、Build Tools 36.1.0、NDK 28.2.13676358、cargo-ndk，以及 Rust 的 `aarch64-linux-android` 和 `x86_64-linux-android` 目标。设置 `JAVA_HOME` 和 `ANDROID_HOME`，从仓库根目录执行。
 
 ```powershell
+npm ci
 & ./android/kernel.ps1
 Set-Location android
 ./gradlew.bat :app:assembleDebug :app:assembleDebugAndroidTest :app:lintRelease :app:assembleRelease
 ```
 
-`kernel.ps1` 生成 Kotlin 绑定和两个架构的动态库。NDK 位于其他目录时传 `-NdkPath`。Gradle 从 [product.json](../product.json) 读取应用标识、版本和最低系统要求。
+`npm ci` 从根目录的锁文件安装 Linen UI。Gradle 直接编译其中的 Compose 组件与 Android 设计变量。`kernel.ps1` 生成 Kotlin 绑定和两个架构的动态库。NDK 位于其他目录时传 `-NdkPath`。Gradle 从 [product.json](../product.json) 读取应用标识、版本和最低系统要求。
 
 `app/build/outputs/apk/release/app-release-unsigned.apk` 是未签名的发行包。用仓库外的发行密钥和 [apksigner](https://developer.android.com/tools/apksigner) 签名。显式关闭 v1 和 v4，启用 v2 和 v3。密码从标准输入传入，不写进参数、日志或项目文件。下载目录使用 `android/wuhui-<版本>.apk`。
 
@@ -28,9 +29,9 @@ adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.
 adb shell am instrument -w top.hicancan.wuhui.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-[交互测试](app/src/androidTest/java/top/hicancan/wuhui/PlayThrough.kt)覆盖实际棋格点击、自动对弈、回合失效、换色比赛、规定开局与复盘。另有两种需要外部输入的路径，不传参数时会跳过。
+[交互测试](app/src/androidTest/java/top/hicancan/wuhui/PlayThrough.kt)覆盖实际点格落子、自动对弈、回合失效、开局预览与换色、对局复盘与试走、粘贴局面和设置。传 `-e capture true` 时，截图保存到测试应用的 `files/acceptance/`。另有两种需要外部输入的路径，不传参数时会跳过。
 
-- 在 `-w` 后加 `-e remote ws://10.0.2.2:9001`，让模拟器连接主机上已启动的 `wuhui serve --bind 127.0.0.1:9001`。检验连接失败不会换人，接通后可下完整一盘，断线不会产生虚构子差。
+- 在主机启动 `wuhui serve --bind 127.0.0.1:9001`，用 `adb reverse tcp:9001 tcp:9001` 把测试设备端口接到主机，在 `-w` 后加 `-e remote ws://127.0.0.1:9001`。检验连接失败不会换人，接通后可下完整一盘，断线不会产生虚构子差。测试后执行 `adb reverse --remove tcp:9001`。
 - 在 `-w` 后加 `-e fixture <文件名>`，提供一份能从系统选择器打开的 54 手棋谱，下一手 H8 须迫使对方停手。
 
 [性能配置](profile/src/main/java/top/hicancan/wuhui/profile/BoardProfile.kt)分别采集冷启动与对局。需要重新采集时，连接专用测试设备执行 `./gradlew.bat :app:generateReleaseBaselineProfile`，再构建发行包。

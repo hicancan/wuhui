@@ -436,7 +436,9 @@ class Table(app: Application) : AndroidViewModel(app) {
                 if (study != null) inspect()
                 else {
                     val saved = prefs.getString("study", null)
-                    if (saved != null) open(library.file(saved)) else current()
+                    if (saved != null) open(library.file(saved))
+                    else if (practice.view.plies.isNotEmpty() || practice.view.result != null)
+                        current()
                 }
         }
     }
@@ -444,6 +446,31 @@ class Table(app: Application) : AndroidViewModel(app) {
     fun refreshBooks() {
         viewModelScope.launch { books = library.books() }
     }
+
+    /** Read only the visible shelf entries. The portable record owns the score and length. */
+    suspend fun bookSummary(file: File): String =
+        try {
+            val bytes = library.read(file, null)
+            val v = withContext(Dispatchers.Default) { Study.open(bytes).use { it.view() } }
+            val g = v.original
+            val p = g.positions.last()
+            when {
+                v.count > 1u -> design.text("series.games", "n" to v.count)
+                g.plies.isEmpty() ->
+                    design.text("review.start") +
+                        " · " +
+                        design.text("review.turn", "side" to design.side(p.turn))
+                else ->
+                    listOfNotNull(
+                            design.text("review.record", "n" to g.plies.size),
+                            g.result?.let { design.result(it, p) },
+                        )
+                        .joinToString(" · ")
+            }
+        } catch (e: Exception) {
+            if (e is CancellationException) throw e
+            design.text("review.file_failed")
+        }
 
     fun remove(file: File) {
         if (file != studyFile) {

@@ -1,4 +1,5 @@
 using System.Numerics;
+using Linen.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -288,18 +289,13 @@ internal sealed partial class Board : Grid
                     );
                 if (best)
                 {
-                    var ring = Circle(
-                        x,
-                        y,
-                        d,
-                        new SolidColorBrush(Microsoft.UI.Colors.Transparent)
-                    );
+                    var ring = Circle(x, y, d, Paint.Clear);
                     ring.Stroke = moveTone;
                     ring.StrokeThickness = C * N("board.marks.recommended.ring");
                 }
                 if (loss?.Best != null && sq == loss.Played && loss.Played != loss.Best)
                 {
-                    var ink = Solid("color.$.regret");
+                    var ink = Paint.Brush("regret");
                     Circle(x, y, d, moveTone, .24);
                     foreach (int sign in new[] { -1, 1 })
                         Put(
@@ -318,29 +314,28 @@ internal sealed partial class Board : Grid
                 }
                 if (loss != null && sq == loss.Best)
                 {
-                    var mark = Circle(
-                        x,
-                        y,
-                        d,
-                        new SolidColorBrush(Microsoft.UI.Colors.Transparent)
-                    );
+                    var mark = Circle(x, y, d, Paint.Clear);
                     mark.Stroke = moveTone;
                     mark.StrokeThickness = C * N("board.marks.recommended.ring");
                 }
                 if (play != null)
                 {
-                    var hit = new Button
+                    var hit = new Tap(
+                        Paint.Clear,
+                        Paint.Mix("legal-hover", _ => Paint.Alpha(Microsoft.UI.Colors.White, .12))
+                    )
                     {
                         Width = C,
                         Height = C,
-                        Padding = new(0),
-                        Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
-                        BorderThickness = new(0),
-                        Opacity = .17,
+                        CornerRadius = new(C / 2),
+                        FocusVisualPrimaryBrush = Solid("board.disc.white.lit"),
+                        FocusVisualSecondaryBrush = Solid("board.disc.black.core"),
                     };
                     AutomationProperties.SetAutomationId(hit, "square-" + sq);
                     AutomationProperties.SetName(hit, Table.Square((byte)sq));
-                    AutomationProperties.SetHelpText(hit, T("play.legal", ("n", placement.Flips)));
+                    var help = T("play.legal", ("n", placement.Flips));
+                    AutomationProperties.SetHelpText(hit, help);
+                    ToolTipService.SetToolTip(hit, Table.Square((byte)sq) + " · " + help);
                     hit.Click += (_, _) => play((byte)sq);
                     Put(hit, x - C / 2, y - C / 2);
                 }

@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { Button } from '@hicancan/linen-ui';
 import { t, sq, Icon, resultText, type Prefs } from '../ui';
 import type { StudyView, StudyAction, Side, LineView, AuditView } from '../types';
 import { discText, measured, point } from '../display';
@@ -83,9 +84,9 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
     act({ kind: 'place', mv });
   };
   const move = (mv: number, tryIt = false) => (
-    <button className="btn primary" onClick={() => place(mv)}>
+    <Button variant="primary" onClick={() => place(mv)}>
       {t(tryIt ? 'review.try_move' : 'review.play_move', { move: sq(mv) })}
-    </button>
+    </Button>
   );
   const next = d?.plies.length && p.legal.length === 1 ? p.legal[0].mv : null;
   const original = g.result ? t('review.original', { result: outcome(g, g.positions[at].turn) }) : '';
@@ -103,10 +104,10 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
     <section className="review-board">
       <div className="position-header">
         {back && !d && !concealed && (
-          <button className="btn plain back-to-list" onClick={back}>
+          <Button variant="text" className="back-to-list" onClick={back}>
             <Icon n="prev" />
             {t('play.moves')}
-          </button>
+          </Button>
         )}
         <strong>{title}</strong>
         <span>
@@ -149,48 +150,45 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
                 {next != null && t('review.only', { move: sq(next) })}
               </p>
             )}
-            {d.plies.length > 0 && !passed && (
-              <p className="line-seq">{d.plies.map((p) => sq(p.mv)).join('　')}</p>
-            )}
+
             {original && <p>{original}</p>}
             <div className="actions">
-              <button
-                className="btn plain"
+              <Button
+                variant="text"
                 onClick={() => {
                   setAnswer(null);
                   act({ kind: 'return' });
                 }}
               >
                 {t(at < n ? 'review.back' : 'review.return', { n: at + 1 })}
-              </button>
+              </Button>
               {d.plies.length > 0 && (
-                <button
-                  className="btn"
+                <Button
                   onClick={() => {
                     setAnswer(null);
                     act({ kind: 'undo' });
                   }}
                 >
                   {t('review.undo')}
-                </button>
+                </Button>
               )}
               {next != null && move(next)}
             </div>
             {!!d.plies.length && (
               <div className="actions">
-                <button
-                  className={'btn ' + (d.result ? 'primary' : '')}
+                <Button
+                  variant={next == null ? 'primary' : 'plain'}
                   onClick={() => {
                     setAnswer(null);
                     act({ kind: 'keep' });
                   }}
                 >
                   {t('review.keep')}
-                </button>
+                </Button>
                 {!d.result && (
-                  <button className="btn plain" onClick={practice}>
+                  <Button variant="text" onClick={practice}>
                     {t('review.practice')}
-                  </button>
+                  </Button>
                 )}
               </div>
             )}
@@ -200,9 +198,7 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
             <h2>{t('review.guess')}</h2>
             <div className="actions">
               <span>{t('review.turn', { side: turn })}</span>
-              <button className="btn" onClick={() => conceal(false)}>
-                {t('review.show')}
-              </button>
+              <Button onClick={() => conceal(false)}>{t('review.show')}</Button>
             </div>
           </>
         ) : (
@@ -231,13 +227,14 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
                 {other != null && (
                   <>
                     <div className="actions">
-                      <button
-                        className="btn plain"
+                      <Button
+                        variant="text"
+                        className="linen-disclosure"
                         aria-expanded={compared}
                         onClick={() => compare(!compared)}
                       >
-                        {t('review.compare')} {compared ? '⌃' : '⌄'}
-                      </button>
+                        {t('review.compare')}
+                      </Button>
                       {move(other, true)}
                     </div>
                     {compared && (
@@ -269,9 +266,7 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
                   </>
                 )}
                 {other == null && canPlace && (
-                  <button className="btn" onClick={() => act({ kind: 'begin' })}>
-                    {t('review.try')}
-                  </button>
+                  <Button onClick={() => act({ kind: 'begin' })}>{t('review.try')}</Button>
                 )}
               </>
             ) : (
@@ -284,11 +279,7 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
                     {at >= v.opening_len && p.legal.length > 1 ? t('review.pending') : ''}
                   </p>
                 )}
-                {canPlace && (
-                  <button className="btn" onClick={() => act({ kind: 'begin' })}>
-                    {t('review.try')}
-                  </button>
-                )}
+                {canPlace && <Button onClick={() => act({ kind: 'begin' })}>{t('review.try')}</Button>}
               </>
             )}
           </>
@@ -299,15 +290,15 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
           {n > 0 && (
             <div className="stepper">
               {(['first', 'prev'] as const).map((v, i) => (
-                <button
-                  className="btn icon-btn"
+                <Button
+                  className="icon-btn"
                   key={v}
                   disabled={at === 0}
                   aria-label={t('action.' + v)}
                   onClick={() => seek(i ? at - 1 : 0)}
                 >
                   <Icon n={v} />
-                </button>
+                </Button>
               ))}
               <input
                 aria-label={t('play.moves')}
@@ -318,28 +309,28 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
                 onChange={(e) => seek(+e.target.value)}
               />
               {(['next', 'last'] as const).map((v, i) => (
-                <button
-                  className="btn icon-btn"
+                <Button
+                  className="icon-btn"
                   key={v}
                   disabled={at === n}
                   aria-label={t('action.' + v)}
                   onClick={() => seek(i ? n : at + 1)}
                 >
                   <Icon n={v} />
-                </button>
+                </Button>
               ))}
             </div>
           )}
           {canPlace && (
             <div className="actions more">
               {row?.best != null && (
-                <button className="btn plain" onClick={() => conceal(true)}>
+                <Button variant="text" onClick={() => conceal(true)}>
                   {t('review.quiz')}
-                </button>
+                </Button>
               )}
-              <button className="btn plain" onClick={practice}>
+              <Button variant="text" onClick={practice}>
                 {t('review.practice')}
-              </button>
+              </Button>
             </div>
           )}
         </>

@@ -34,6 +34,8 @@ test('two real paired games, early advancement refused, completed standings pres
     assert.throws(() => board.advance_series());
     for (let game = 0; game < 2; game++) {
       assert.equal(JSON.parse(board.series_view()).current, game);
+      assert.deepEqual(JSON.parse(board.view()).positions.at(-1), setup.preview);
+      assert.equal(schedule.games[game].a_black, game === 0);
       let turns = 0;
       for (;;) {
         const { turn, view } = JSON.parse(board.turn());

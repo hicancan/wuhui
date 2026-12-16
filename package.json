@@ -1,0 +1,10 @@
+{
+  "name": "wuhui",
+  "private": true,
+  "workspaces": [
+    "web"
+  ],
+  "dependencies": {
+    "@hicancan/linen-ui": "https://github.com/hicancan/linen-ui/releases/download/v0.3.1/hicancan-linen-ui-0.3.1.tgz"
+  }
+}

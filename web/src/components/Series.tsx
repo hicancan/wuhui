@@ -1,9 +1,11 @@
 import './Series.css';
+import { Button, Field, Heading, Row, SelectField, StatusView } from '@hicancan/linen-ui';
 import { useState, useEffect } from 'react';
 import { download } from '../library';
+import { GameIndex } from './GameIndex';
 import { Board } from './Board';
 import { name, t, Icon, type Prefs } from '../ui';
-import type { Seat, Side } from '../types';
+import type { Seat, Side, SeriesView } from '../types';
 import type { State, Table } from '../table';
 function Clock({ deadline, side }: { deadline: number; side: Side }) {
   const [time, setTime] = useState(() => performance.now());
@@ -33,91 +35,98 @@ export function SeriesPage({
   choose: (player: 0 | 1) => void;
   review: (i: number) => void;
 }) {
-  if (!s.setup)
+  if (!s.setup || !s.view)
     return (
-      <main className="page" role="status">
-        {t('play.hint_pending')}
+      <main className="page">
+        {!s.error && <StatusView state="loading" title={t('play.hint_pending')} />}
       </main>
     );
-  const { plan, openings, max_seconds } = s.setup;
+  const { plan, openings, max_seconds, preview } = s.setup;
   const { pairs, seconds } = plan;
   const series = s.series,
     paired = series?.paired,
     g = s.view,
-    p = g?.positions.at(-1),
+    p = g.positions.at(-1)!,
     { a, b } = series ?? plan;
   const playerName = (first: boolean) => (first ? name(a) : name(b, a.kind === 'human'));
   const contender = (seat: Seat, i: 0 | 1) => {
     const role = t(i ? 'series.second' : 'series.first');
-    const player = playerName(i === 0);
+    const firstColor = t('series.firstColor', { side: t(i ? 'seat.plays_white' : 'seat.plays_black') });
     return (
-      <button
-        className={'contender ' + (i ? 'r' : '')}
+      <Row
+        title={playerName(i === 0)}
+        detail={[role, firstColor, seat.kind === 'remote' && seat.url].filter(Boolean).join(' · ')}
+        leading={<span className={'seat-disc ' + (i ? 'w' : 'b')} />}
+        disabled={s.locked}
         onClick={() => choose(i)}
-        aria-label={role + '，' + player}
-      >
-        <span className="badge">
-          <Icon n={seat.kind === 'wuhui' ? 'engine' : seat.kind} />
-        </span>
-        <span className="identity">
-          <b>{player}</b>
-          <span>{role}</span>
-          {seat.kind === 'remote' && <span className="url">{seat.url}</span>}
-        </span>
-      </button>
+      />
     );
   };
 
-  if (!series || !p)
+  if (!series) {
+    const valid = Number.isInteger(pairs) && pairs > 0 && pairs <= openings - plan.first;
     return (
       <main className="page series setup">
-        <div className="page-head">
-          <div>
-            <h1>{t('series.title')}</h1>
-            <p>{t('series.setup')}</p>
-          </div>
-        </div>
-        <div className="versus">
-          {contender(a, 0)}
-          {contender(b, 1)}
-        </div>
         <form
-          className="series-controls"
           onSubmit={(e) => {
             e.preventDefault();
             window.scrollTo(0, 0);
             void table.series();
           }}
         >
-          <label>
-            {t('series.pairs')}{' '}
-            <input
-              aria-label={t('series.pairs')}
+          <Heading title={t('series.title')} detail={t('series.setup')} />
+          <div className="contenders">
+            {contender(a, 0)}
+            {contender(b, 1)}
+          </div>
+          <div className="series-controls">
+            <Field
+              label={t('series.pairs')}
               required
               min="1"
               max={openings - plan.first}
               type="number"
               value={pairs || ''}
+              disabled={s.locked}
               onChange={(e) => table.configure({ pairs: +e.target.value })}
             />
-          </label>
-          <span>{t('series.games', { n: pairs * 2 })}</span>
-          <label>
-            {t('series.per_move')}{' '}
-            <select value={seconds} onChange={(e) => table.configure({ seconds: +e.target.value })}>
+            <SelectField
+              label={t('series.per_move')}
+              value={seconds}
+              disabled={s.locked}
+              onChange={(e) => table.configure({ seconds: +e.target.value })}
+            >
               {Array.from({ length: max_seconds }, (_, i) => i + 1).map((n) => (
                 <option key={n} value={n}>
                   {t('unit.seconds', { n })}
                 </option>
               ))}
-            </select>
-          </label>
-          <button className="btn primary" disabled={s.locked}>
-            {t('action.start')}
-          </button>
+            </SelectField>
+          </div>
+          <div className="start-series">
+            <span role="status">{valid && t('series.games', { n: pairs * 2 })}</span>
+            <Button type="submit" variant="primary" busy={s.locked} disabled={!valid}>
+              {t('series.start')}
+            </Button>
+          </div>
         </form>
+        <figure className="preview">
+          <Board pos={preview} prefs={{ ...prefs, legal: false }} animate={false} />
+          <figcaption>
+            <b>{t('series.preview')}</b>
+            <span>
+              <i className="mini-disc b" role="img" aria-label={t('side.black')} />
+              {preview.black_count}
+            </span>
+            <span>
+              <i className="mini-disc w" role="img" aria-label={t('side.white')} />
+              {preview.white_count}
+            </span>
+          </figcaption>
+        </figure>
       </main>
     );
+  }
   const live = series.current != null;
   const index = series.current ?? series.games.length - 1;
   const firstBlack = series.games[index].a_black;
@@ -171,32 +180,63 @@ export function SeriesPage({
         </div>
         <div className="series-actions">
           {!live && (
-            <button
-              className="btn"
+            <Button
+              variant="primary"
               onClick={() => {
                 window.scrollTo(0, 0);
                 void table.newGame();
               }}
             >
               {t('series.new')}
-            </button>
+            </Button>
           )}
           {series.games.length < series.total && (
-            <button className="btn" onClick={() => void table.finishPair()}>
-              {t('series.finish')}
-            </button>
+            <Button onClick={() => void table.finishPair()}>{t('series.finish')}</Button>
           )}
           {series.games[0].score && (
-            <button className="btn" onClick={async () => download(await table.game.call('export_series'))}>
+            <Button onClick={async () => download(await table.game.call('export_series'))}>
               <Icon n="export" />
               {t('action.export')}
-            </button>
+            </Button>
           )}
         </div>
+        <Standings series={series} review={review} />
+      </section>
+    </main>
+  );
+}
+
+function Standings({ series, review }: { series: SeriesView; review: (index: number) => void }) {
+  // Never split a pair between pages. The latest game follows play until the reader selects an earlier one.
+  const pageSize = 8;
+  const [selected, select] = useState<number | null>(null);
+  const count = series.games.length;
+  const current = series.current ?? count - 1;
+  const focus = selected ?? current;
+  const start = Math.floor(focus / pageSize) * pageSize;
+  return (
+    <>
+      <div className="results-header">
         <h2>{t('series.results')}</h2>
-        <ol className="pairs">
-          {series.games.map((x, i) => (
-            <li className={'pair ' + (series.current === i ? 'is-live' : '')} key={i}>
+        {count > pageSize && (
+          <GameIndex count={count} index={focus} choose={(i) => select(i === current ? null : i)} />
+        )}
+      </div>
+      {series.current != null && selected != null && (
+        <Button variant="text" onClick={() => select(null)}>
+          {t('series.current')}
+        </Button>
+      )}
+      <ol className="pairs" start={start + 1}>
+        {series.games.slice(start, start + pageSize).map((x, offset) => {
+          const i = start + offset;
+          return (
+            <li
+              className="pair"
+              aria-current={series.current === i}
+              data-selected={selected === i || undefined}
+              key={i}
+            >
               <b>{i + 1}</b>
               <span className="open">{x.opening.toUpperCase()}</span>
               <span>{t('seat.plays_' + (x.a_black ? 'black' : 'white'))}</span>
@@ -216,9 +256,9 @@ export function SeriesPage({
                 <span>{series.current === i ? t('series.current') : '—'}</span>
               )}
             </li>
-          ))}
-        </ol>
-      </section>
-    </main>
+          );
+        })}
+      </ol>
+    </>
   );
 }

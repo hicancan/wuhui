@@ -149,7 +149,7 @@ export function Board({
         </>
       )}
       <div
-        className={'board ' + (heat.length ? 'show-heat ' : '') + (children && pos.terminal ? 'is-over' : '')}
+        className={'board ' + (heat.length ? 'show-heat ' : '')}
         data-mover={pos.turn === 'black' ? 'b' : 'w'}
         role="group"
         aria-label={t('settings.board')}
@@ -227,7 +227,7 @@ export function Board({
             );
           })}
         </div>
-        <div className="board-overlay">{children}</div>
+        {children && <div className="board-overlay">{children}</div>}
       </div>
     </div>
   );

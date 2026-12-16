@@ -3,7 +3,7 @@ header { border-bottom: 1px solid var(--line); }
   align-items: start; gap: clamp(2rem, 6vw, 6rem); padding: clamp(2.5rem, 6vw, 5rem) var(--xl); }
 .reference nav { position: sticky; top: var(--xxl); display: flex; flex-direction: column; align-items: start; gap: var(--l);
   padding: var(--s) var(--xl) var(--s) 0; border-inline-end: 1px solid var(--line); color: var(--muted); font: var(--label); }
-.reference nav a:hover { color: var(--action); text-decoration: underline; }
+.reference nav a:hover { color: var(--brand); text-decoration: underline; }
 .reference article { min-width: 0; overflow-wrap: anywhere; }
 .reference h1 { margin: 0; font: var(--display); letter-spacing: -.025em; }
 .reference .wire-name { margin: var(--s) 0 var(--xxl); color: var(--muted); font: var(--heading); }
