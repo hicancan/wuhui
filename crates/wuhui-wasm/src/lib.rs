@@ -38,6 +38,21 @@ pub struct Wuhui {
 
 #[wasm_bindgen]
 impl Wuhui {
+    /// Offset, row count and row width of the linear i16 weights in the model file.
+    pub fn model_layout() -> Vec<u32> {
+        vec![
+            wuhui::Weights::HEADER_BYTES as u32,
+            wuhui::model::STAGES as u32,
+            wuhui::model::PACKED_STRIDE as u32,
+        ]
+    }
+
+    /// Install the verified model once per worker, independently of its games.
+    #[cfg(target_arch = "wasm32")]
+    pub fn load_model(bytes: Box<[u8]>) -> Result<(), JsValue> {
+        wuhui::model::load(bytes).map_err(js_err)
+    }
+
     #[wasm_bindgen(constructor)]
     pub fn new() -> Self {
         Self {
@@ -153,13 +168,13 @@ impl Wuhui {
     pub fn think(&mut self, position: &str, budget_json: &str) -> Result<String, JsValue> {
         let position = parse_position(position)?;
         let budget: SearchBudget = from_json("budget", budget_json)?;
-        let analysis = self.engine.think(position, budget).map_err(js_err)?;
+        let analysis = self.engine()?.think(position, budget).map_err(js_err)?;
         Ok(to_json(&analysis))
     }
 
     pub fn hint(&self, position: &str, alternatives: bool) -> Result<String, JsValue> {
         let analysis = self
-            .engine
+            .engine()?
             .hint(parse_position(position)?, alternatives)
             .map_err(js_err)?;
         Ok(to_json(&analysis))
@@ -231,7 +246,7 @@ impl Wuhui {
 
     pub fn audit_step(&self) -> Result<String, JsValue> {
         let study = self.active()?;
-        study.audit_step(self.engine.clone());
+        study.audit_step(self.engine()?.clone());
         Ok(to_json(&study.view()))
     }
 
@@ -247,6 +262,14 @@ impl Wuhui {
 }
 
 impl Wuhui {
+    fn engine(&self) -> Result<&Arc<Engine>, JsValue> {
+        #[cfg(target_arch = "wasm32")]
+        if !wuhui::model::loaded() {
+            return Err(js_err("model not loaded"));
+        }
+        Ok(&self.engine)
+    }
+
     fn active(&self) -> Result<&Study, JsValue> {
         self.study.as_ref().ok_or_else(|| js_err("no open study"))
     }

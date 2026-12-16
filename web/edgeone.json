@@ -16,13 +16,6 @@
       ]
     },
     {
-      "source": "/assets/*.wasm",
-      "headers": [
-        { "key": "Content-Type", "value": "application/wasm" },
-        { "key": "Cache-Control", "value": "no-store" }
-      ]
-    },
-    {
       "source": "/app.webmanifest",
       "headers": [{ "key": "Content-Type", "value": "application/manifest+json" }]
     }

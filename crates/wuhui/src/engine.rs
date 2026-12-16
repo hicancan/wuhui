@@ -2,11 +2,11 @@
 
 use crate::board::{Move, OthelloState};
 use crate::game::{Clocks, GameRecord, Reply, Seat};
-use crate::model::{self, MODEL};
+use crate::model;
 use crate::search::proof::{self, Proof};
 use crate::search::{Pruning, Search, SearchBudget, SearchResult};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
 
 pub struct Engine {
     search: Search,
@@ -16,10 +16,9 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// A fresh engine with a `tt_mb` transposition table; the first engine of the process builds
-    /// the compiled-in model.
+    /// Prepare the model and a `tt_mb` transposition table before starting the search clock.
     pub fn new(tt_mb: usize, threads: usize) -> Self {
-        LazyLock::force(&MODEL);
+        model::shipped();
         Self {
             search: Search::new(tt_mb),
             threads,
@@ -38,9 +37,9 @@ impl Engine {
         #[cfg(not(target_arch = "wasm32"))]
         let result = self
             .search
-            .search_parallel(state, budget, &MODEL, self.threads);
+            .search_parallel(state, budget, model::shipped(), self.threads);
         #[cfg(target_arch = "wasm32")]
-        let result = self.search.search(state, budget, &MODEL);
+        let result = self.search.search(state, budget, model::shipped());
         result
     }
 
@@ -55,13 +54,13 @@ impl Engine {
 
     /// Bounded probe for a certified `+64` wipeout strategy; returns the proof and nodes spent.
     pub fn prove_wipeout(&self, state: &OthelloState, node_cap: u64) -> (Option<Proof>, u64) {
-        proof::prove(state, &MODEL, node_cap)
+        proof::prove(state, model::shipped(), node_cap)
     }
 
     /// Static evaluation of `state` (search depth 0) and the model stage it falls in: the anchors
     /// of Multi-ProbCut calibration.
     pub fn evaluate(&self, state: &OthelloState) -> (usize, crate::Score) {
-        (model::stage(state.ply()), MODEL.evaluate(state))
+        (model::stage(state.ply()), model::shipped().evaluate(state))
     }
 }
 

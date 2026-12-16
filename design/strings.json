@@ -27,6 +27,9 @@
   "seat.remote.failed": "连不上这个地址",
   "seat.remote.incompatible": "对方不支持当前引擎协议",
 
+  "engine.loading": "正在加载引擎…",
+  "engine.failed": "引擎暂时不可用",
+
   "level.novice": "入门",
   "level.novice.note": "只看眼前一步，适合刚学规则",
   "level.casual": "休闲",
@@ -38,6 +41,7 @@
   "level.master": "大师",
   "level.master.note": "全力以赴",
 
+  "play.loading": "正在准备棋盘…",
   "play.turn.yours": "轮到你",
   "play.opening": "轮到{side}落子",
   "play.opening_rule": "夹住对方的棋子，就能把它翻面。这盘不限时。",

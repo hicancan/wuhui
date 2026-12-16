@@ -1,5 +1,5 @@
 //! Evaluation: the pattern network, its depth-1/2 lazy evaluations, the calibrated Multi-ProbCut
-//! table and the model file compiled into the kernel.
+//! table and the shipped model.
 
 pub(crate) mod features;
 pub(crate) mod nnue;
@@ -12,10 +12,12 @@ use features::{
     PATTERN_TABLE_STRIDE, RowLuts, bt_tables, canonical_slots, extract_bt_features, row_luts,
 };
 use nnue::NnueResidual;
+#[cfg(any(not(target_arch = "wasm32"), test))]
 use std::sync::LazyLock;
 use weights::Weights;
 
 pub use features::PACKED_STRIDE;
+#[cfg(not(target_arch = "wasm32"))]
 pub use weights::EMBEDDED;
 
 /// Parity-stratified game stages: even and odd plies never share a weight table.
@@ -35,9 +37,39 @@ pub const OUT_SHIFT: u32 = 16;
 /// Deep-search depths for which the model accepts a Multi-ProbCut regression.
 pub const MPC_DEPTHS: std::ops::Range<usize> = 4..32;
 
-/// The shipped model, built once per process from the compiled-in `weights/model.bin`.
+/// Native hosts build the bundled model once, on first use.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) static MODEL: LazyLock<Model> =
-    LazyLock::new(|| Model::new(Weights::read(weights::EMBEDDED).expect("weights/model.bin")));
+    LazyLock::new(|| Model::new(Weights::read(EMBEDDED).expect("weights/model.bin")));
+
+/// A worker may own a game or study before it needs a search engine.
+#[cfg(target_arch = "wasm32")]
+static MODEL: std::sync::OnceLock<Model> = std::sync::OnceLock::new();
+
+#[cfg(target_arch = "wasm32")]
+pub fn loaded() -> bool {
+    MODEL.get().is_some()
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn load(bytes: Box<[u8]>) -> Result<(), &'static str> {
+    if loaded() {
+        return Err("model already loaded");
+    }
+    let weights = Weights::read(&bytes)?;
+    // Reuse the input allocation for expanded tables. Wasm memory can only grow.
+    drop(bytes);
+    MODEL
+        .set(Model::new(weights))
+        .map_err(|_| "model already loaded")
+}
+
+pub(crate) fn shipped() -> &'static Model {
+    #[cfg(not(target_arch = "wasm32"))]
+    return &MODEL;
+    #[cfg(target_arch = "wasm32")]
+    MODEL.get().expect("load the model before searching")
+}
 
 /// Stage of `ply` (`0..60`): `2 * (ply / 4) + ply % 2`.
 #[inline]
@@ -65,7 +97,7 @@ pub fn active_classes(me: u64, opp: u64) -> [u32; ACTIVE] {
 pub fn evaluator(candidate: Option<Weights>) -> impl Fn(u64, u64) -> i32 {
     let candidate = candidate.map(Model::new);
     move |me, opp| {
-        let model = candidate.as_ref().unwrap_or_else(|| &MODEL);
+        let model = candidate.as_ref().unwrap_or_else(|| shipped());
         let my_mob = legal_moves_bb(me, opp).count_ones() as usize;
         let opp_mob = legal_moves_bb(opp, me).count_ones() as usize;
         let ply = OthelloState::from_planes(me, opp, crate::Side::Black).ply();

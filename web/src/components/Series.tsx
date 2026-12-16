@@ -38,7 +38,7 @@ export function SeriesPage({
   if (!s.setup || !s.view)
     return (
       <main className="page">
-        {!s.error && <StatusView state="loading" title={t('play.hint_pending')} />}
+        {!s.error && <StatusView state="loading" title={t('play.loading')} />}
       </main>
     );
   const { plan, openings, max_seconds, preview } = s.setup;
@@ -104,7 +104,9 @@ export function SeriesPage({
             </SelectField>
           </div>
           <div className="start-series">
-            <span role="status">{valid && t('series.games', { n: pairs * 2 })}</span>
+            <span role="status">
+              {s.engine === 'loading' ? t('engine.loading') : valid && t('series.games', { n: pairs * 2 })}
+            </span>
             <Button type="submit" variant="primary" busy={s.locked} disabled={!valid}>
               {t('series.start')}
             </Button>

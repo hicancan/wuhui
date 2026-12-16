@@ -3,13 +3,19 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     (async () => {
       const cache = await caches.open(version);
-      // Only the hashed binary can be shared across editions. A background
-      // upgrade may introduce a new one before any tab has downloaded it.
-      const engine = paths.find((path) => path.endsWith('.wasm'));
-      const binary = await caches.match(engine);
-      const missing = binary ? paths.filter((path) => path !== engine) : paths;
-      if (binary) await cache.put(engine, binary);
-      await cache.addAll(missing.map((path) => new Request(path, { cache: 'reload' })));
+      // Reuse content-addressed resources from this page or a previous edition.
+      // A background upgrade may run before any tab has loaded the new model.
+      const missing = [];
+      for (const path of paths) {
+        if (!integrity[path]) {
+          missing.push(new Request(path, { cache: 'reload' }));
+          continue;
+        }
+        const hit = await caches.match(path);
+        if (hit) await cache.put(path, hit);
+        else missing.push(new Request(path, { integrity: integrity[path] }));
+      }
+      await cache.addAll(missing);
     })(),
   );
 });

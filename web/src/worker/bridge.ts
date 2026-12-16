@@ -1,32 +1,11 @@
 import type { Commands } from '../types';
-
-// A cold page supplies its download to the offline installer. Offline setup
-// may fail or wait for another tab to close without holding up the first move.
-async function install(response?: Response) {
-  if (response) {
-    const staging = await caches.open('wuhui-install');
-    await staging.put(response.url, response);
-  }
-  await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
-}
-
-// Each worker instantiates the same compiled module with its own memory.
-async function compile() {
-  const url = new URL('../wasm-pkg/wuhui_wasm_bg.wasm', import.meta.url);
-  const response = await fetch(url);
-  const offline = import.meta.env.PROD && 'serviceWorker' in navigator;
-  const first = offline && !navigator.serviceWorker.controller ? response.clone() : undefined;
-  const module = await WebAssembly.compileStreaming(response);
-  if (offline) void install(first).catch(console.warn);
-  return module;
-}
-
-let kernel: Promise<WebAssembly.Module> | undefined;
+import { model, rules } from './assets';
 
 /** The main thread's handle on the worker that owns the kernel game. */
 export class WorkerBridge {
   private worker = new Worker(new URL('./engine.worker.ts', import.meta.url), { type: 'module' });
   private closed = false;
+  private prepared?: Promise<void>;
   private nextId = 1;
   private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
 
@@ -53,11 +32,16 @@ export class WorkerBridge {
   }
 
   async init() {
-    kernel ??= compile().catch((error) => {
-      kernel = undefined;
-      throw error;
-    });
-    return this.call('init', await kernel);
+    return this.call('init', await rules());
+  }
+
+  prepare() {
+    return (this.prepared ??= model()
+      .then((file) => this.call('model', file))
+      .catch((error) => {
+        this.prepared = undefined;
+        throw error;
+      }));
   }
 
   call<K extends keyof Commands>(

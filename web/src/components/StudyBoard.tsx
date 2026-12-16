@@ -37,6 +37,7 @@ export function moment(v: StudyView, a: AuditView) {
 
 type Props = {
   view: StudyView;
+  auditing: boolean;
   prefs: Prefs;
   act: (a: StudyAction) => void;
   practice: () => void;
@@ -44,7 +45,7 @@ type Props = {
   concealed: boolean;
   conceal: (v: boolean) => void;
 };
-export function StudyBoard({ view: v, prefs, act, practice, back, concealed, conceal }: Props) {
+export function StudyBoard({ view: v, auditing, prefs, act, practice, back, concealed, conceal }: Props) {
   const { original: g, at, draft: d, comparison: c } = v;
   const n = g.plies.length;
   const p = d ? d.positions.at(-1)! : g.positions[at];
@@ -276,7 +277,7 @@ export function StudyBoard({ view: v, prefs, act, practice, back, concealed, con
                     {t(at < v.opening_len ? 'review.prescribed' : 'review.played_line', {
                       played: sq(played),
                     })}{' '}
-                    {at >= v.opening_len && p.legal.length > 1 ? t('review.pending') : ''}
+                    {auditing && at >= v.opening_len && p.legal.length > 1 ? t('review.pending') : ''}
                   </p>
                 )}
                 {canPlace && <Button onClick={() => act({ kind: 'begin' })}>{t('review.try')}</Button>}

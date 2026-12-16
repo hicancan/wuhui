@@ -10,15 +10,15 @@ type State = {
   shelf: Book[];
   error: string;
   opening: boolean;
+  audit: 'idle' | 'loading' | 'running' | 'failed';
 };
 
 /** A private notebook on this device. The actual line, draft and references are all in .games. */
 export class Study {
   private listeners = new Set<() => void>();
-  private state: State = { view: null, book: null, shelf: [], error: '', opening: false };
+  private state: State = { view: null, book: null, shelf: [], error: '', opening: false, audit: 'idle' };
   private active = false;
   private generation = 0;
-  private solving = false;
   private writing = Promise.resolve();
   constructor(private play: Table) {}
   subscribe = (f: () => void) => {
@@ -160,24 +160,25 @@ export class Study {
       this.set({ error: 'storage.failed' });
     }
   }
-  private async audit() {
-    if (this.solving) return;
-    this.solving = true;
+  private get needsAudit() {
+    const { view, opening } = this.state;
+    return this.active && !opening && view && view.rows.length < view.decisions;
+  }
+  async audit() {
+    if (!this.needsAudit || this.state.audit === 'loading' || this.state.audit === 'running') return;
+    this.set({ audit: 'loading' });
     try {
-      while (
-        this.active &&
-        !this.state.opening &&
-        this.state.view &&
-        this.state.view.rows.length < this.state.view.decisions
-      ) {
+      // A reader can navigate, switch books or leave while the weights arrive.
+      await this.play.game.prepare();
+      this.set({ audit: 'running' });
+      while (this.needsAudit) {
         const id = this.generation;
         const view = await this.play.game.call('audit_step');
         if (id === this.generation) this.set({ view });
       }
+      this.set({ audit: 'idle' });
     } catch {
-      this.set({ error: 'app.unavailable' });
-    } finally {
-      this.solving = false;
+      this.set({ audit: this.needsAudit ? 'failed' : 'idle' });
     }
   }
 }

@@ -3,7 +3,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { initSync, Wuhui } from './src/wasm-pkg/wuhui_wasm.js';
 
-initSync({ module: readFileSync(new URL('./src/wasm-pkg/wuhui_wasm_bg.wasm', import.meta.url)) });
+const module = new WebAssembly.Module(
+  readFileSync(new URL('./src/wasm-pkg/wuhui_wasm_bg.wasm', import.meta.url)),
+);
+const model = readFileSync(new URL('../weights/model.bin', import.meta.url));
+initSync({ module });
+Wuhui.load_model(model);
 const human = JSON.stringify({ kind: 'human' });
 const setup = JSON.parse(Wuhui.series_options());
 const plan = (a, b, seconds) =>
@@ -115,6 +120,30 @@ const budget = JSON.stringify({
   limit: { kind: 'depth', placements: 6, clock_ms: null },
   pruning: { kind: 'full' },
   analyze_all_moves: false,
+});
+
+test('a cold worker plays and navigates before its single model arrives', async () => {
+  const cold = await import('./src/wasm-pkg/wuhui_wasm.js?cold');
+  cold.initSync({ module });
+  const w = new cold.Wuhui();
+  try {
+    const { turn } = JSON.parse(w.turn());
+    w.play(turn.ticket, reply(turn.legal[0]));
+    const live = w.view();
+    const position = position58(w);
+    const search = () => w.think(position, budget);
+    assert.throws(search, /model not loaded/);
+    assert.throws(() => w.hint(position, false), /model not loaded/);
+    assert.throws(() => w.audit_step(), /model not loaded/);
+    assert.throws(() => cold.Wuhui.load_model(model.subarray(0, 16)), /model file length/);
+    assert.throws(search, /model not loaded/);
+    cold.Wuhui.load_model(model);
+    assert.throws(() => cold.Wuhui.load_model(model), /already loaded/);
+    assert.equal(JSON.parse(search()).reply.best, 31);
+    assert.equal(w.view(), live);
+  } finally {
+    w.free();
+  }
 });
 
 test('a series gives every level its own horizon under the same clock', () => {

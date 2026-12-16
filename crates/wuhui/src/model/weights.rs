@@ -1,4 +1,4 @@
-//! The model file `weights/model.bin`, compiled into every binary: the D4-reduced parameters in
+//! The model file `weights/model.bin` contains the D4-reduced parameters in
 //! the kernel's own feature order. The shape (stages, features, hidden width) is fixed by the
 //! code; the file carries only data. Little-endian layout:
 //!
@@ -18,7 +18,8 @@ const MAGIC: &[u8; 4] = b"WHMW";
 const VERSION: u16 = 1;
 const MPC_ENTRY_BYTES: usize = 15;
 
-/// The shipped model file.
+/// Native hosts carry the model in their executable. The web host loads it separately.
+#[cfg(any(not(target_arch = "wasm32"), test))]
 pub const EMBEDDED: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../../weights/model.bin"
@@ -36,7 +37,8 @@ pub struct Weights {
 }
 
 fn file_len(mpc_len: usize) -> usize {
-    8 + 2 * STAGES * PACKED_STRIDE
+    Weights::HEADER_BYTES
+        + 2 * STAGES * PACKED_STRIDE
         + (PACKED_STRIDE - 1) * HIDDEN
         + 2 * (2 * STAGES * HIDDEN + STAGES)
         + mpc_len * MPC_ENTRY_BYTES
@@ -56,15 +58,20 @@ fn take_i16(rest: &mut &[u8], n: usize) -> Vec<i16> {
 }
 
 impl Weights {
+    pub const HEADER_BYTES: usize = MAGIC.len() + 2 * size_of::<u16>();
+
     pub fn read(bytes: &[u8]) -> Result<Self, &'static str> {
-        if bytes.len() < 8 || &bytes[..4] != MAGIC || bytes[4..6] != VERSION.to_le_bytes() {
+        if bytes.len() < Self::HEADER_BYTES
+            || &bytes[..4] != MAGIC
+            || bytes[4..6] != VERSION.to_le_bytes()
+        {
             return Err("not a WHMW version 1 model file");
         }
         let mpc_len = u16::from_le_bytes([bytes[6], bytes[7]]) as usize;
         if bytes.len() != file_len(mpc_len) {
             return Err("model file length does not match its shape");
         }
-        let mut rest = &bytes[8..];
+        let mut rest = &bytes[Self::HEADER_BYTES..];
         let lin = take_i16(&mut rest, STAGES * PACKED_STRIDE);
         let emb = take(&mut rest, (PACKED_STRIDE - 1) * HIDDEN)
             .iter()

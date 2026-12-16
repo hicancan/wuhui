@@ -6,8 +6,8 @@
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "tsc -b && vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
-    "prebuild": "node tokens.mjs",
-    "predev": "node tokens.mjs",
+    "prebuild": "node tokens.mjs && node model.mjs",
+    "predev": "node tokens.mjs && node model.mjs",
     "test": "node --test contract.test.mjs display.test.mjs",
     "test:site": "node --test site.test.mjs"
   },

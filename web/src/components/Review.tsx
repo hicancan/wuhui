@@ -22,7 +22,7 @@ import type { StudyView, StudyAction } from '../types';
 type Inspect = (action: StudyAction, from: HTMLElement | SVGSVGElement) => void;
 type ReviewProps = { study: Study; prefs: Prefs; practice: () => void };
 export function Review({ study, prefs, practice }: ReviewProps) {
-  const { view: v, book, shelf, error, opening } = useSyncExternalStore(study.subscribe, study.read);
+  const { view: v, book, shelf, error, opening, audit } = useSyncExternalStore(study.subscribe, study.read);
   const file = useRef<HTMLInputElement>(null);
   const [library, showLibrary] = useState(false);
   const [filter, setFilter] = useState('');
@@ -234,6 +234,7 @@ export function Review({ study, prefs, practice }: ReviewProps) {
         <div className="review-body" inert={opening} ref={board} tabIndex={-1}>
           <StudyBoard
             view={v}
+            auditing={audit === 'running'}
             prefs={prefs}
             act={act}
             practice={practice}
@@ -257,6 +258,19 @@ export function Review({ study, prefs, practice }: ReviewProps) {
                     : t('review.turn', { side: t('side.' + v.original.positions[0].turn) })}
               </p>
             </header>
+            {v.rows.length < v.decisions && audit === 'loading' && (
+              <p role="status" className="muted">
+                {t('engine.loading')}
+              </p>
+            )}
+            {v.rows.length < v.decisions && audit === 'failed' && (
+              <Notice
+                tone="error"
+                action={<Button onClick={() => void study.audit()}>{t('action.retry')}</Button>}
+              >
+                {t('engine.failed')}
+              </Notice>
+            )}
             <div hidden={!!v.draft}>
               <Decisions key={book?.id + '-' + v.index} view={v} inspect={inspect} />
             </div>

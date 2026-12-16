@@ -19,8 +19,8 @@ export function App() {
   const [page, setPage] = useState<Page>(locationPage),
     [prefs, setPrefs] = usePrefs(),
     [sheet, show] = useState<Picker | null>(null);
-  const a = useSyncExternalStore(play.subscribe, play.read),
-    b = useSyncExternalStore(series.subscribe, series.read);
+  const table = page === 'series' ? series : play;
+  const current = useSyncExternalStore(table.subscribe, table.read);
   const audio = useRef<AudioContext | null>(null);
   const previous = useRef({ n: 0, game: '' });
   useEffect(() => {
@@ -35,12 +35,13 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    void table.ready;
     play.show(page === 'play');
     if (page === 'review') void study.enter();
     return () => {
       if (page === 'review') study.leave();
     };
-  }, [page]);
+  }, [page, table]);
   useEffect(() => {
     if (!prefs.sound) return;
     const start = () => {
@@ -51,10 +52,9 @@ export function App() {
     return () => document.removeEventListener('pointerdown', start);
   }, [prefs.sound]);
   useEffect(() => {
-    const s = page === 'series' ? b : a,
-      v = s.view,
+    const v = current.view,
       n = v?.plies.length ?? 0,
-      stamp = page + (s.series?.current ?? '') + v?.positions[0].position;
+      stamp = page + (current.series?.current ?? '') + v?.positions[0].position;
     if (
       (page === 'play' || page === 'series') &&
       v &&
@@ -77,7 +77,7 @@ export function App() {
       }
     }
     previous.current = { n, game: stamp };
-  }, [a.view?.plies.length, b.view?.plies.length, b.series?.current, page, prefs.sound, prefs.haptics]);
+  }, [current.view?.plies.length, current.series?.current, page, prefs.sound, prefs.haptics]);
   const go = (p: Page) => {
     show(null);
     location.hash = p;
@@ -86,9 +86,7 @@ export function App() {
   };
   const change = (p: Partial<Prefs>) => setPrefs((v) => ({ ...v, ...p }));
   const save = (url: string) => setPrefs((v) => ({ ...v, urls: [...new Set([...v.urls, url])] }));
-  const current = page === 'series' ? b : a;
-  const table = page === 'series' ? series : play;
-  if (table.game.stopped || (current.error && !current.view)) {
+  if (table.stopped || (current.error && !current.view)) {
     return (
       <>
         <Nav page={page} jump={go} />
@@ -104,9 +102,9 @@ export function App() {
   }
   const picked =
     sheet?.kind === 'play'
-      ? a.view?.[sheet.side]
+      ? current.view?.[sheet.side]
       : sheet?.kind === 'series'
-        ? b.setup?.plan[sheet.player ? 'b' : 'a']
+        ? current.setup?.plan[sheet.player ? 'b' : 'a']
         : ({ kind: 'remote', url: '' } as Seat);
   const choose = (s: Seat) => {
     if (sheet?.kind === 'play') void play.seats(sheet.side, s);
@@ -125,7 +123,7 @@ export function App() {
         <Settings prefs={prefs} change={change} add={() => show({ kind: 'settings' })} />
       ) : page === 'series' ? (
         <SeriesPage
-          s={b}
+          s={current}
           table={series}
           prefs={prefs}
           review={async (index) => {
@@ -133,7 +131,7 @@ export function App() {
           }}
           choose={(player) => show({ kind: 'series', player })}
         />
-      ) : a.view ? (
+      ) : current.view ? (
         page === 'review' ? (
           <Review
             study={study}
@@ -145,7 +143,7 @@ export function App() {
         ) : (
           <Play
             table={play}
-            s={a}
+            s={current}
             prefs={prefs}
             review={(at) => {
               play.show(false);
@@ -157,7 +155,7 @@ export function App() {
         )
       ) : (
         <main className="page">
-          {!current.error && <StatusView state="loading" title={t('play.hint_pending')} />}
+          {!current.error && <StatusView state="loading" title={t('play.loading')} />}
         </main>
       )}
       {sheet && picked && (
@@ -171,10 +169,10 @@ export function App() {
           }
           second={
             sheet.kind === 'play'
-              ? sheet.side === 'white' && a.view?.black.kind === 'human'
-              : sheet.kind === 'series' && sheet.player === 1 && b.setup?.plan.a.kind === 'human'
+              ? sheet.side === 'white' && current.view?.black.kind === 'human'
+              : sheet.kind === 'series' && sheet.player === 1 && current.setup?.plan.a.kind === 'human'
           }
-          probe={(url, signal) => play.probe(url, signal)}
+          probe={(url, signal) => table.probe(url, signal)}
           seat={picked}
           urls={prefs.urls}
           save={save}

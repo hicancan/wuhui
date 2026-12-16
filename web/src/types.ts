@@ -192,6 +192,7 @@ export interface SeriesView {
 /** Worker commands: payload and result. */
 export interface Commands {
   init: [WebAssembly.Module, GameView];
+  model: [Blob, void];
   series_options: [undefined, SeriesOptions];
   start_series: [SeriesPlan, GameView];
   advance_series: [undefined, GameView];

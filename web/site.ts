@@ -6,6 +6,7 @@ import wordmark from '../design/wordmark.json';
 import tokens from '../design/tokens.json';
 import strings from '../design/strings.json';
 import product from '../product.json';
+import edgeone from './edgeone.json';
 
 import { downloadContent, downloads } from './download/page';
 import { protocolContent } from './protocol/page';
@@ -93,6 +94,7 @@ function styles(route: string) {
 export function staticPages(): Plugin {
   return {
     name: 'static-pages',
+    enforce: 'post',
     writeBundle({ dir }) {
       if (!dir) return;
       const paths = [
@@ -107,17 +109,36 @@ export function staticPages(): Plugin {
           .map((name) => '/assets/' + name),
       ];
       const hash = createHash('sha256');
+      const integrity: Record<string, string> = {};
       for (const name of paths) {
         const file = name.endsWith('/') ? name + 'index.html' : name;
-        hash.update(name).update(readFileSync(join(dir, file)));
+        const bytes = readFileSync(join(dir, file));
+        hash.update(name).update(bytes);
+        if (name.startsWith('/assets/'))
+          integrity[name] = 'sha256-' + createHash('sha256').update(bytes).digest('base64');
       }
+      const worker = read('./offline.js');
+      hash.update(worker);
       const version = 'wuhui-' + hash.digest('hex').slice(0, 20);
+      // A wildcard would also cache missing assets (including 404s) for a year.
+      const assets = Object.keys(integrity).map((source) => ({
+        source,
+        headers: [{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }],
+      }));
+      writeFileSync(
+        join(dir, 'edgeone.json'),
+        JSON.stringify({ ...edgeone, headers: [...edgeone.headers, ...assets] }),
+      );
       writeFileSync(
         join(dir, 'sw.js'),
-        `const version=${JSON.stringify(version)},paths=${JSON.stringify(paths)};\n` + read('./offline.js'),
+        `const version=${JSON.stringify(version)},paths=${JSON.stringify(paths)},integrity=${JSON.stringify(integrity)};\n` +
+          worker,
       );
     },
-    generateBundle() {
+    generateBundle(_, bundle) {
+      // wasm-bindgen's unused asynchronous loader still makes Vite emit a
+      // plain binary. All workers receive the compiled module from the page.
+      for (const name of Object.keys(bundle)) if (name.endsWith('.wasm')) delete bundle[name];
       this.emitFile({
         type: 'asset',
         fileName: 'app.webmanifest',

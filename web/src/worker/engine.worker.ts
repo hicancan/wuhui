@@ -14,6 +14,7 @@ const handlers: Handlers = {
     wuhui = new Wuhui();
     return JSON.parse(wuhui.view());
   },
+  model: async (file) => Wuhui.load_model(new Uint8Array(await file.arrayBuffer())),
   series_options: () => JSON.parse(Wuhui.series_options()),
   start_series: (plan) => JSON.parse(wuhui.start_series(JSON.stringify(plan))),
   advance_series: () => JSON.parse(wuhui.advance_series()),

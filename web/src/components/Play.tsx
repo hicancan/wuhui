@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Button, Heading } from '@hicancan/linen-ui';
+import { Button, Heading, Notice } from '@hicancan/linen-ui';
 import { Board } from './Board';
 import './Play.css';
 import { ScoreGraph, Moves } from './ScoreGraph';
@@ -27,7 +27,8 @@ export function Play({
     r = g.result,
     both = g.white.kind !== 'human' && g.black.kind !== 'human';
   const human = s.canPlay && !r;
-  const lens = human && (heat || prefs.suggestion) ? s.hint : null;
+  const asking = human && (heat || prefs.suggestion);
+  const lens = asking ? s.hint : null;
   const black = lens?.reply.value != null ? pov(p, lens.reply.value) : null;
   const exact = !!lens?.reply.exact;
   const best = lens?.reply.best;
@@ -71,7 +72,7 @@ export function Play({
                   ? t(side === 'white' && g.black.kind === 'human' ? 'play.turn.side' : 'play.turn.yours', {
                       side: label(side),
                     })
-                  : t('seat.thinking')
+                  : t(g[side].kind === 'wuhui' && s.engine === 'loading' ? 'engine.loading' : 'seat.thinking')
             : t('seat.plays_' + side)}
         </span>
       </span>
@@ -163,8 +164,21 @@ export function Play({
           <section className="opening">
             <Heading
               title={t('play.opening', { side: t('side.' + p.turn) })}
-              detail={!n && p.empties === 60 && t('play.opening_rule')}
+              detail={
+                asking && !lens
+                  ? s.engine !== 'failed' &&
+                    t(s.engine === 'loading' ? 'engine.loading' : 'play.hint_pending')
+                  : !n && p.empties === 60 && t('play.opening_rule')
+              }
             />
+            {asking && s.engine === 'failed' && (
+              <Notice
+                tone="error"
+                action={<Button onClick={() => void table.lens(heat)}>{t('action.retry')}</Button>}
+              >
+                {t('engine.failed')}
+              </Notice>
+            )}
             {!n && (
               <Button variant="text" onClick={() => choose(g.black.kind === 'human' ? 'white' : 'black')}>
                 {t('play.switch')}

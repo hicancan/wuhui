@@ -1,18 +1,56 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { gunzipSync } from 'node:zlib';
 import { preview } from 'vite';
 
 const file = (name) => new URL(name, import.meta.url);
+
+test('the board has one compressed kernel and the offline edition pins every model part', async () => {
+  const assets = await readdir(file('./dist/assets/'));
+  const config = JSON.parse(await readFile(file('./dist/edgeone.json'), 'utf8'));
+  const sw = await readFile(file('./dist/sw.js'), 'utf8');
+  const read = (name) => readFile(file('./dist/assets/' + name));
+  const kernels = assets.filter((name) => name.startsWith('rules-'));
+  assert.equal(kernels.length, 1);
+  assert(!assets.some((name) => name.endsWith('.wasm')));
+  assert.deepEqual(
+    gunzipSync(await read(kernels[0])),
+    await readFile(file('./src/wasm-pkg/wuhui_wasm_bg.wasm')),
+  );
+  const manifest = JSON.parse(await readFile(file('./src/wasm-pkg/model.json'), 'utf8'));
+  const parts = assets.filter((name) => name.startsWith('model-')).sort();
+  assert.equal(parts.length, manifest.parts.length);
+  for (const name of assets) {
+    const path = '/assets/' + name;
+    const integrity =
+      'sha256-' +
+      createHash('sha256')
+        .update(await read(name))
+        .digest('base64');
+    assert(sw.includes(JSON.stringify(path) + ':' + JSON.stringify(integrity)));
+    const rule = config.headers.find((entry) => entry.source === path);
+    assert(rule?.headers.some((h) => h.key === 'Cache-Control' && h.value.includes('immutable')));
+    if (parts.includes(name)) assert.equal(integrity, manifest.parts[parts.indexOf(name)].integrity);
+    if (name === kernels[0]) assert.equal(integrity, manifest.rulesHash);
+  }
+});
 
 test('the uploaded directory is self-contained and misses never return the board', async (t) => {
   const identity = JSON.parse(await readFile(file('../product.json'), 'utf8'));
   const config = JSON.parse(await readFile(file('./dist/edgeone.json'), 'utf8'));
   for (const path of ['/download', '/protocol']) {
-    assert.deepEqual(config.redirects.find((r) => r.source === path), {
-      source: path, destination: path + '/', statusCode: 301,
-    });
+    assert.deepEqual(
+      config.redirects.find((r) => r.source === path),
+      {
+        source: path,
+        destination: path + '/',
+        statusCode: 301,
+      },
+    );
   }
   assert.deepEqual(await readFile(file('./dist/license.txt')), await readFile(file('../LICENSE')));
   const release = JSON.parse(await readFile(file('./dist/product.json'), 'utf8'));
@@ -22,7 +60,13 @@ test('the uploaded directory is self-contained and misses never return the board
   assert.equal(downloads.android, `${identity.downloadOrigin}/android/wuhui-${identity.version}.apk`);
   assert.equal(downloads.windows, `${identity.downloadOrigin}/windows/${identity.id}-win-Setup.exe`);
   assert.equal(downloads.portable, `${identity.downloadOrigin}/windows/${identity.id}-win-Portable.zip`);
-  assert.equal(downloads.source, `${identity.downloadOrigin}/source/wuhui-${identity.version}-source.zip`);
+  const revision = process.env.WUHUI_RELEASE_DIR
+    ? '-' + execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { encoding: 'utf8' }).trim()
+    : '';
+  assert.equal(
+    downloads.source,
+    `${identity.downloadOrigin}/source/wuhui-${identity.version}${revision}-source.zip`,
+  );
   for (const url of Object.values(downloads)) assert(download.includes(`href="${url}"`));
   const board = await readFile(file('./dist/index.html'), 'utf8');
   const notFound = await readFile(file('./dist/404.html'), 'utf8');
@@ -47,13 +91,18 @@ test('the uploaded directory is self-contained and misses never return the board
   for (const [ext, mime] of [
     ['.js', /javascript/],
     ['.css', /text\/css/],
-    ['.wasm', /application\/wasm/],
   ]) {
     const name = assets.find((n) => n.endsWith(ext));
     assert(name, ext);
     const response = await fetch(origin + '/assets/' + name, { method: 'HEAD' });
     assert.equal(response.status, 200, name);
     assert.match(response.headers.get('content-type'), mime);
+  }
+  for (const name of assets.filter((name) => name.endsWith('.bin'))) {
+    const response = await fetch(origin + '/assets/' + name);
+    assert.equal(response.status, 200, name);
+    const bytes = await readFile(file('./dist/assets/' + name));
+    assert(bytes.equals(Buffer.from(await response.arrayBuffer())), name);
   }
   for (const [path, accept] of [
     ['/assets/missing-entry.js', '*/*'],
