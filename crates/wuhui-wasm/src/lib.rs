@@ -76,7 +76,7 @@ impl Wuhui {
         to_json(&self.game.view())
     }
 
-    pub fn series_options(seed: u32) -> String {
+    pub fn series_options(seed: Option<u32>) -> String {
         to_json(&wuhui_app::series_options(seed))
     }
 

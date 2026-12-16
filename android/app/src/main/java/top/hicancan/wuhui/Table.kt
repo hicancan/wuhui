@@ -53,12 +53,15 @@ class Table(app: Application) : AndroidViewModel(app) {
 
     var errorKey by mutableStateOf<String?>(null)
     var picker by mutableStateOf<Int?>(null)
-    var options by mutableStateOf(seriesOptions(Random.nextInt().toUInt()))
+    var options by mutableStateOf(seriesOptions(null))
         private set
+    private var savedDraw: Opening.Xot? = null
     var plan: SeriesPlan
         get() = options.plan
         set(value) {
-            val source = if (value.seed == plan.seed) options else seriesOptions(value.seed)
+            val seed = (value.opening as? Opening.Xot)?.seed
+            val current = plan.opening as? Opening.Xot
+            val source = if (seed == current?.seed) options else seriesOptions(seed)
             options = source.copy(plan = value)
         }
     private var series: Series? = null
@@ -402,10 +405,21 @@ class Table(app: Application) : AndroidViewModel(app) {
         standing = s.view()
     }
 
+    fun randomOpening(random: Boolean) {
+        val current = plan.opening as? Opening.Xot
+        if ((current != null) == random) return
+        if (current != null) savedDraw = current
+        val opening =
+            if (random) savedDraw ?: Opening.Xot(seed = Random.nextInt().toUInt(), pairs = 1u)
+            else Opening.Standard
+        plan = plan.copy(opening = opening)
+    }
+
     fun shuffle() {
+        val draw = plan.opening as? Opening.Xot ?: return
         val previous = options.preview.position
         do {
-            plan = plan.copy(seed = Random.nextInt().toUInt())
+            plan = plan.copy(opening = draw.copy(seed = Random.nextInt().toUInt()))
         } while (options.preview.position == previous)
     }
 

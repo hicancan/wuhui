@@ -1,4 +1,4 @@
-//! A series between two seats A and B: XOT openings played twice with the colours swapped, and
+//! A series between two seats A and B: one or more openings played twice with the colours swapped, and
 //! the running score. Pairing and scoring are the kernel's, the same as `wuhui match`.
 
 use crate::archive::{Archive, Chapter};
@@ -6,17 +6,51 @@ use crate::{Level, Match, PositionView, Seat, WuhuiError, xot};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use wuhui::game::{self, GameScore, Standing, TimeControl};
+use wuhui::game::{self, Assessment, GameScore, ScoreRange, Standing, TimeControl};
 
-/// A numbered draw of openings and the two seats who will play them, once in each colour.
+/// One initial position, or a prefix of a numbered draw. A standard
+/// start cannot carry a stale seed or be counted as several distinct openings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "uniffi", derive(uniffi::Enum))]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Opening {
+    Standard {},
+    Xot { seed: u32, pairs: u32 },
+}
+
+impl Opening {
+    fn seed(self) -> Option<u32> {
+        match self {
+            Self::Standard {} => None,
+            Self::Xot { seed, .. } => Some(seed),
+        }
+    }
+
+    fn pairs(self) -> usize {
+        match self {
+            Self::Standard {} => 1,
+            Self::Xot { pairs, .. } => pairs as usize,
+        }
+    }
+
+    fn draw(self) -> Result<Vec<game::GameRecord>, WuhuiError> {
+        match self {
+            Self::Standard {} => Ok(vec![game::standard()]),
+            Self::Xot { seed, pairs } => {
+                game::draw(xot(), seed, 0, pairs as usize).map_err(WuhuiError::new)
+            }
+        }
+    }
+}
+
+/// The seats and clock apply to both colours of every opening.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
+#[serde(deny_unknown_fields)]
 pub struct SeriesPlan {
     pub a: Seat,
     pub b: Seat,
-    /// Reproduce the same ordered draw for any number of pairs.
-    pub seed: u32,
-    pub pairs: u32,
+    pub opening: Opening,
     /// Whole seconds per move.
     pub seconds: u32,
 }
@@ -33,13 +67,8 @@ pub struct SeriesOptions {
 
 const MAX_SECONDS: u32 = 60;
 
-fn schedule(seed: u32) -> impl Iterator<Item = &'static game::GameRecord> {
-    let pool = xot();
-    game::opening_order(pool.len(), seed).map(|i| &pool[i])
-}
-
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn series_options(seed: u32) -> SeriesOptions {
+pub fn series_options(seed: Option<u32>) -> SeriesOptions {
     let plan = SeriesPlan {
         a: Seat::Wuhui {
             level: Level::Novice,
@@ -47,12 +76,11 @@ pub fn series_options(seed: u32) -> SeriesOptions {
         b: Seat::Wuhui {
             level: Level::Casual,
         },
-        seed,
-        pairs: 1,
+        opening: seed.map_or(Opening::Standard {}, |seed| Opening::Xot { seed, pairs: 1 }),
         seconds: 2,
     };
-    let first = schedule(seed).next().expect("non-empty XOT pool");
-    let preview = crate::view::positions(first)
+    let first = plan.opening.draw().expect("valid default opening");
+    let preview = crate::view::positions(&first[0])
         .pop()
         .expect("a record includes its initial position");
     SeriesOptions {
@@ -69,7 +97,7 @@ pub struct Series {
 }
 
 struct State {
-    seed: u32,
+    opening: Opening,
     series: game::Series,
     /// A, then B.
     seats: [Seat; 2],
@@ -84,7 +112,12 @@ struct State {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SeriesView {
-    pub seed: u32,
+    /// None for a standard match, including during a return game.
+    pub seed: Option<u32>,
+    pub rate: Option<f64>,
+    pub forfeits: u32,
+    pub assessment: Assessment,
+    pub score95: Option<ScoreRange>,
     pub a: Seat,
     pub b: Seat,
     /// The full schedule counts games. The score sheet extends to the current pair only.
@@ -128,8 +161,7 @@ impl Series {
         let SeriesPlan {
             a,
             b,
-            seed,
-            pairs,
+            opening,
             seconds,
         } = plan;
         if !(1..=MAX_SECONDS).contains(&seconds) {
@@ -141,22 +173,15 @@ impl Series {
             per_move: Some(Duration::from_secs(seconds.into())),
             ..TimeControl::default()
         };
-        if !(1..=xot().len()).contains(&(pairs as usize)) {
-            return Err(WuhuiError::new(format!(
-                "there are {} XOT openings",
-                xot().len()
-            )));
-        }
-        let openings = schedule(seed).take(pairs as usize).cloned().collect();
         let series = game::Series {
-            openings,
+            openings: opening.draw()?,
             paired: true,
         };
         let seats = [a, b];
         let current = Arc::new(start(&series, 0, &seats, control));
         Ok(Self {
             state: Mutex::new(State {
-                seed,
+                opening,
                 series,
                 seats,
                 control,
@@ -207,7 +232,12 @@ impl Series {
             return Err(WuhuiError::new("no completed games"));
         }
         let mut book = Archive::new(s.records.clone());
-        book.source.push_str(&format!(" --schedule {}", s.seed));
+        match s.opening {
+            Opening::Standard {} => book.source.push_str(" --standard"),
+            Opening::Xot { seed, pairs } => book
+                .source
+                .push_str(&format!(" --pairs {pairs} --schedule {seed}")),
+        }
         Ok(book.bytes())
     }
 
@@ -215,8 +245,18 @@ impl Series {
         let s = self.lock();
         let played = s.standing.games.len();
         let sample = s.standing.sample(&s.series);
+        let (assessment, score95) = sample.assess(s.opening.pairs(), played == s.series.len());
         SeriesView {
-            seed: s.seed,
+            seed: s.opening.seed(),
+            rate: s.standing.rate(),
+            forfeits: s
+                .standing
+                .games
+                .iter()
+                .filter(|g| g.discs.is_none())
+                .count() as u32,
+            assessment,
+            score95,
             a: s.seats[0].clone(),
             b: s.seats[1].clone(),
             total: s.series.len() as u32,

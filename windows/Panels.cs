@@ -145,6 +145,88 @@ internal sealed partial class TableWindow
         fly.ShowAt(anchor);
     }
 
+    static StackPanel Standing(SeriesView s)
+    {
+        var summary = Stack(N("space.s"));
+        var score = new Grid { ColumnSpacing = N("space.s") };
+        score.ColumnDefinitions.Add(new());
+        score.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        score.ColumnDefinitions.Add(new());
+        void Column(int column, string main, string label)
+        {
+            var align = column switch
+            {
+                0 => HorizontalAlignment.Left,
+                1 => HorizontalAlignment.Center,
+                _ => HorizontalAlignment.Right,
+            };
+            var value = Text(main, column == 1 ? "title" : "heading");
+            value.HorizontalAlignment = align;
+            if (column == 1)
+                Identify(value, "series-points");
+            var caption = Text(label, "caption", "muted");
+            caption.HorizontalAlignment = align;
+            var entry = Kit.Column(2, value, caption);
+            entry.VerticalAlignment = VerticalAlignment.Center;
+            Grid.SetColumn(entry, column);
+            score.Children.Add(entry);
+        }
+        var half = s.Draws * .5;
+        Column(0, Table.Name(s.A), T("series.first"));
+        Column(1, $"{s.Wins + half:0.#} : {s.Losses + half:0.#}", T("series.points"));
+        Column(2, Table.Name(s.B, s.A is Seat.Human), T("series.second"));
+        summary.Children.Add(score);
+        if (s.Rate is not double rate)
+            return summary;
+
+        static string Percent(double fraction) => $"{fraction * 100:0.#}%";
+        void Line(string value, string id, string role = "label", string color = "muted")
+        {
+            var line = Text(value, role, color);
+            Identify(line, id);
+            summary.Children.Add(line);
+        }
+        summary.Children.Add(Kit.Hairline());
+        var counts =
+            $"{s.Wins} {T("series.win")}   {s.Draws} {T("series.draw")}   {s.Losses} {T("series.loss")}";
+        var rateText = $"{T("series.rate")} {Percent(rate)}";
+        Line($"{T("series.first")}  ·  {counts}  ·  {rateText}", "series-rate", "body", "ink");
+        var counted = T("series.counted", ("n", s.Paired?.Count ?? 0));
+        if (s.Paired is { } paired)
+        {
+            var margin = T(
+                "series.margin_per_game",
+                ("discs", paired.Margin.ToString("+0.##;-0.##;0"))
+            );
+            counted = margin + "  ·  " + counted;
+        }
+        Line(counted, "series-counted");
+        if (s.Score95 is { } interval)
+        {
+            Line(
+                $"{T("series.score95")}  {Percent(interval.Low)} – {Percent(interval.High)}",
+                "series-range"
+            );
+            summary.Children.Add(Text(T("series.intervalHint"), "caption", "muted"));
+        }
+        if (s.Forfeits > 0)
+            Line(T("series.forfeits", ("n", s.Forfeits)), "series-forfeits");
+        var assessment = s.Assessment switch
+        {
+            Assessment.OnePair => T("series.one_pair"),
+            Assessment.Stopped => T("series.stopped"),
+            Assessment.Uncertain => T("series.uncertain"),
+            Assessment.First => T("series.advantage", ("seat", T("series.first"))),
+            Assessment.Second => T("series.advantage", ("seat", T("series.second"))),
+            _ => null,
+        };
+        if (assessment != null)
+            Line(assessment, "series-assessment", "label", "ink");
+        if (s.Current == null && s.Paired is { } p && (p.AMin > 0 || p.BMin > 0))
+            Line(T("series.lower", ("a", p.AMin), ("b", p.BMin)), "series-lower", "caption");
+        return summary;
+    }
+
     void SeriesPanel(StackPanel host, StackPanel stage, SeriesView s)
     {
         var progress = T(
@@ -152,7 +234,8 @@ internal sealed partial class TableWindow
             ("n", (s.Current ?? (uint)(s.Games.Length - 1)) + 1),
             ("total", s.Total)
         );
-        host.Children.Add(Kit.Heading(T("series.title"), progress));
+        var opening = s.Seed == null ? T("series.standard") : T("series.xot");
+        host.Children.Add(Kit.Heading(T("series.title"), opening + "  ·  " + progress));
         if (
             s.Current != null
             && competition.Deadline is long end
@@ -185,50 +268,14 @@ internal sealed partial class TableWindow
             else
                 host.Children.Add(clock);
         }
-        var tally = Stack(N("space.xs"));
-        var seed = Text($"{T("series.seed")}  {s.Seed}", "caption", "muted");
-        seed.IsTextSelectionEnabled = true;
-        Identify(seed, "series-seed");
-        tally.Children.Add(seed);
-        tally.Children.Add(
-            Text(
-                T(
-                    "seat.versus",
-                    ("first", Table.Name(s.A)),
-                    ("second", Table.Name(s.B, s.A is Seat.Human))
-                ),
-                "heading"
-            )
-        );
-        tally.Children.Add(Text(T("series.perspective"), "caption", "muted"));
-        tally.Children.Add(
-            Text(
-                $"{s.Wins} {T("series.win")}   {s.Draws} {T("series.draw")}   {s.Losses} {T("series.loss")}",
-                "heading"
-            )
-        );
-        if (s.Paired is { } paired)
+        host.Children.Add(Standing(s));
+        if (s.Seed is uint id)
         {
-            tally.Children.Add(
-                Text(
-                    T("series.margin_per_game", ("discs", paired.Margin.ToString("+0.##;-0.##;0")))
-                        + " · "
-                        + T("series.counted", ("n", paired.Count))
-                )
-            );
-            foreach (
-                var (seat, n) in new[]
-                {
-                    ("series.first", paired.AMin),
-                    ("series.second", paired.BMin),
-                }
-            )
-                if (n > 0)
-                    tally.Children.Add(
-                        Text(T("series.lower", ("seat", T(seat)), ("n", n)), "caption", "muted")
-                    );
+            var seed = Text($"{T("series.seed")}  {id}", "caption", "muted");
+            seed.IsTextSelectionEnabled = true;
+            Identify(seed, "series-seed");
+            host.Children.Add(seed);
         }
-        host.Children.Add(tally);
         if (s.Current == null)
             host.Children.Add(
                 Button(
@@ -236,7 +283,8 @@ internal sealed partial class TableWindow
                     () =>
                     {
                         Top();
-                        plan = plan! with { Seed = NewSeed(s.Seed) };
+                        if (plan?.Opening is Opening.Xot draw)
+                            plan = plan with { Opening = draw with { Seed = NewSeed(draw.Seed) } };
                         competition.ResetSeries();
                     },
                     "series-new",

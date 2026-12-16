@@ -104,7 +104,7 @@ export function App() {
     sheet?.kind === 'play'
       ? current.view?.[sheet.side]
       : sheet?.kind === 'series'
-        ? current.setup?.plan[sheet.player ? 'b' : 'a']
+        ? current.setup?.[sheet.player ? 'b' : 'a']
         : ({ kind: 'remote', url: '' } as Seat);
   const choose = (s: Seat) => {
     if (sheet?.kind === 'play') void play.seats(sheet.side, s);
@@ -170,7 +170,7 @@ export function App() {
           second={
             sheet.kind === 'play'
               ? sheet.side === 'white' && current.view?.black.kind === 'human'
-              : sheet.kind === 'series' && sheet.player === 1 && current.setup?.plan.a.kind === 'human'
+              : sheet.kind === 'series' && sheet.player === 1 && current.setup?.a.kind === 'human'
           }
           probe={(url, signal) => table.probe(url, signal)}
           seat={picked}

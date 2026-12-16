@@ -10,9 +10,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.*
 import dev.linen.ui.*
+import java.util.Locale
 import kotlin.math.*
 import kotlinx.coroutines.delay
 
@@ -88,14 +90,16 @@ fun SeriesPage(t: Table, wide: Boolean) {
                     KeyRow(
                         null,
                         desc,
-                        game.opening.uppercase(),
+                        game.opening.uppercase().ifEmpty { words("series.standard") },
                         chevron = true,
                         trailing = {
                             Plain(
                                 words(result) +
-                                    " " +
-                                    (score.discs?.let { abs(it).toString() }
-                                        ?: words("series.forfeit")),
+                                    when (val discs = score.discs) {
+                                        null -> " · " + words("series.forfeit")
+                                        0 -> ""
+                                        else -> " " + abs(discs)
+                                    },
                                 color = Ink.text,
                             )
                         },
@@ -112,21 +116,24 @@ private fun SeriesSetup(t: Table, wide: Boolean) {
     val s = LocalSkin.current
     val d = s.d
     val p = t.plan
+    val draw = p.opening as? Opening.Xot
     val maxPairs = t.options.openings
-    var seed by remember { mutableStateOf(p.seed.toString()) }
-    var pairs by rememberSaveable { mutableStateOf(p.pairs.toString()) }
+    var editing by rememberSaveable(draw != null) { mutableStateOf(false) }
+    var seed by remember(draw?.seed) { mutableStateOf(draw?.seed?.toString().orEmpty()) }
+    var pairs by remember(draw != null) { mutableStateOf(draw?.pairs?.toString().orEmpty()) }
     var seconds by rememberSaveable { mutableStateOf(p.seconds.toString()) }
     fun number(value: String) = value.takeIf { it.all { c -> c in '0'..'9' } }?.toUIntOrNull()
-    val validSeed = number(seed) == p.seed
-    val validPairs = pairs.toUIntOrNull()?.let { it in 1u..maxPairs } == true
-    val validSeconds = seconds.toUIntOrNull()?.let { it in 1u..t.options.maxSeconds } == true
+    val validSeed = draw == null || number(seed) == draw.seed
+    val validPairs = draw == null || number(pairs) == draw.pairs
+    val validSeconds = number(seconds) == p.seconds
     val pairRange = "1–" + maxPairs
     val timeRange = words("unit.seconds", "n" to "1–" + t.options.maxSeconds)
     BoardPage(
         wide,
         board = { height ->
             val preview = t.options.preview
-            val limit = if (wide) height - 56.dp else (height - 512.dp).coerceAtMost(360.dp)
+            val room = if (draw == null) 450.dp else 484.dp
+            val limit = if (wide) height - 56.dp else (height - room).coerceAtMost(360.dp)
             Column(
                 Modifier.align(Alignment.CenterHorizontally)
                     .widthIn(max = limit.coerceAtLeast(154.dp))
@@ -134,15 +141,56 @@ private fun SeriesSetup(t: Table, wide: Boolean) {
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Board(t, Modifier.fillMaxWidth(), preview = preview)
-                Caption(
-                    words("series.preview") +
-                        " · " +
-                        words("play.turn.side", "side" to d.side(preview.turn))
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(s.gap("s")),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Caption(words(if (draw == null) "series.standard" else "series.preview"))
+                    SideDisc(Side.BLACK, 14.dp)
+                    Caption(preview.blackCount.toString())
+                    SideDisc(Side.WHITE, 14.dp)
+                    Caption(preview.whiteCount.toString())
+                }
             }
         },
     ) {
-        Heading(words("series.title"), words("series.setup"))
+        Heading(
+            words("series.title"),
+            words(if (draw == null) "series.standardHint" else "series.setup"),
+        )
+        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Choice(
+                words("series.opening"),
+                listOf(
+                    ChoiceOption(false, words("series.standard")),
+                    ChoiceOption(true, words("series.xot")),
+                ),
+                draw != null,
+                onSelect = t::randomOpening,
+            )
+            if (draw != null) {
+                TextAction(words("series.shuffle"), t::shuffle, refresh = true)
+                TextAction(
+                    words(if (editing) "action.done" else "series.editSeed"),
+                    { editing = !editing },
+                    enabled = validSeed,
+                )
+            }
+        }
+        if (draw != null) Caption(words("series.xotHint"))
+        if (draw != null && editing)
+            Field(
+                seed,
+                words("series.seed"),
+                { input ->
+                    seed = input
+                    number(input)?.let { t.plan = t.plan.copy(opening = draw.copy(seed = it)) }
+                },
+                Modifier.fillMaxWidth(),
+                problem = "0–${UInt.MAX_VALUE}".takeUnless { validSeed },
+                help = words("series.seedHint"),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            )
         Column {
             for ((i, seat) in listOf(p.a, p.b).withIndex()) {
                 val black = i == 0
@@ -165,55 +213,28 @@ private fun SeriesSetup(t: Table, wide: Boolean) {
                 )
             }
         }
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(s.gap("m")),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Field(
-                seed,
-                words("series.seed"),
-                { input ->
-                    seed = input
-                    number(input)?.let { t.plan = t.plan.copy(seed = it) }
-                },
-                Modifier.weight(1f),
-                problem = "0–${UInt.MAX_VALUE}".takeUnless { validSeed },
-                help = words("series.seedHint"),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            )
-            TextAction(
-                words("series.shuffle"),
-                {
-                    t.shuffle()
-                    seed = t.plan.seed.toString()
-                },
-                refresh = true,
-            )
-        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(s.gap("m"))) {
-            Field(
-                pairs,
-                words("series.pairs"),
-                { input ->
-                    pairs = input
-                    input
-                        .toUIntOrNull()
-                        ?.takeIf { it in 1u..maxPairs }
-                        ?.let { t.plan = t.plan.copy(pairs = it) }
-                },
-                Modifier.weight(1f),
-                problem = pairRange.takeUnless { validPairs },
-                help = pairRange,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-            )
+            if (draw != null)
+                Field(
+                    pairs,
+                    words("series.pairs"),
+                    { input ->
+                        pairs = input
+                        number(input)
+                            ?.takeIf { it in 1u..maxPairs }
+                            ?.let { t.plan = t.plan.copy(opening = draw.copy(pairs = it)) }
+                    },
+                    Modifier.weight(1f),
+                    problem = pairRange.takeUnless { validPairs },
+                    help = pairRange,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                )
             Field(
                 seconds,
                 words("series.per_move"),
                 { input ->
                     seconds = input
-                    input
-                        .toUIntOrNull()
+                    number(input)
                         ?.takeIf { it in 1u..t.options.maxSeconds }
                         ?.let { t.plan = t.plan.copy(seconds = it) }
                 },
@@ -223,7 +244,9 @@ private fun SeriesSetup(t: Table, wide: Boolean) {
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             )
         }
-        val total = if (validPairs) " · " + words("series.games", "n" to p.pairs * 2u) else ""
+        val total =
+            if (validPairs) " · " + words("series.games", "n" to (draw?.pairs ?: 1u) * 2u)
+            else ""
         ActionButton(
             words("series.start") + total,
             true,
@@ -251,41 +274,80 @@ private fun SeriesStatus(t: Table, sv: SeriesView) {
 private fun Standing(t: Table, sv: SeriesView) {
     val d = t.design
     val s = LocalSkin.current
+    val a = d.seat(sv.a)
+    val b = d.seat(sv.b, sv.a == Seat.Human)
+    fun points(wins: UInt) =
+        (wins + sv.draws / 2u).toString() + if (sv.draws % 2u == 1u) ".5" else ""
+    fun percent(value: Double) = "%.1f".format(Locale.ROOT, value * 100).removeSuffix(".0") + "%"
+    fun margin(value: Double) =
+        (if (value > 0) "+" else "") + "%.2f".format(Locale.ROOT, value).trimEnd('0').trimEnd('.')
     Column(verticalArrangement = Arrangement.spacedBy(s.gap("s"))) {
-        Title(
-            words(
-                "seat.versus",
-                "first" to d.seat(sv.a),
-                "second" to d.seat(sv.b, sv.a == Seat.Human),
-            )
-        )
-        SelectionContainer { Caption(words("series.seed") + " " + sv.seed) }
-        val results =
-            listOf(sv.wins to "series.win", sv.draws to "series.draw", sv.losses to "series.loss")
-        val scores = results.map { (n, key) -> n.toString() + " " + d.text(key) }
-        if (sv.wins + sv.draws + sv.losses > 0u) {
-            Title(scores.joinToString("   "), true)
-            if (results.count { it.first > 0u } > 1)
-                SegmentedBar(
-                    listOf(
-                        ProgressSegment(sv.wins.toInt(), Ink.brand, scores[0]),
-                        ProgressSegment(sv.draws.toInt(), Ink.line, scores[1]),
-                        ProgressSegment(sv.losses.toInt(), Ink.muted, scores[2]),
-                    )
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(s.gap("s")),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Plain(a, 16.sp, Ink.brand, FontWeight.SemiBold)
+                Caption(words("series.first"))
+            }
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Title(points(sv.wins) + " : " + points(sv.losses), true)
+                Caption(words("series.points"))
+            }
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.End) {
+                Plain(b, 16.sp, Ink.text, FontWeight.Medium)
+                Caption(words("series.second"))
+            }
+        }
+        sv.rate?.let { rate ->
+            FlowRow(
+                Modifier.fillMaxWidth().topHairline(Ink.line).padding(top = s.gap("s")),
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                val results =
+                    listOf(sv.wins to "series.win", sv.draws to "series.draw", sv.losses to "series.loss")
+                Plain(
+                    words("series.first") + "  " +
+                        results.joinToString("  ") { (n, key) -> n.toString() + " " + d.text(key) },
+                    color = Ink.brand,
                 )
-            Caption(words("series.perspective"))
+                Plain(words("series.rate") + " " + percent(rate))
+            }
+            val paired = sv.paired
+            if (paired != null || sv.forfeits > 0u)
+                Caption(
+                    listOfNotNull(
+                            paired?.let {
+                                words(
+                                    "series.margin_per_game",
+                                    "discs" to margin(it.margin),
+                                )
+                            },
+                            words("series.counted", "n" to (paired?.count ?: 0u)),
+                        )
+                        .joinToString(" · ")
+                )
+            if (sv.forfeits > 0u) Caption(words("series.forfeits", "n" to sv.forfeits))
+            sv.score95?.let {
+                Caption(words("series.score95") + " " + percent(it.low) + "–" + percent(it.high))
+                Caption(words("series.intervalHint"))
+            }
+            when (sv.assessment) {
+                Assessment.PLAYING, Assessment.FORFEITS -> Unit
+                Assessment.ONE_PAIR -> Plain(words("series.one_pair"))
+                Assessment.STOPPED -> Plain(words("series.stopped"))
+                Assessment.UNCERTAIN -> Plain(words("series.uncertain"))
+                Assessment.FIRST, Assessment.SECOND -> {
+                    val first = sv.assessment == Assessment.FIRST
+                    val seat = words(if (first) "series.first" else "series.second")
+                    Plain(words("series.advantage", "seat" to seat))
+                }
+            }
+            if (sv.current == null && paired != null && (paired.aMin != 0uL || paired.bMin != 0uL))
+                Caption(words("series.lower", "a" to paired.aMin, "b" to paired.bMin))
         }
-        sv.paired?.let { p ->
-            Caption(
-                words("series.margin_per_game", "discs" to "%.2f".format(p.margin)) +
-                    " · " +
-                    words("series.counted", "n" to p.count)
-            )
-            if (p.aMin > 0uL)
-                Caption(words("series.lower", "seat" to words("series.first"), "n" to p.aMin))
-            if (p.bMin > 0uL)
-                Caption(words("series.lower", "seat" to words("series.second"), "n" to p.bMin))
-        }
+        sv.seed?.let { SelectionContainer { Caption(words("series.seed") + " " + it) } }
         FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             if (sv.current == null)
                 ActionButton(words("series.new"), go = true, onClick = t::resetSeries)

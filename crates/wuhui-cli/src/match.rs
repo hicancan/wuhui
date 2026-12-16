@@ -17,7 +17,7 @@ use wuhui::game::{self, Fault, Forfeit, GameRecord, Outcome, Series, Standing, T
 use wuhui::{Move, OthelloState, Side};
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("count").required(true).args(["pairs", "games"])))]
+#[command(group(ArgGroup::new("count").args(["pairs", "games"])))]
 pub struct MatchArgs {
     /// Seat A.
     a: String,
@@ -29,9 +29,12 @@ pub struct MatchArgs {
     /// Single games, A taking Black in even-numbered games.
     #[arg(long)]
     games: Option<usize>,
-    /// Opening lines (one move sequence per line).
-    #[arg(long, default_value = "bench/xot.txt")]
-    xot: PathBuf,
+    /// Start at the four centre discs and swap colours once (the default).
+    #[arg(long, conflicts_with_all = ["xot", "schedule", "random_plies", "games"])]
+    standard: bool,
+    /// Explicit opening file. Without a schedule, preserve file order.
+    #[arg(long, conflicts_with = "random_plies")]
+    xot: Option<PathBuf>,
     /// Numbered draw without replacement, shared with the clients. Omit for file order.
     #[arg(long, conflicts_with = "random_plies")]
     schedule: Option<u32>,
@@ -82,7 +85,7 @@ fn parse_time(s: &str) -> Result<(Duration, Duration), String> {
 }
 
 fn random_opening(rng: &mut StdRng, (lo, hi): (usize, usize)) -> GameRecord {
-    let mut game = GameRecord::new(OthelloState::INITIAL);
+    let mut game = game::standard();
     let mut pos = OthelloState::INITIAL;
     for _ in 0..rng.gen_range(lo..=hi) {
         if pos.is_terminal() {
@@ -100,25 +103,29 @@ fn random_opening(rng: &mut StdRng, (lo, hi): (usize, usize)) -> GameRecord {
     game.into_opening()
 }
 
-fn xot_openings(a: &MatchArgs, count: usize) -> Result<Vec<GameRecord>, String> {
+fn selected_openings(a: &MatchArgs, count: usize) -> Result<Vec<GameRecord>, String> {
+    let Some(path) = &a.xot else {
+        if let Some(seed) = a.schedule {
+            return game::draw(game::xot(), seed, a.start, count);
+        }
+        if count != 1 || a.start != 0 {
+            return Err("standard has one opening. For multiple openings use --schedule, --xot or --random-plies".into());
+        }
+        return Ok(vec![game::standard()]);
+    };
     let text =
-        std::fs::read_to_string(&a.xot).map_err(|e| format!("read {}: {e}", a.xot.display()))?;
-    let mut lines = game::openings(&text).map_err(|e| format!("{}: {e}", a.xot.display()))?;
+        std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut lines = game::openings(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(seed) = a.schedule {
+        return game::draw(&lines, seed, a.start, count);
+    }
     if count > lines.len().saturating_sub(a.start) {
         return Err(format!(
-            "{} has {} lines; need {} from line {}",
-            a.xot.display(),
+            "{} has {} lines, need {count} from offset {}",
+            path.display(),
             lines.len(),
-            count,
             a.start
         ));
-    }
-    if let Some(seed) = a.schedule {
-        return Ok(game::opening_order(lines.len(), seed)
-            .skip(a.start)
-            .take(count)
-            .map(|i| lines[i].clone())
-            .collect());
     }
     lines.truncate(a.start + count);
     Ok(lines.split_off(a.start))
@@ -147,7 +154,7 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
     let (n_openings, paired) = match (a.pairs, a.games) {
         (Some(p), _) => (p, true),
         (_, Some(g)) => (g, false),
-        _ => unreachable!("clap requires --pairs or --games"),
+        (None, None) => (1, true),
     };
     if n_openings == 0
         || a.jobs == 0
@@ -169,7 +176,7 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
         Some(range) => (0..n_openings)
             .map(|k| random_opening(&mut StdRng::seed_from_u64(game_seed(a.seed, k)), range))
             .collect(),
-        None => xot_openings(a, n_openings)?,
+        None => selected_openings(a, n_openings)?,
     };
     let series = Series { openings, paired };
     // A slice starts at its original game number, including the colour rotation
@@ -190,8 +197,17 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
         for game in &series.openings {
             game::write_game(&mut opening_bytes, game)
         }
+        let opening = if random.is_some() {
+            "random_plies"
+        } else if a.xot.is_some() {
+            "file"
+        } else if a.schedule.is_some() {
+            "xot"
+        } else {
+            "standard"
+        };
         let details = json!({"kind":"match","build":report::build()?,"a":specs[0].identity(),"b":specs[1].identity(),
-            "clock":control,"paired":paired,"schedule":a.schedule,"seed":a.seed,"jobs":a.jobs,"games":series.len(),
+            "clock":control,"paired":paired,"opening":opening,"schedule":a.schedule,"seed":a.seed,"jobs":a.jobs,"games":series.len(),
             "openings_sha256":report::digest(&opening_bytes),"start":a.start,"random_plies":random});
         if let Some(file) = &mut record {
             let mut header = Vec::new();
@@ -245,7 +261,11 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
                     "game {:>3}/{} {:<16} A {} {:<8} {} | A {:.1}s B {:.1}s",
                     i + 1,
                     series.len(),
-                    opening_text(opening),
+                    if opening.plies.is_empty() {
+                        "standard".into()
+                    } else {
+                        opening_text(opening)
+                    },
                     if a_black { "black" } else { "white" },
                     match s.discs {
                         Some(d) => format!("A {d:+}"),
@@ -279,7 +299,15 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
         SeatSpec::Engine { .. } => [a.a.as_str(), a.b.as_str()][i],
         spec => spec.label(),
     });
-    let summary = summarize(labels, &series, &standing, used, &abnormal, wall.elapsed());
+    let summary = summarize(
+        labels,
+        &series,
+        &standing,
+        a.schedule.is_some(),
+        used,
+        &abnormal,
+        wall.elapsed(),
+    );
     log.row(|| summary)
 }
 
@@ -348,74 +376,72 @@ fn describe_end(loss: Option<&Forfeit>, a_black: bool) -> String {
     }
 }
 
-/// Mean and the 2.5% / 97.5% quantiles of the mean over bootstrap resamples of `units`.
-fn bootstrap(units: &[f64]) -> Option<(f64, Option<[f64; 2]>)> {
-    let first = *units.first()?;
-    if units.len() == 1 {
-        return Some((first, None));
-    }
-    const RESAMPLES: usize = 10_000;
-    let mut rng = StdRng::seed_from_u64(283_335);
-    let n = units.len();
-    let mut means: Vec<f64> = (0..RESAMPLES)
-        .map(|_| (0..n).map(|_| units[rng.gen_range(0..n)]).sum::<f64>() / n as f64)
-        .collect();
-    means.sort_by(f64::total_cmp);
-    let mean = units.iter().sum::<f64>() / n as f64;
-    Some((
-        mean,
-        Some([means[RESAMPLES * 25 / 1000], means[RESAMPLES * 975 / 1000]]),
-    ))
-}
-
-/// The rating interval is the image of the same score interval. A perfect
-/// sample has no finite rating estimate.
-fn rating(score: f64) -> f64 {
-    400.0 * (score / (1.0 - score)).log10()
-}
-
 fn summarize(
     labels: [&str; 2],
     series: &Series,
     standing: &Standing,
+    scheduled: bool,
     used: [Duration; 2],
     abnormal: &[String],
     wall: Duration,
 ) -> Value {
     let (w, d, l) = (standing.wins(), standing.draws(), standing.losses());
+    let sample = standing.sample(series);
+    let (assessment, interval) =
+        if series.paired && (scheduled || series.openings.len() == 1 || !abnormal.is_empty()) {
+            let (result, interval) = sample.assess(series.openings.len(), true);
+            (Some(result), interval)
+        } else {
+            (None, None)
+        };
     let game::Sample {
         points,
         margins: discs,
         loss_lower,
-    } = standing.sample(series);
-    let (score, interval) = bootstrap(&points).expect("at least one scoring unit");
-    let margin = bootstrap(&discs);
+    } = sample;
+    let score = standing.rate().expect("at least one game");
+    let margin = (!discs.is_empty()).then(|| discs.iter().sum::<f64>() / discs.len() as f64);
     let n = standing.games.len();
-    let unit = if series.paired { "pairs" } else { "games" };
+    let unit = |count| match (series.paired, count) {
+        (true, 1) => "pair",
+        (true, _) => "pairs",
+        (false, 1) => "game",
+        (false, _) => "games",
+    };
     println!("\nA = {}\nB = {}", labels[0], labels[1]);
-    print!(
-        "{n} games: A {w}W-{d}D-{l}L  score {:.1}%  Elo {:+.0}",
-        score * 100.0,
-        rating(score)
+    println!(
+        "A {w}W-{d}D-{l}L  score {:.1}% over {} {}",
+        score * 100.,
+        points.len(),
+        unit(points.len())
     );
-    if let Some([lo, hi]) = interval {
-        print!(
-            "  bootstrap 95% [{:.1}%, {:.1}%]  Elo [{:+.0}, {:+.0}]",
-            lo * 100.0,
-            hi * 100.0,
-            rating(lo),
-            rating(hi)
+    if let Some(range) = interval {
+        println!(
+            "A score 95% [{:.1}%, {:.1}%] assuming a random draw fixed before play",
+            range.low * 100.,
+            range.high * 100.
         );
     }
-    println!(" over {} {unit}", points.len());
-    if let Some((mean, ci)) = margin {
-        print!("disc difference A: {mean:+.2}");
-        if let Some([lo, hi]) = ci {
-            print!("  bootstrap 95% [{lo:+.2}, {hi:+.2}]");
+    use game::Assessment::*;
+    println!(
+        "{}",
+        match assessment {
+            Some(First) => "A has the higher estimated score under these conditions",
+            Some(Second) => "B has the higher estimated score under these conditions",
+            Some(Uncertain) => "No clear score advantage",
+            Some(OnePair) => "One pair describes this opening only",
+            Some(Forfeits) => "Forfeits count for points only. No strength inference",
+            _ => "Descriptive results only",
         }
-        println!(" over {} finished {unit}", discs.len());
+    );
+    if let Some(mean) = margin {
+        println!(
+            "disc difference A: {mean:+.2} over {} finished {}",
+            discs.len(),
+            unit(discs.len())
+        );
     } else {
-        println!("disc difference A: unavailable (no finished {unit})")
+        println!("disc difference A: unavailable (no finished {})", unit(0))
     }
     if let Some([a, b]) = loss_lower {
         println!("total regret over finished pairs: A >= {a} discs, B >= {b} discs");
@@ -435,9 +461,9 @@ fn summarize(
         }
     }
     json!({"kind":"summary","wins":w,"draws":d,"losses":l,"units":points.len(),"abnormal":abnormal.len(),
-        "score":score,"score_95":interval,"finished_units":discs.len(),"disc_mean":margin.map(|m|m.0),
+        "score":score,"score_95":interval,"finished_units":discs.len(),"disc_mean":margin,"assessment":assessment,
         "loss_lower_discs":loss_lower.map(|[a,b]|json!({"a":a,"b":b})),
-        "disc_95":margin.and_then(|m|m.1),"wall_ms":wall.as_secs_f64()*1000.0})
+        "wall_ms":wall.as_secs_f64()*1000.0})
 }
 
 #[cfg(test)]
@@ -459,26 +485,41 @@ mod tests {
         let crate::Cmd::Match(mut a) = crate::Cli::try_parse_from(args).unwrap().cmd else {
             panic!()
         };
-        a.xot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/xot.txt");
-        let full = xot_openings(&a, 2).unwrap();
+        let full = selected_openings(&a, 2).unwrap();
+        a.xot = Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/xot.txt"));
+        assert_eq!(selected_openings(&a, 2).unwrap(), full);
         assert_eq!(opening_text(&full[0]), "f5f6e6d6c5g4g5e3");
         a.start = 1;
-        assert_eq!(xot_openings(&a, 1).unwrap(), full[1..]);
+        assert_eq!(selected_openings(&a, 1).unwrap(), full[1..]);
         a.start = usize::MAX;
-        assert!(xot_openings(&a, 1).is_err());
+        assert!(selected_openings(&a, 1).is_err());
         assert!(
             crate::Cli::try_parse_from(args.into_iter().chain(["--random-plies", "8"])).is_err()
         );
     }
 
     #[test]
-    fn a_missing_margin_is_not_a_draw() {
-        assert_eq!(bootstrap(&[]), None);
-        assert_eq!(bootstrap(&[0.]), Some((0., None)));
-        assert_eq!(bootstrap(&[0.5, 0.5]), Some((0.5, Some([0.5, 0.5]))));
-        assert_eq!(rating(0.5), 0.);
-        assert!(!rating(1.).is_finite());
+    fn default_has_no_prescribed_moves_or_phantom_pairs() {
+        use clap::Parser;
+        let args = ["wuhui", "match", "engine", "engine"];
+        let crate::Cmd::Match(a) = crate::Cli::try_parse_from(args).unwrap().cmd else {
+            panic!()
+        };
+        assert_eq!(selected_openings(&a, 1).unwrap(), [game::standard()]);
+        assert!(selected_openings(&a, 2).is_err());
+        for extra in [
+            ["--schedule", "0"],
+            ["--random-plies", "8"],
+            ["--xot", "file"],
+            ["--games", "2"],
+        ] {
+            assert!(
+                crate::Cli::try_parse_from(args.into_iter().chain(["--standard"]).chain(extra))
+                    .is_err()
+            );
+        }
     }
+
     #[test]
     fn bad_parameters_are_rejected_before_the_match() {
         for arg in ["inf", "0.0", "NaN", "1+inf", "1+-1", "1+NaN", "1e100"] {

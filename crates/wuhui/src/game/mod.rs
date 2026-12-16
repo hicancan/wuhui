@@ -8,4 +8,7 @@ mod tests;
 
 pub use record::{Fault, Forfeit, GameRecord, Ply, read, write_game, write_header};
 pub use referee::{Clocks, Outcome, Referee, Reply, Seat, TimeControl, play};
-pub use series::{GameScore, Sample, Series, Standing, opening_order, openings};
+pub use series::{
+    Assessment, GameScore, Sample, ScoreRange, Series, Standing, draw, opening_order, openings,
+    standard, xot,
+};

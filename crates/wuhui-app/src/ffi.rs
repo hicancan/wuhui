@@ -4,7 +4,7 @@
 
 use crate::{LossSummary, MoveEval, Position, WuhuiError};
 use std::time::Duration;
-use wuhui::game::{Fault, Forfeit, GameScore, Ply, Reply, TimeControl};
+use wuhui::game::{Assessment, Fault, Forfeit, GameScore, Ply, Reply, ScoreRange, TimeControl};
 use wuhui::{Interval, Limit, Move, Pruning, SearchBudget, Side};
 
 uniffi::custom_type!(Move, u8, {
@@ -125,6 +125,23 @@ pub struct Forfeit {
     pub side: Side,
     pub cause: Fault,
     pub time_ms: u32,
+}
+
+#[uniffi::remote(Enum)]
+pub enum Assessment {
+    Playing,
+    OnePair,
+    Stopped,
+    Forfeits,
+    Uncertain,
+    First,
+    Second,
+}
+
+#[uniffi::remote(Record)]
+pub struct ScoreRange {
+    pub low: f64,
+    pub high: f64,
 }
 
 #[uniffi::remote(Record)]

@@ -14,7 +14,7 @@ use std::sync::{
 };
 use std::time::Duration;
 use wuhui::game::{GameRecord, Outcome, Referee, Reply, TimeControl};
-use wuhui::{Move, OthelloState, SearchBudget, Side, Stopwatch, engine};
+use wuhui::{Move, SearchBudget, Side, Stopwatch, engine};
 use wuhui_protocol::{WireBudget, make_think_request};
 
 /// Where a game starts.
@@ -147,7 +147,7 @@ impl Match {
     ) -> Result<Self, WuhuiError> {
         let opening = match start {
             Start::Diagram { position } => GameRecord::new(position),
-            Start::Initial => GameRecord::new(OthelloState::INITIAL),
+            Start::Initial => wuhui::game::standard(),
             Start::Xot { index } => (xot().get(index as usize).cloned())
                 .ok_or_else(|| WuhuiError::new(format!("there is no XOT opening {index}")))?,
         };

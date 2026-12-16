@@ -138,10 +138,40 @@ internal sealed partial class TableWindow : Window
             if (page == "play")
                 Draw();
         };
+        // Fast seats can play again before the live controls even finish layout.
+        // Coalesce only painting. The first board, human turns and final result never wait.
+        var frame = DispatcherQueue.CreateTimer();
+        frame.Interval = TimeSpan.FromMilliseconds(N("motion.standard"));
+        bool dirty = false;
+        frame.Tick += (_, _) =>
+        {
+            if (dirty && page == "series")
+                Draw();
+            else
+                frame.Stop();
+            dirty = false;
+        };
         competition.Changed += () =>
         {
-            if (page == "series")
-                Draw();
+            if (page != "series")
+                return;
+            if (
+                competition.CanPlay
+                || competition.Contest == null
+                || competition.Turn is Turn.Over && competition.Contest.View().Current == null
+            )
+            {
+                frame.Stop();
+                dirty = false;
+            }
+            else if (frame.IsRunning)
+            {
+                dirty = true;
+                return;
+            }
+            else
+                frame.Start();
+            Draw();
         };
         notebook.Changed += () =>
         {
@@ -151,6 +181,7 @@ internal sealed partial class TableWindow : Window
         Closed += (_, _) =>
         {
             loaded = false;
+            frame.Stop();
             notebook.Dispose();
             competition.Dispose();
             practice.Dispose();
@@ -581,22 +612,21 @@ internal sealed partial class TableWindow : Window
     {
         var wide = !Narrow;
         double space = N(wide && root.ActualHeight >= 740 ? "space.xl" : "space.m");
+        var gap = wide ? N("space.xxl") : space;
+        var available = root.ActualWidth - space * 2 - gap;
         double w = wide
             ? Math.Min(
                 N("size.boardMax"),
-                Math.Min(
-                    Math.Max(316, root.ActualHeight - 258),
-                    (root.ActualWidth - space * 4) * .59
-                )
+                Math.Min(Math.Max(316, root.ActualHeight - 258), available * .59)
             )
             : Math.Max(
                 220,
                 Math.Min(root.ActualWidth - space * 2 - 16, Math.Max(312, root.ActualHeight - 240))
             );
         double iw = wide
-            ? Math.Max(240, Math.Min(N("size.inspector"), root.ActualWidth - w - space * 4))
+            ? Math.Max(240, Math.Min(N("size.inspector"), available - w))
             : w;
-        var pane = Stack(wide ? N("space.xxl") : space, wide);
+        var pane = Stack(gap, wide);
         pane.HorizontalAlignment = HorizontalAlignment.Center;
         pane.VerticalAlignment = VerticalAlignment.Top;
         pane.Margin = new(space);

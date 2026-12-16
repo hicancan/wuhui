@@ -9,16 +9,24 @@ import {
   type SeriesView,
   type SeriesOptions,
   type SeriesPlan,
+  type PositionView,
 } from './types';
 import { tokens, t } from './ui';
 import { library, newId, snapshot, type Book } from './library';
+// The opening modes share seats and time. Only the random draw owns a sample size.
+type Settings = Omit<SeriesPlan, 'opening'> & { mode: SeriesPlan['opening']['kind']; pairs: number };
+type Setup = Settings &
+  Pick<SeriesOptions, 'openings' | 'max_seconds'> & {
+    standard: PositionView;
+    xot: { seed: number; preview: PositionView };
+  };
 export type State = {
   canPlay: boolean;
   deadline: number | null;
   storageError: boolean;
   view: GameView | null;
   series: SeriesView | null;
-  setup?: SeriesOptions;
+  setup?: Setup;
   seedDraft?: string;
   hint: Analysis | null;
   paused: boolean;
@@ -44,6 +52,13 @@ const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 const randomSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
 export const maxSeed = 0xffffffff;
 export const validSeed = (text: string) => /^\d+$/.test(text) && Number(text) <= maxSeed;
+export function seriesPlan(s: State): SeriesPlan | null {
+  if (!s.setup) return null;
+  const { a, b, seconds, mode, xot, pairs, openings } = s.setup;
+  if (mode === 'standard') return { a, b, seconds, opening: { kind: mode } };
+  if (s.seedDraft != null || !Number.isInteger(pairs) || pairs < 1 || pairs > openings) return null;
+  return { a, b, seconds, opening: { kind: mode, seed: xot.seed, pairs } };
+}
 /** The match never shares a worker with an interruptible search. Cancelling the latter cannot lose a move. */
 class Search {
   private worker?: WorkerBridge;
@@ -143,6 +158,7 @@ export class Table {
   private expiry = 0;
   private ticket?: number;
   private lensRequest = 0;
+  private drawRequest = 0;
   private seriesId = newId();
   state: State = { ...initial };
   private listeners = new Set<() => void>();
@@ -151,7 +167,18 @@ export class Table {
   private async init() {
     let view = await this.game.init();
     if (this.competition) {
-      this.set({ view, setup: await this.preview() });
+      const [standard, draw] = await Promise.all([this.game.call('series_options', undefined), this.draw()]);
+      const { opening, ...settings } = standard.plan;
+      this.set({
+        view,
+        setup: {
+          ...settings,
+          mode: opening.kind,
+          max_seconds: standard.max_seconds,
+          standard: standard.preview,
+          ...draw,
+        },
+      });
       return;
     }
     try {
@@ -270,7 +297,8 @@ export class Table {
   }
   newGame() {
     return this.edit(async () => {
-      if (this.competition) this.set({ setup: await this.preview() });
+      const { setup } = this.state;
+      if (setup?.mode === 'xot') this.set({ setup: { ...setup, xot: (await this.draw()).xot } });
       return this.game.call('new_game', { start: { kind: 'initial' } });
     }, 'new');
   }
@@ -283,39 +311,44 @@ export class Table {
   practice() {
     return this.edit(() => this.game.call('practice'), 'new');
   }
-  configure(change: Partial<Omit<SeriesPlan, 'seed'>>) {
+  configure(change: Partial<Settings>) {
     const { setup, series, locked } = this.state;
     if (!setup || series || locked) return;
-    this.set({ setup: { ...setup, plan: { ...setup.plan, ...change } } });
+    this.set({ setup: { ...setup, ...change } });
   }
-  private async preview(seed?: number) {
+  private async draw(seed?: number) {
     // A shuffle changes the visible board. An explicit number always wins.
-    const previousBoard = this.state.setup?.preview.position;
+    const previousBoard = this.state.setup?.xot.preview.position;
     let options: SeriesOptions;
     do {
       options = await this.game.call('series_options', seed ?? randomSeed());
     } while (seed == null && options.preview.position === previousBoard);
-    // The seats and limits can still change while the referee prepares a preview.
-    const previous = this.state.setup;
-    return previous ? { ...options, plan: { ...previous.plan, seed: options.plan.seed } } : options;
+    const { opening } = options.plan;
+    if (opening.kind !== 'xot') throw new Error('expected a numbered draw');
+    return {
+      openings: options.openings,
+      pairs: opening.pairs,
+      xot: { seed: opening.seed, preview: options.preview },
+    };
   }
   async setSeed(text?: string) {
     const { setup, series, locked } = this.state;
-    if (!setup || series || locked) return;
-    const draft = text ?? String(setup.plan.seed);
+    if (setup?.mode !== 'xot' || series || locked) return;
+    const request = ++this.drawRequest;
+    const draft = text ?? String(setup.xot.seed);
     this.set({ seedDraft: draft });
     if (!validSeed(draft)) return;
     try {
-      const options = await this.preview(text == null ? undefined : Number(text));
-      if (this.state.seedDraft === draft) this.set({ setup: options, seedDraft: undefined });
+      const { xot } = await this.draw(text == null ? undefined : Number(text));
+      if (request === this.drawRequest)
+        this.set({ setup: { ...this.state.setup!, xot }, seedDraft: undefined });
     } catch {
-      if (this.state.seedDraft === draft) this.set({ error: 'app.unavailable' });
+      if (request === this.drawRequest) this.set({ error: 'app.unavailable' });
     }
   }
   series() {
-    const { setup, series, locked, seedDraft } = this.state;
-    if (!setup || series || locked || seedDraft != null) return;
-    const plan = setup.plan;
+    const plan = seriesPlan(this.state);
+    if (!plan || this.state.series || this.state.locked) return;
     this.seriesId = newId();
     return this.edit(() => this.game.call('start_series', plan), 'series');
   }
@@ -325,7 +358,9 @@ export class Table {
     if (id === this.seriesId && this.state.series) this.set({ series });
   }
   seriesBook(): Book {
-    const title = t('series.results') + ' · ' + t('series.seed') + ' ' + this.state.series!.seed;
+    const { seed } = this.state.series!;
+    const title =
+      t('series.results') + ' · ' + (seed == null ? t('series.standard') : t('series.seed') + ' ' + seed);
     return { id: this.seriesId, title, updated: Date.now() };
   }
   private async advance(id: number) {

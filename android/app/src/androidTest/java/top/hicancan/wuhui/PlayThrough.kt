@@ -14,6 +14,9 @@ import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class PlayThrough {
+    private val SeriesPlan.draw
+        get() = opening as Opening.Xot
+
     private val inst = InstrumentationRegistry.getInstrumentation()
     private val args = InstrumentationRegistry.getArguments()
     private val device = UiDevice.getInstance(inst)
@@ -473,12 +476,23 @@ class PlayThrough {
         try {
             val d = onTable { it.design }
             tap(By.text(d.text("nav.series")))
-            until { device.hasObject(By.textContains(d.text("series.preview"))) }
+            until { device.hasObject(By.text(d.text("series.standardHint"))) }
             onTable { t ->
                 assertNull(t.standing)
                 assertNull(t.deadline)
-                assertTrue(t.options.preview.legal.isNotEmpty())
+                assertEquals(seriesOptions(null), t.options)
+                assertEquals(60u, t.options.preview.empties)
             }
+            assertFalse(device.hasObject(By.desc(d.text("series.pairs"))))
+            assertFalse(device.hasObject(By.text(d.text("series.shuffle"))))
+            assertFalse(device.hasObject(By.text(d.text("series.editSeed"))))
+            two("series-standard")
+            tap(By.text(d.text("series.xot")))
+            until { device.hasObject(By.text(d.text("series.preview"))) }
+            assertFalse(device.hasObject(By.desc(d.text("series.seed"))))
+            assertEquals(52u, onTable { it.options.preview.empties })
+            shot("series-random")
+            tap(By.text(d.text("series.editSeed")))
             val seed = By.clazz("android.widget.EditText")
             until { device.hasObject(By.desc(d.text("series.seed"))) }
             fun edit(value: String) {
@@ -486,49 +500,53 @@ class PlayThrough {
                 until { device.findObject(seed)?.text == value }
             }
             edit("0")
-            until { onTable { it.plan.seed == 0u && it.options.preview == seriesOptions(0u).preview } }
+            until { onTable { it.plan.draw.seed == 0u && it.options.preview == seriesOptions(0u).preview } }
             edit("4294967295")
-            until { onTable { it.plan.seed == UInt.MAX_VALUE } }
+            until { onTable { it.plan.draw.seed == UInt.MAX_VALUE } }
             edit("4294967296")
             until { device.hasObject(By.text("0–4294967295")) }
-            assertEquals(UInt.MAX_VALUE, onTable { it.plan.seed })
+            assertEquals(UInt.MAX_VALUE, onTable { it.plan.draw.seed })
             edit("42")
             until { onTable { it.options.preview == seriesOptions(42u).preview } }
             two("series-setup")
+            tap(By.text(d.text("action.done")))
+            until { !device.hasObject(By.desc(d.text("series.seed"))) }
             fun pairs(value: String) = By.clazz("android.widget.EditText").text(value)
-            val disabled = By.text(d.text("series.start"))
-            until { device.hasObject(pairs("1")) }
+            val twoGames = By.textContains(d.text("series.games", "n" to 2))
+            until { device.hasObject(pairs("1")) && device.hasObject(twoGames) }
+            val position = device.findObject(twoGames).visibleCenter
             device.findObject(pairs("1")).text = "0"
             until { device.hasObject(pairs("0")) }
-            until {
-                if (!device.hasObject(disabled))
-                    device.swipe(
-                        device.displayWidth / 2,
-                        device.displayHeight * 3 / 4,
-                        device.displayWidth / 2,
-                        device.displayHeight / 3,
-                        20,
-                    )
-                device.hasObject(disabled)
-            }
-            tap(disabled)
+            shot("invalid-pairs")
+            // Exercise the button's touch target even when disabled and no longer focusable.
+            assertTrue(device.click(position.x, position.y))
+            device.waitForIdle()
             assertNull(onTable { it.standing })
+            assertEquals(1u, onTable { it.plan.draw.pairs })
             device.findObject(pairs("0")).text = "2"
-            until { onTable { it.plan.pairs == 2u } }
+            until { onTable { it.plan.draw.pairs == 2u } }
             onTable { t ->
                 t.select(2, Seat.Human)
                 t.select(3, Seat.Human)
             }
             val chosen = onTable { it.options }
+            tap(By.text(d.text("series.standard")))
+            until { onTable { it.plan.opening == Opening.Standard } }
+            assertEquals(chosen.plan.copy(opening = Opening.Standard), onTable { it.plan })
+            tap(By.text(d.text("series.xot")))
+            until { onTable { it.options == chosen } }
             tap(By.text(d.text("series.shuffle")))
-            until { onTable { it.plan.seed != chosen.plan.seed } }
+            until { onTable { it.plan.draw.seed != chosen.plan.draw.seed } }
             onTable { t ->
                 assertNotEquals(chosen.preview.position, t.options.preview.position)
-                assertEquals(chosen.plan.copy(seed = t.plan.seed), t.plan)
-                assertEquals(seriesOptions(t.plan.seed).preview, t.options.preview)
+                assertEquals(chosen.plan, t.plan.copy(opening = t.plan.draw.copy(seed = 42u)))
+                assertEquals(seriesOptions(t.plan.draw.seed).preview, t.options.preview)
             }
+            tap(By.text(d.text("series.editSeed")))
+            until { device.hasObject(By.desc(d.text("series.seed"))) }
             edit("42")
             until { onTable { it.options == chosen } }
+            tap(By.text(d.text("action.done")))
             val start = By.textContains(d.text("series.games", "n" to 4))
             until {
                 if (!device.hasObject(start))
@@ -557,7 +575,8 @@ class PlayThrough {
     @Test
     fun dispatchClock() {
         val plan =
-            seriesOptions(42u).plan.copy(a = Seat.Human, b = Seat.Human, seconds = 1u, pairs = 2u)
+            seriesOptions(42u)
+                .plan.copy(a = Seat.Human, b = Seat.Human, seconds = 1u, opening = Opening.Xot(42u, 2u))
         Series(plan).use { series ->
             series.game().use { game ->
                 Thread.sleep(1100)
@@ -595,7 +614,8 @@ class PlayThrough {
             onTable {
                 it.navigate("series")
                 it.plan =
-                    it.plan.copy(seed = 42u, a = Seat.Human, b = Seat.Wuhui(Level.NOVICE), seconds = 1u)
+                    seriesOptions(42u)
+                        .plan.copy(a = Seat.Human, b = Seat.Wuhui(Level.NOVICE), seconds = 1u)
                 it.startSeries()
             }
             until { onTable { it.turn is Turn.Human } }
@@ -626,9 +646,11 @@ class PlayThrough {
             }
             onTable {
                 it.navigate("series")
-                assertEquals(seriesOptions(it.plan.seed).plan, it.plan)
-                it.plan = it.plan.copy(seed = 42u)
+                assertEquals(seriesOptions(null).plan, it.plan)
                 it.startSeries()
+                assertNull(it.standing!!.seed)
+                assertNull(it.standing!!.rate)
+                assertEquals(Assessment.PLAYING, it.standing!!.assessment)
                 assertNull(it.turn)
                 assertNull(it.deadline)
                 assertNull(it.view.clocks!!.running)
@@ -637,8 +659,12 @@ class PlayThrough {
             until(240000) { onTable { it.standing?.current == null } }
             onTable {
                 val games = it.standing!!.games
-                assertEquals(42u, it.standing!!.seed)
-                assertEquals(List(2) { "f5f6e6d6c5g4g5e3" }, games.map { g -> g.opening })
+                assertNull(it.standing!!.seed)
+                assertTrue(games.all { g -> g.opening.isEmpty() })
+                assertEquals(listOf(true, false), games.map { g -> g.aBlack })
+                assertEquals(Assessment.ONE_PAIR, it.standing!!.assessment)
+                assertNull(it.standing!!.score95)
+                assertEquals(games.map { g -> g.score!!.points }.average(), it.standing!!.rate!!, 0.0)
                 val margins = games.map { g -> checkNotNull(g.score?.discs) }
                 val paired = checkNotNull(it.standing!!.paired)
                 val net = margins.sum()
@@ -650,15 +676,23 @@ class PlayThrough {
                 println("paired disc margins $margins")
             }
             shot("series-finished")
+            val d = onTable { it.design }
+            until { device.hasObject(By.text(d.text("series.one_pair"))) }
+            assertFalse(device.hasObject(By.textContains(d.text("series.seed"))))
+            val paired = onTable { it.standing!!.paired!! }
+            if (paired.aMin != 0uL || paired.bMin != 0uL) {
+                val lower = d.text("series.lower", "a" to paired.aMin, "b" to paired.bMin)
+                until { device.hasObject(By.text(lower)) }
+            }
             onTable { it.reviewGame(1) }
             until { onTable { it.review?.count == 2u && it.review?.index == 1u } }
             assertEquals(2u, onTable { it.review!!.count })
             assertEquals(1u, onTable { it.review!!.index })
             onTable { table ->
                 val v = table.review!!
-                assertEquals(8u, v.openingLen)
+                assertEquals(0u, v.openingLen)
                 assertEquals(
-                    v.original.positions.drop(8).dropLast(1).count { it.legal.size > 1 }.toUInt(),
+                    v.original.positions.dropLast(1).count { it.legal.size > 1 }.toUInt(),
                     v.decisions,
                 )
             }
@@ -667,6 +701,8 @@ class PlayThrough {
             onTable {
                 val s = it.standing!!
                 assertEquals(2u, s.total)
+                it.resetSeries()
+                assertEquals(Opening.Standard, it.plan.opening)
                 println(
                     "paired-games " +
                         s.wins +
@@ -684,12 +720,57 @@ class PlayThrough {
     }
 
     @Test
+    fun randomEvidence() {
+        screen = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val d = onTable {
+                it.navigate("series")
+                it.plan = it.plan.copy(opening = Opening.Xot(42u, 2u))
+                it.startSeries()
+                it.design
+            }
+            until(240000) { onTable { it.standing?.current == null } }
+            onTable {
+                val s = it.standing!!
+                assertEquals(42u, s.seed)
+                assertEquals(4u, s.total)
+                assertEquals(2u, s.paired!!.count)
+                assertEquals(0u, s.forfeits)
+                assertEquals(Assessment.UNCERTAIN, s.assessment)
+                assertTrue(checkNotNull(s.score95).let { range -> range.low <= 0.5 && range.high >= 0.5 })
+                assertEquals(s.games.map { g -> g.score!!.points }.average(), s.rate!!, 0.0)
+            }
+            until { device.hasObject(By.text(d.text("series.intervalHint"))) }
+            shot("series-evidence")
+            onTable {
+                it.resetSeries()
+                assertEquals(2u, it.plan.draw.pairs)
+                assertNotEquals(42u, it.plan.draw.seed)
+                it.startSeries()
+                it.finishPair()
+            }
+            until(120000) { onTable { it.standing?.current == null } }
+            onTable {
+                val s = it.standing!!
+                assertEquals(2u, s.total)
+                assertEquals(Assessment.STOPPED, s.assessment)
+                assertNull(s.score95)
+            }
+            until { device.hasObject(By.text(d.text("series.stopped"))) }
+            shot("series-stopped")
+        } finally {
+            screen.close()
+        }
+    }
+
+    @Test
     fun lastPair() {
         screen = ActivityScenario.launch(MainActivity::class.java)
         try {
             val before = onTable {
                 it.navigate("series")
-                it.plan = it.plan.copy(a = Seat.Human, b = Seat.Human, pairs = 3u, seconds = 60u)
+                it.plan =
+                    it.plan.copy(a = Seat.Human, b = Seat.Human, opening = Opening.Xot(42u, 3u), seconds = 60u)
                 it.startSeries()
                 Triple(it.turn, it.deadline, it.design.text("series.finish"))
             }
@@ -718,7 +799,8 @@ class PlayThrough {
         try {
             onTable {
                 it.navigate("series")
-                it.plan = it.plan.copy(a = Seat.Human, b = Seat.Human, pairs = 3u, seconds = 1u)
+                it.plan =
+                    it.plan.copy(a = Seat.Human, b = Seat.Human, opening = Opening.Xot(42u, 3u), seconds = 1u)
                 it.startSeries()
                 assertEquals(6u, it.standing!!.total)
                 val ticket = (it.turn as Turn.Human).ticket
@@ -730,6 +812,10 @@ class PlayThrough {
             onTable {
                 val s = it.standing!!
                 assertEquals(listOf(1u, 1u), listOf(s.wins, s.losses))
+                assertEquals(2u, s.forfeits)
+                assertEquals(0.5, s.rate!!, 0.0)
+                assertEquals(Assessment.FORFEITS, s.assessment)
+                assertNull(s.score95)
                 assertNull(s.paired)
                 it.reviewGame(1)
             }
@@ -747,7 +833,7 @@ class PlayThrough {
                 val old = it.options
                 it.resetSeries()
                 assertNotEquals(old.preview.position, it.options.preview.position)
-                assertEquals(old.plan.copy(seed = it.plan.seed), it.plan)
+                assertEquals(old.plan, it.plan.copy(opening = it.plan.draw.copy(seed = 42u)))
                 assertNull(it.deadline)
             }
         } finally {
@@ -762,7 +848,7 @@ class PlayThrough {
         try {
             onTable {
                 it.navigate("series")
-                it.plan = it.plan.copy(seed = 42u, a = Seat.Remote(url), b = Seat.Human, seconds = 37u)
+                it.plan = seriesOptions(42u).plan.copy(a = Seat.Remote(url), b = Seat.Human, seconds = 37u)
                 it.startSeries()
                 assertTrue(it.turn is Turn.Remote)
             }

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { discText, candidate } from './src/display.ts';
+import { discText, candidate, margin, percent } from './src/display.ts';
 
 test('whole-disc display preserves the estimate and sign, with no negative zero', () => {
   assert.deepEqual(
@@ -30,10 +30,7 @@ test('missing predictions retain both sides of a proof without entering the heat
   );
 });
 
-test('measured series means have no search uncertainty marker', () => {
-  assert.deepEqual(
-    [2.5, -2.5].map((n) => discText(n)),
-    ['3', '−3'],
-  );
-  assert.equal(discText(-2.5, true), '≈−3');
+test('series scores and paired margins keep fractions, with no negative zero', () => {
+  assert.deepEqual([0, 1 / 3, 0.5, 1].map(percent), ['0%', '33.3%', '50%', '100%']);
+  assert.deepEqual([2.5, -2.5, 0, -0.001, 1 / 3].map(margin), ['+2.5', '-2.5', '0', '0', '+0.33']);
 });

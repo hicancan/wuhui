@@ -168,8 +168,7 @@ export type Turn =
 export interface SeriesPlan {
   a: Seat;
   b: Seat;
-  seed: number;
-  pairs: number;
+  opening: { kind: 'standard' } | { kind: 'xot'; seed: number; pairs: number };
   seconds: number;
 }
 export interface SeriesOptions {
@@ -179,13 +178,17 @@ export interface SeriesOptions {
   max_seconds: number;
 }
 export interface SeriesView {
-  seed: number;
+  seed: number | null;
   total: number;
   a: Seat;
   b: Seat;
   wins: number;
   draws: number;
   losses: number;
+  rate: number | null;
+  forfeits: number;
+  score95: { low: number; high: number } | null;
+  assessment: 'playing' | 'one_pair' | 'stopped' | 'forfeits' | 'uncertain' | 'first' | 'second';
   paired: { count: number; margin: number; a_min: number; b_min: number } | null;
   current: number | null;
   games: { opening: string; a_black: boolean; score: { points: number; discs: number | null } | null }[];
@@ -194,7 +197,7 @@ export interface SeriesView {
 export interface Commands {
   init: [WebAssembly.Module, GameView];
   model: [Blob, void];
-  series_options: [number, SeriesOptions];
+  series_options: [number | undefined, SeriesOptions];
   start_series: [SeriesPlan, GameView];
   advance_series: [undefined, GameView];
   series_view: [undefined, SeriesView | null];

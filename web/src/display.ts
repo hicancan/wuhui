@@ -1,5 +1,11 @@
 import type { Interval, MoveEval } from './types';
 
+export const percent = (fraction: number) => Number((fraction * 100).toFixed(1)) + '%';
+export function margin(discs: number) {
+  const n = Number(discs.toFixed(2));
+  return n > 0 ? '+' + n : String(n);
+}
+
 /** Round the absolute magnitude so ties round away from zero on both sides. */
 export function discText(discs: number, estimated = false, positiveSign = false): string {
   const whole = Math.round(Math.abs(discs));

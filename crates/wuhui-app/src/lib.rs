@@ -22,7 +22,7 @@ pub use engine::{Analysis, Engine, HigherEstimate, accepts_pong, ping, read_repl
 pub use r#match::{Match, Start, Turn};
 pub use seat::{Level, Player, Seat, practice_seat};
 pub use series::{
-    PairScore, Series, SeriesGame, SeriesOptions, SeriesPlan, SeriesView, series_options,
+    Opening, PairScore, Series, SeriesGame, SeriesOptions, SeriesPlan, SeriesView, series_options,
 };
 pub use study::{Comparison, LineView, SavedLine, Study, StudyAction, StudyView};
 pub use view::{AuditView, ClockView, GameResult, GameView, Placement, PositionView};
@@ -60,15 +60,8 @@ impl std::fmt::Display for WuhuiError {
 
 impl std::error::Error for WuhuiError {}
 
-/// The public XOT openings (`bench/xot.txt`), every series and XOT start plays from them.
-pub(crate) fn xot() -> &'static [wuhui::game::GameRecord] {
-    static XOT: std::sync::LazyLock<Vec<wuhui::game::GameRecord>> =
-        std::sync::LazyLock::new(|| {
-            wuhui::game::openings(include_str!("../../../bench/xot.txt"))
-                .expect("bench/xot.txt is legal")
-        });
-    &XOT
-}
+use wuhui::game::xot;
+pub use wuhui::game::{Assessment, ScoreRange};
 
 /// A move as players write it: `f5`, or `pass`.
 #[cfg_attr(feature = "uniffi", uniffi::export)]

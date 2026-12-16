@@ -43,6 +43,40 @@ pub fn opening_order(len: usize, seed: u32) -> impl Iterator<Item = usize> {
     })
 }
 
+/// The standard four discs have no prescribed plies. All clients and experiments
+/// draw from the same ordered eight-ply pool when a schedule is requested.
+pub fn standard() -> GameRecord {
+    GameRecord::new(OthelloState::INITIAL)
+}
+
+pub fn xot() -> &'static [GameRecord] {
+    static XOT: std::sync::LazyLock<Vec<GameRecord>> = std::sync::LazyLock::new(|| {
+        openings(include_str!("../../../../bench/xot.txt")).expect("legal XOT openings")
+    });
+    &XOT
+}
+
+/// A slice of a numbered schedule. The same draw is used for previews,
+/// matches and resumed experiments, independently of the working directory.
+pub fn draw(
+    pool: &[GameRecord],
+    seed: u32,
+    start: usize,
+    count: usize,
+) -> Result<Vec<GameRecord>, String> {
+    if count == 0 || count > pool.len().saturating_sub(start) {
+        return Err(format!(
+            "cannot draw {count} openings from offset {start} in a pool of {}",
+            pool.len()
+        ));
+    }
+    Ok(opening_order(pool.len(), seed)
+        .skip(start)
+        .take(count)
+        .map(|i| pool[i].clone())
+        .collect())
+}
+
 /// The games between two seats A and B over `openings`: every opening twice with the colours
 /// swapped when `paired` (A takes Black first), otherwise once, A taking Black in the
 /// even-numbered games.
@@ -96,7 +130,69 @@ pub struct Sample {
     pub loss_lower: Option<[u64; 2]>,
 }
 
+/// Evidence about the *score rate* for a preselected draw, distinct from
+/// observed match points and from the relative regret of completed boards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Assessment {
+    Playing,
+    OnePair,
+    Stopped,
+    Forfeits,
+    Uncertain,
+    First,
+    Second,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ScoreRange {
+    pub low: f64,
+    pub high: f64,
+}
+
+impl Sample {
+    /// Both colours form ONE bounded observation in [0,1]. A two-sided
+    /// Hoeffding bound remains nondegenerate even for a clean sweep.
+    /// Call only for a preassigned random schedule with a fixed sample size.
+    pub fn assess(&self, planned: usize, finished: bool) -> (Assessment, Option<ScoreRange>) {
+        use Assessment::*;
+        let n = self.points.len();
+        if !finished {
+            return (Playing, None);
+        }
+        if self.margins.len() != n {
+            return (Forfeits, None);
+        }
+        if n != planned {
+            return (Stopped, None);
+        }
+        if n <= 1 {
+            return (OnePair, None);
+        }
+        let mean = self.points.iter().sum::<f64>() / n as f64;
+        let radius = (40_f64.ln() / (2.0 * n as f64)).sqrt();
+        // Report outward to 0.1 percentage point. Never declare a lead when
+        // the interval displayed to the player still touches 50%.
+        let low = ((mean - radius).max(0.) * 1000.).floor() / 1000.;
+        let high = ((mean + radius).min(1.) * 1000.).ceil() / 1000.;
+        let result = if low > 0.5 {
+            First
+        } else if high < 0.5 {
+            Second
+        } else {
+            Uncertain
+        };
+        (result, Some(ScoreRange { low, high }))
+    }
+}
+
 impl Standing {
+    /// Includes a finished first leg even while its return game is in progress.
+    pub fn rate(&self) -> Option<f64> {
+        let n = self.games.len();
+        (n != 0).then(|| self.games.iter().map(|g| g.points).sum::<f64>() / n as f64)
+    }
+
     fn count(&self, points: f64) -> usize {
         self.games.iter().filter(|g| g.points == points).count()
     }

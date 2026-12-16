@@ -433,14 +433,83 @@ fn games_files_round_trip_through_the_kernel() {
 }
 
 #[test]
+fn a_standard_pair_is_played_and_saved_from_the_first_choice() {
+    let options = series_options(None);
+    assert_eq!(options.plan.opening, Opening::Standard {});
+    let series = Series::new(options.plan).unwrap();
+    let engine = Engine::new(1, 1);
+    for leg in 0..2 {
+        let before = series.view();
+        assert_eq!(before.current, Some(leg));
+        assert_eq!(before.seed, None);
+        assert_eq!(before.assessment, Assessment::Playing);
+        assert!(before.score95.is_none() && before.paired.is_none());
+        assert_eq!(before.rate.is_some(), leg != 0);
+        assert_eq!(before.total, 2);
+        assert!(before.games.iter().all(|g| g.opening.is_empty()));
+        let game = series.game();
+        assert_eq!(
+            game.view().positions,
+            std::slice::from_ref(&options.preview)
+        );
+        assert!(game.view().plies.is_empty());
+        assert_eq!(game.view().clocks.unwrap().running, None);
+        engine.reset(true, true);
+        drive(&game, &engine);
+        series.next_game().unwrap();
+    }
+    let end = series.view();
+    assert_eq!(end.assessment, Assessment::OnePair);
+    assert_eq!(end.paired.unwrap().count, 1);
+    assert_eq!(end.rate, Some((2 * end.wins + end.draws) as f64 / 4.));
+    assert_eq!(end.score95, None);
+    let book = crate::archive::Archive::read(&series.export().unwrap()).unwrap();
+    assert!(book.source.ends_with(" --standard"));
+    assert_eq!(book.chapters.len(), 2);
+    for ch in book.chapters {
+        assert_eq!(ch.game.opening_len(), 0);
+        assert_eq!(ch.game.decisions().next(), Some((0, OthelloState::INITIAL)));
+    }
+}
+
+#[test]
+fn a_standard_start_cannot_carry_random_draw_parameters() {
+    let mut value = serde_json::to_value(series_options(None).plan).unwrap();
+    value["opening"]["seed"] = 0.into();
+    assert!(serde_json::from_value::<SeriesPlan>(value).is_err());
+}
+
+#[test]
+fn rulings_count_for_points_but_cannot_determine_strength() {
+    let series = Series::new(SeriesPlan {
+        opening: Opening::Xot { seed: 42, pairs: 2 },
+        ..series_options(None).plan
+    })
+    .unwrap();
+    for _ in 0..4 {
+        let game = series.game();
+        let Turn::Engine { ticket, .. } = game.turn() else {
+            panic!()
+        };
+        game.fail(ticket).unwrap();
+        series.next_game().unwrap();
+    }
+    let s = series.view();
+    assert_eq!(s.rate, Some(0.5));
+    assert_eq!(s.forfeits, 4);
+    assert_eq!(s.assessment, Assessment::Forfeits);
+    assert!(s.paired.is_none() && s.score95.is_none());
+}
+
+#[test]
 fn a_series_swaps_colours_and_keeps_the_score() {
     let a = NOVICE;
     let b = Seat::Wuhui {
         level: Level::Casual,
     };
     let plan = SeriesPlan {
-        pairs: 3,
-        ..series_options(5).plan
+        opening: Opening::Xot { seed: 5, pairs: 3 },
+        ..series_options(None).plan
     };
     let series = Series::new(plan).unwrap();
     let engine = Engine::new(4, 1);
@@ -492,6 +561,8 @@ fn a_series_swaps_colours_and_keeps_the_score() {
     assert!(series.next_game().unwrap().is_none());
     let view = series.view();
     assert_eq!(view.current, None);
+    assert_eq!(view.assessment, Assessment::Stopped);
+    assert_eq!(view.score95, None);
     let points = |d: i32| f64::from(d.signum() + 1) / 2.0;
     let scores: Vec<_> = view.games.iter().map(|g| g.score.unwrap()).collect();
     assert_eq!(
@@ -530,14 +601,13 @@ fn the_plan_defines_both_the_schedule_and_the_clock() {
         preview,
         openings,
         max_seconds,
-    } = series_options(0);
+    } = series_options(Some(0));
     let first_game = Series::new(plan.clone()).unwrap().game().view();
     assert_eq!(first_game.positions.last(), Some(&preview));
     assert_eq!(first_game.black, plan.a);
     assert_eq!(first_game.white, plan.b);
-    assert_eq!(plan.pairs, 1);
+    assert_eq!(plan.opening, Opening::Xot { seed: 0, pairs: 1 });
     assert_eq!(plan.seconds, 2);
-    assert_eq!(plan.seed, 0);
     let unique: std::collections::HashSet<_> = xot()
         .iter()
         .map(|line| line.last_position().canonical())
@@ -552,7 +622,7 @@ fn the_plan_defines_both_the_schedule_and_the_clock() {
     ] {
         assert!(
             Series::new(SeriesPlan {
-                pairs,
+                opening: Opening::Xot { seed: 0, pairs },
                 seconds,
                 ..plan.clone()
             })
@@ -560,18 +630,20 @@ fn the_plan_defines_both_the_schedule_and_the_clock() {
         );
     }
     let last = Series::new(SeriesPlan {
-        seed: u32::MAX,
-        pairs: openings,
+        opening: Opening::Xot {
+            seed: u32::MAX,
+            pairs: openings,
+        },
         seconds: max_seconds,
         ..plan
     })
     .unwrap();
     assert_eq!(last.view().games.len(), 2);
     assert_eq!(last.view().total, openings * 2);
-    assert_eq!(last.view().seed, u32::MAX);
+    assert_eq!(last.view().seed, Some(u32::MAX));
     assert_eq!(
         last.game().view().positions.last(),
-        Some(&series_options(u32::MAX).preview)
+        Some(&series_options(Some(u32::MAX)).preview)
     );
     assert_eq!(last.game().view().clocks.unwrap().running, None);
     assert!(matches!(last.game().turn(), Turn::Engine { .. }));

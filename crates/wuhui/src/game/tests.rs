@@ -15,6 +15,76 @@ fn numbered_openings_form_a_portable_permutation() {
     }
 }
 
+#[test]
+fn split_points_and_loss_are_different_questions() {
+    let series = Series {
+        openings: vec![standard()],
+        paired: true,
+    };
+    let mut table = Standing::default();
+    assert_eq!(table.rate(), None);
+    table.games.push(GameScore {
+        points: 0.,
+        discs: Some(-4),
+    });
+    assert_eq!(table.rate(), Some(0.));
+    assert_eq!(
+        table.sample(&series).assess(1, false),
+        (Assessment::Playing, None)
+    );
+    assert!(table.sample(&series).margins.is_empty());
+    table.games.push(GameScore {
+        points: 1.,
+        discs: Some(12),
+    });
+    assert_eq!(table.rate(), Some(0.5));
+    let sample = table.sample(&series);
+    assert_eq!(sample.margins, [4.]);
+    assert_eq!(sample.loss_lower, Some([0, 8]));
+    assert_eq!(sample.assess(1, true), (Assessment::OnePair, None));
+    table.games[0].discs = None;
+    assert_eq!(table.rate(), Some(0.5));
+    let sample = table.sample(&series);
+    assert_eq!(sample.loss_lower, None);
+    assert_eq!(sample.assess(1, true), (Assessment::Forfeits, None));
+}
+
+#[test]
+fn a_small_sweep_stays_uncertain_and_stopping_cannot_lock_in_a_lead() {
+    use Assessment::*;
+    let sample = |n, points| Sample {
+        points: vec![points; n],
+        margins: vec![0.; n],
+        loss_lower: None,
+    };
+    let (verdict, bound) = sample(2, 1.).assess(2, true);
+    assert_eq!(verdict, Uncertain);
+    assert_eq!(
+        bound,
+        Some(ScoreRange {
+            low: 0.039,
+            high: 1.
+        })
+    );
+    assert_eq!(sample(8, 1.).assess(8, true).0, First);
+    assert_eq!(sample(8, 0.).assess(8, true).0, Second);
+    assert_eq!(sample(8, 1.).assess(10, true), (Stopped, None));
+    assert_eq!(sample(8, 1.).assess(8, false), (Playing, None));
+    assert_eq!(sample(40, 0.5).assess(40, true).0, Uncertain);
+    let mut real = sample(40, 1.);
+    real.points[0..9].fill(0.);
+    assert_eq!(
+        real.assess(40, true),
+        (
+            First,
+            Some(ScoreRange {
+                low: 0.56,
+                high: 0.99
+            })
+        )
+    );
+}
+
 /// Plays the lowest legal square, optionally sleeping on a fake clock first.
 struct Lowest {
     think: Duration,

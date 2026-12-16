@@ -89,12 +89,15 @@ fun Players(t: Table, firstBlack: Boolean? = null) {
     val v = t.view
     val p = v.positions.last()
     val twoPeople = v.black == Seat.Human && v.white == Seat.Human
+    val sameName = firstBlack != null && s.d.seat(v.black) == s.d.seat(v.white, twoPeople)
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(s.gap("m"))) {
         for (side in Side.entries) {
             val black = side == Side.BLACK
             val slot = if (black) 0 else 1
             val active = v.result == null && p.turn == side
-            val label = s.d.seat(t.seat(side), twoPeople && black != (firstBlack ?: true))
+            val label =
+                if (sameName) words(if (black == firstBlack) "series.first" else "series.second")
+                else s.d.seat(t.seat(side), twoPeople && black != (firstBlack ?: true))
             Row(
                 Modifier.weight(1f).heightIn(min = Linen.Size.target.dp),
                 verticalAlignment = Alignment.CenterVertically,

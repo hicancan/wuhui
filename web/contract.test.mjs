@@ -11,8 +11,21 @@ initSync({ module });
 Wuhui.load_model(model);
 const human = JSON.stringify({ kind: 'human' });
 const setup = JSON.parse(Wuhui.series_options(42));
-const plan = (a, b, seconds) =>
-  JSON.stringify({ ...setup.plan, a: JSON.parse(a), b: JSON.parse(b), seconds });
+const plan = (a, b, seconds, opening = setup.plan.opening) =>
+  JSON.stringify({ a: JSON.parse(a), b: JSON.parse(b), seconds, opening });
+function finishGame(board) {
+  for (let i = 0; i <= 64; i++) {
+    const { turn, view } = JSON.parse(board.turn());
+    if (turn.kind === 'over') {
+      assert.equal(view.result.forfeit, null);
+      board.advance_series();
+      return JSON.parse(board.series_view());
+    }
+    assert.equal(turn.kind, 'human');
+    board.play(turn.ticket, reply(turn.legal[0]));
+  }
+  assert.fail('game did not terminate');
+}
 test('only a versioned pong can confirm an engine', () => {
   assert.deepEqual(JSON.parse(Wuhui.ping()), { type: 'ping' });
   assert.equal(Wuhui.accepts_pong('{"type":"pong","protocol":"open-othello-ws/2"}'), true);
@@ -20,14 +33,68 @@ test('only a versioned pong can confirm an engine', () => {
     assert.equal(Wuhui.accepts_pong(text), false);
   }
 });
+test('standard is a single return match from four discs, independent of numbered draws', () => {
+  const board = new Wuhui();
+  try {
+    const { plan: defaults, preview } = JSON.parse(Wuhui.series_options());
+    assert.deepEqual(defaults.opening, { kind: 'standard' });
+    assert.deepEqual([preview.black_count, preview.white_count], [2, 2]);
+    assert.throws(() => board.start_series(plan(human, human, 10, { kind: 'standard', pairs: 2 })));
+    assert.throws(() => board.start_series(plan(human, human, 10, { kind: 'standard', seed: 0 })));
+    const game = JSON.parse(board.start_series(plan(human, human, 10, defaults.opening)));
+    assert.equal(game.plies.length, 0);
+    assert.deepEqual(game.positions.at(-1), preview);
+    const s = JSON.parse(board.series_view());
+    assert.deepEqual([s.seed, s.total, s.rate, s.assessment], [null, 2, null, 'playing']);
+    assert.deepEqual(
+      s.games.map((g) => [g.opening, g.a_black]),
+      [
+        ['', true],
+        ['', false],
+      ],
+    );
+    const half = finishGame(board);
+    assert.equal(half.rate, half.games[0].score.points);
+    assert.equal(half.paired, null);
+    assert.deepEqual(JSON.parse(board.view()).positions.at(-1), preview);
+    const end = finishGame(board);
+    assert.deepEqual([end.rate, end.paired.count, end.paired.margin, end.forfeits], [0.5, 1, 0, 0]);
+    assert.deepEqual([end.assessment, end.score95], ['one_pair', null]);
+    const bytes = board.export_series();
+    assert.ok(Buffer.from(bytes).includes(' --standard'));
+    assert.equal(JSON.parse(board.study_open(bytes)).opening_len, 0);
+  } finally {
+    board.free();
+  }
+});
+
+test('only complete numbered pairs can report a sample interval', () => {
+  const board = new Wuhui();
+  try {
+    board.start_series(plan(human, human, 10, { kind: 'xot', seed: 0, pairs: 2 }));
+    for (let i = 1; i <= 4; i++) {
+      const s = finishGame(board);
+      assert.equal(s.seed, 0);
+      assert.equal(s.paired?.count ?? 0, Math.floor(i / 2));
+      assert.equal(s.assessment, i === 4 ? 'uncertain' : 'playing');
+      assert.deepEqual(s.score95, i === 4 ? { low: 0, high: 1 } : null);
+    }
+    assert.ok(Buffer.from(board.export_series()).includes(' --pairs 2 --schedule 0'));
+  } finally {
+    board.free();
+  }
+});
+
 test('two real paired games, early advancement refused, completed standings preserved', () => {
   const board = new Wuhui();
   try {
     assert.equal(JSON.parse(board.series_view()), null);
-    assert.throws(() => board.start_series(JSON.stringify({ ...setup.plan, pairs: setup.openings + 1 })));
+    const numbered = (pairs) => plan(human, human, 10, { ...setup.plan.opening, pairs });
+    assert.throws(() => board.start_series(numbered(setup.openings + 1)));
+    assert.throws(() => board.start_series(numbered(0)));
     assert.throws(() => board.start_series(plan(human, human, 0)));
     assert.equal(JSON.parse(board.series_view()), null);
-    board.start_series(JSON.stringify({ ...JSON.parse(plan(human, human, 10)), pairs: setup.openings }));
+    board.start_series(numbered(setup.openings));
     const schedule = JSON.parse(board.series_view());
     assert.equal(schedule.seed, 42);
     assert.equal(schedule.total, 2 * setup.openings);
@@ -42,20 +109,10 @@ test('two real paired games, early advancement refused, completed standings pres
       assert.equal(JSON.parse(board.series_view()).current, game);
       assert.deepEqual(JSON.parse(board.view()).positions.at(-1), setup.preview);
       assert.equal(schedule.games[game].a_black, game === 0);
-      let turns = 0;
-      for (;;) {
-        const { turn, view } = JSON.parse(board.turn());
-        if (turn.kind === 'over') {
-          assert.equal(view.result.forfeit, null);
-          break;
-        }
-        assert.equal(turn.kind, 'human');
-        assert.ok(++turns <= 64);
-        board.play(turn.ticket, JSON.stringify({ mv: turn.legal[0], best: null, value: null, exact: false }));
-      }
-      board.advance_series();
+      finishGame(board);
     }
     const s = JSON.parse(board.series_view());
+    assert.deepEqual([s.assessment, s.score95], ['stopped', null]);
     assert.equal(s.current, null);
     assert.equal(s.wins + s.losses + s.draws, 2);
     assert.equal(s.games[0].opening, s.games[1].opening);
@@ -92,12 +149,12 @@ test('the unsigned schedule number owns the preview, prefix and colour swaps', (
   const w = new Wuhui();
   try {
     for (const seed of [undefined, -1, 1.5, 2 ** 32]) {
-      assert.throws(() => w.start_series(JSON.stringify({ ...setup.plan, seed })));
+      assert.throws(() => w.start_series(plan(human, human, 10, { ...setup.plan.opening, seed })));
     }
     for (const seed of [0, 2 ** 32 - 1, 42]) {
-      const { plan, preview } = JSON.parse(Wuhui.series_options(seed));
-      assert.equal(plan.seed, seed);
-      const v = JSON.parse(w.start_series(JSON.stringify({ ...plan, pairs: 2 })));
+      const { plan: defaults, preview } = JSON.parse(Wuhui.series_options(seed));
+      assert.deepEqual(defaults.opening, { kind: 'xot', seed, pairs: 1 });
+      const v = JSON.parse(w.start_series(plan(human, human, 10, { ...defaults.opening, pairs: 2 })));
       assert.equal(JSON.parse(w.series_view()).seed, seed);
       assert.deepEqual(v.positions.at(-1), preview);
     }
@@ -165,6 +222,7 @@ test('a failed first turn preserves the prescribed moves without attributing any
     }
     const s = JSON.parse(board.series_view());
     assert.deepEqual([s.wins, s.losses, s.paired], [1, 1, null]);
+    assert.deepEqual([s.rate, s.forfeits, s.assessment, s.score95], [0.5, 2, 'forfeits', null]);
     const v = JSON.parse(board.study_open(board.export_series()));
     assert.ok(v.opening_len > 0);
     assert.equal(v.opening_len, v.original.plies.length);

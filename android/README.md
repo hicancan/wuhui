@@ -29,7 +29,11 @@ adb install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.
 adb shell am instrument -w top.hicancan.wuhui.test/androidx.test.runner.AndroidJUnitRunner
 ```
 
-[交互测试](app/src/androidTest/java/top/hicancan/wuhui/PlayThrough.kt)覆盖实际点格落子、双方中途换人、自动对弈、回合失效、对局复盘与试走、棋谱选择、粘贴局面和设置。对抗赛用编号 42 核对前两组开局和换色，验证换开局保留配置、编号边界、超时判负，以及派发前等待和界面卡顿对计时的影响。传 `-e capture true` 时，截图保存到测试应用的 `files/acceptance/`。另有两种需要外部输入的路径，不传参数时会跳过。
+[交互测试](app/src/androidTest/java/top/hicancan/wuhui/PlayThrough.kt)覆盖实际点格落子、双方中途换人、自动对弈、回合失效、对局复盘与试走、棋谱选择、粘贴局面和设置。传 `-e capture true` 时，截图保存到测试应用的 `files/acceptance/`。
+
+对抗赛默认从四子开局交换黑白下两盘。测试核对两局复盘都从第一手开始，并验证切到随机开局后能保留棋手和时限。随机赛程用编号 42 核对前两组开局、换色和得分率区间。提前收赛、有判负或只有一组开局时均不展示区间。计时测试还会让派发前的准备工作和界面停顿超过一手的时限。
+
+另有两种需要外部输入的路径，不传参数时会跳过。
 
 - 在主机启动 `wuhui serve --bind 127.0.0.1:9001`，用 `adb reverse tcp:9001 tcp:9001` 把测试设备端口接到主机，在 `-w` 后加 `-e remote ws://127.0.0.1:9001`。检验连接失败不会换人，接通后可下完整一盘，断线不会产生虚构子差。另用每手 37 秒的对抗赛确认远程棋手能在普通对局的 30 秒等待上限之后交棋。测试后执行 `adb reverse --remove tcp:9001`。
 - 在 `-w` 后加 `-e fixture <文件名>`，提供一份能从系统选择器打开的 54 手棋谱，下一手 H8 须迫使对方停手。
