@@ -27,6 +27,8 @@ npm run preview
 
 在 `web` 下执行 `npm run build` 与 `npm run test:site`。设置下载目录后，构建从文件本身读取大小，缺失或空文件会报错。本地未设置时不显示大小。下载地址由[产品信息](../product.json)和文件名生成。
 
+确认安装包、更新清单与源码均已可下载后，在 `web` 下执行 `wrangler deploy`。Cloudflare Workers 按 [站点配置](wrangler.jsonc) 发布静态文件。[响应头](public/_headers)按文件类型区分缓存策略。引擎由 Service Worker 缓存供离线使用，同时写入浏览器 HTTP 缓存曾导致 Chromium 首次加载失败，因此 Wasm 单独使用 `no-store`。
+
 ## 棋局与离线
 
 棋局和搜索分属不同的工作线程，取消思考无需销毁棋局。练习、棋谱和复盘变化存在本站的 IndexedDB 中。收藏的重要棋谱可以导出为 `.games`，再在其他设备打开。清除浏览器站点数据会删除本机记录。

@@ -148,11 +148,6 @@ export function staticPages(): Plugin {
       });
       this.emitFile({
         type: 'asset',
-        fileName: 'edgeone.json',
-        source: readFileSync(new URL('../edgeone.json', import.meta.url)),
-      });
-      this.emitFile({
-        type: 'asset',
         fileName: '404.html',
         source: `<!doctype html>
 <html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

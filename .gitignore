@@ -26,6 +26,6 @@ __pycache__/
 *.bin
 !/weights/model.bin
 
-.edgeone/
+/web/.wrangler/
 *.DS_Store
 Thumbs.db

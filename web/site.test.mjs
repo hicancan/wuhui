@@ -7,18 +7,16 @@ import { preview } from 'vite';
 const file = (name) => new URL(name, import.meta.url);
 
 test('the uploaded directory is self-contained and misses never return the board', async (t) => {
-  const canonical = await readFile(file('../edgeone.json'));
-  assert.deepEqual(await readFile(file('./dist/edgeone.json')), canonical);
-  const config = JSON.parse(canonical);
-  assert.equal(config.outputDirectory, undefined);
-  assert(!config.rewrites?.some((r) => r.source === '/*' && r.destination === '/index.html'));
+  const identity = JSON.parse(await readFile(file('../product.json'), 'utf8'));
+  const config = JSON.parse(await readFile(file('./wrangler.jsonc'), 'utf8'));
+  assert.equal(config.assets.directory, './dist');
+  assert.equal(config.assets.not_found_handling, '404-page');
+  assert.deepEqual(config.routes, [{ pattern: new URL(identity.origin).hostname, custom_domain: true }]);
+  const redirects = (await readFile(file('./dist/_redirects'), 'utf8')).split(/\r?\n/);
   for (const path of ['/download', '/protocol']) {
-    assert(
-      config.redirects.some((r) => r.source === path && r.destination === path + '/' && r.statusCode === 301),
-    );
+    assert(redirects.includes(`${path} ${path}/ 301`));
   }
   assert.deepEqual(await readFile(file('./dist/license.txt')), await readFile(file('../LICENSE')));
-  const identity = JSON.parse(await readFile(file('../product.json'), 'utf8'));
   const release = JSON.parse(await readFile(file('./dist/product.json'), 'utf8'));
   const download = await readFile(file('./dist/download/index.html'), 'utf8');
   const { downloads, ...published } = release;
