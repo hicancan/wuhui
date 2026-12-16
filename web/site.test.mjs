@@ -5,6 +5,7 @@ import { readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
+import { runInNewContext } from 'node:vm';
 import { preview } from 'vite';
 
 const file = (name) => new URL(name, import.meta.url);
@@ -12,7 +13,6 @@ const file = (name) => new URL(name, import.meta.url);
 test('the board has one compressed kernel and the offline edition pins every model part', async () => {
   const assets = await readdir(file('./dist/assets/'));
   const config = JSON.parse(await readFile(file('./dist/edgeone.json'), 'utf8'));
-  const sw = await readFile(file('./dist/sw.js'), 'utf8');
   const read = (name) => readFile(file('./dist/assets/' + name));
   const kernels = assets.filter((name) => name.startsWith('rules-'));
   assert.equal(kernels.length, 1);
@@ -31,12 +31,67 @@ test('the board has one compressed kernel and the offline edition pins every mod
       createHash('sha256')
         .update(await read(name))
         .digest('base64');
-    assert(sw.includes(JSON.stringify(path) + ':' + JSON.stringify(integrity)));
     const rule = config.headers.find((entry) => entry.source === path);
     assert(rule?.headers.some((h) => h.key === 'Cache-Control' && h.value.includes('immutable')));
     if (parts.includes(name)) assert.equal(integrity, manifest.parts[parts.indexOf(name)].integrity);
     if (name === kernels[0]) assert.equal(integrity, manifest.rulesHash);
   }
+});
+
+test('only a complete edition can take control, including when only the web page changes', async () => {
+  const source = await readFile(file('./dist/sw.js'), 'utf8');
+  const handlers = {};
+  const installed = new Set(['wuhui-prior']);
+  const requests = [];
+  let active = false;
+  const self = {
+    addEventListener(type, handler) {
+      handlers[type] = handler;
+    },
+    skipWaiting() {
+      active = true;
+    },
+  };
+  const caches = {
+    match: async () => undefined,
+    has: async (key) => installed.has(key),
+    delete: async (key) => installed.delete(key),
+    open: async (key) => {
+      installed.add(key);
+      return {
+        async addAll(files) {
+          requests.push(...files);
+          throw new Error('incomplete');
+        },
+      };
+    },
+  };
+  const { version } = runInNewContext(source + '\n({ version })', {
+    self,
+    caches,
+    Request: class extends Request {
+      constructor(path, init) {
+        super(new URL(path, 'https://example.org'), init);
+      }
+    },
+  });
+  const install = () => new Promise((resolve) => handlers.install({ waitUntil: resolve }));
+  await assert.rejects(install(), /incomplete/);
+  assert.equal(active, false);
+  assert.deepEqual([...installed], ['wuhui-prior']);
+
+  const paths = requests.map((request) => new URL(request.url).pathname);
+  assert(paths.includes('/'));
+  for (const name of await readdir(file('./dist/assets/'))) assert(paths.includes('/assets/' + name));
+  for (const request of requests) {
+    const path = new URL(request.url).pathname;
+    const bytes = await readFile(file('./dist' + path + (path.endsWith('/') ? 'index.html' : '')));
+    assert.equal(request.integrity, 'sha256-' + createHash('sha256').update(bytes).digest('base64'), path);
+    if (path === '/') assert(bytes.includes(`data-edition="${version}"`));
+  }
+  caches.open = async () => ({ addAll: async () => {} });
+  await install();
+  assert.equal(active, true);
 });
 
 test('the uploaded directory is self-contained and misses never return the board', async (t) => {

@@ -110,18 +110,24 @@ export function staticPages(): Plugin {
       ];
       const hash = createHash('sha256');
       const integrity: Record<string, string> = {};
+      const digest = (data: string | Buffer) => 'sha256-' + createHash('sha256').update(data).digest('base64');
       for (const name of paths) {
         const file = name.endsWith('/') ? name + 'index.html' : name;
         const bytes = readFileSync(join(dir, file));
         hash.update(name).update(bytes);
-        if (name.startsWith('/assets/'))
-          integrity[name] = 'sha256-' + createHash('sha256').update(bytes).digest('base64');
+        integrity[name] = digest(bytes);
       }
       const worker = read('./offline.js');
       hash.update(worker);
       const version = 'wuhui-' + hash.digest('hex').slice(0, 20);
+      // Stamp the document *after* hashing the inputs, then pin its final bytes.
+      // A web-only deployment can have the same product version as its predecessor.
+      const index = join(dir, 'index.html');
+      const board = readFileSync(index, 'utf8').replace('<html ', `<html data-edition="${version}" `);
+      writeFileSync(index, board);
+      integrity['/'] = digest(board);
       // A wildcard would also cache missing assets (including 404s) for a year.
-      const assets = Object.keys(integrity).map((source) => ({
+      const assets = paths.filter((path) => path.startsWith('/assets/')).map((source) => ({
         source,
         headers: [{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }],
       }));
@@ -131,7 +137,7 @@ export function staticPages(): Plugin {
       );
       writeFileSync(
         join(dir, 'sw.js'),
-        `const version=${JSON.stringify(version)},paths=${JSON.stringify(paths)},integrity=${JSON.stringify(integrity)};\n` +
+        `const version=${JSON.stringify(version)},integrity=${JSON.stringify(integrity)};\n` +
           worker,
       );
     },

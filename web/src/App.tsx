@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Button, Notice, StatusView } from '@hicancan/linen-ui';
 import { Table } from './table';
 import { Study } from './study';
+import { watchUpdates } from './updates';
 import { Nav, t, usePrefs, type Page, type Prefs } from './ui';
 import { Play } from './components/Play';
 import { Review } from './components/Review';
@@ -19,6 +20,20 @@ export function App() {
   const [page, setPage] = useState<Page>(locationPage),
     [prefs, setPrefs] = usePrefs(),
     [sheet, show] = useState<Picker | null>(null);
+  const [updated, setUpdated] = useState(false);
+  useEffect(
+    () =>
+      watchUpdates((untouched) => {
+        // All three workspaces live beyond a tab switch. A saved practice game
+        // doesn't capture a running series, an open sheet or a review cursor.
+        const { view, paused, locked, storageError } = play.read();
+        const fresh = !view || (!view.plies.length && !view.result && view.black.kind === 'human');
+        const idle = fresh && !paused && !locked && !storageError && !series.read().series && !series.read().locked;
+        if (untouched && idle && locationPage() !== 'review') location.reload();
+        else setUpdated(true);
+      }),
+    [],
+  );
   const table = page === 'series' ? series : play;
   const current = useSyncExternalStore(table.subscribe, table.read);
   const audio = useRef<AudioContext | null>(null);
@@ -113,6 +128,7 @@ export function App() {
   return (
     <>
       <Nav page={page} jump={go} />
+      {updated && <Notice>{t('update.web')}</Notice>}
       {current.storageError && <Notice tone="error">{t('storage.failed')}</Notice>}
       {current.error && (
         <Notice tone="error" action={<Button onClick={() => table.resume()}>{t('action.retry')}</Button>}>

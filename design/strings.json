@@ -234,6 +234,7 @@
   "settings.integration": "对接说明",
   "settings.license": "开源许可",
   "settings.other_clients": "其他平台",
+  "update.web": "新版已准备好，下次打开或刷新时生效。",
   "update.check": "检查更新",
   "update.checking": "正在检查更新…",
   "update.latest": "已是最新版本",

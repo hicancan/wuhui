@@ -69,7 +69,7 @@ async function download() {
     decoder.onmessage = ({ data }) => (data instanceof Blob ? resolve(data) : fail());
     decoder.postMessage(packed);
   }).finally(() => decoder.terminate());
-  if (offline) {
+  if (first) {
     void Promise.all([staged, stage(copies)])
       .then(() => navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }))
       .catch(console.warn);
