@@ -1,18 +1,24 @@
 import { WorkerBridge } from './worker/bridge';
-import { exchange } from './ws/remoteSeat';
+import { exchange } from './remote';
 import {
-  timeBudget,
   type Analysis,
   type Seat,
   type Side,
-  type View,
+  type GameView,
   type Commands,
   type SeriesView,
+  type SeriesOptions,
+  type SeriesPlan,
 } from './types';
-import { tokens } from './ui';
+import { tokens, t } from './ui';
+import { library, newId, snapshot, type Book } from './library';
 export type State = {
-  view: View | null;
+  canPlay: boolean;
+  deadline: number | null;
+  storageError: boolean;
+  view: GameView | null;
   series: SeriesView | null;
+  setup?: SeriesOptions;
   hint: Analysis | null;
   paused: boolean;
   busy: boolean;
@@ -22,6 +28,9 @@ export type State = {
 };
 const initial: State = {
   view: null,
+  canPlay: false,
+  deadline: null,
+  storageError: false,
   series: null,
   hint: null,
   paused: false,
@@ -33,53 +42,94 @@ const initial: State = {
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 /** The match never shares a worker with an interruptible search. Cancelling the latter cannot lose a move. */
 class Search {
-  worker?: WorkerBridge;
-  ready?: Promise<View>;
-  busy = false;
-  async run({ position, budget }: Commands['think'][0]) {
+  private worker?: WorkerBridge;
+  private ready?: Promise<GameView>;
+  private pending = 0;
+
+  private async start() {
     if (!this.worker) {
       this.worker = new WorkerBridge();
       this.ready = this.worker.call('init');
     }
-    const w = this.worker;
-    this.busy = true;
+    const worker = this.worker;
     try {
       await this.ready;
-      if (w !== this.worker) throw new Error();
-      return await w.call('think', { position, budget });
-    } finally {
-      if (this.worker === w) this.busy = false;
+      if (worker !== this.worker) throw new Error('search cancelled');
+      return worker;
+    } catch (error) {
+      if (worker === this.worker) this.stop(true);
+      throw error;
     }
   }
+
+  async run(input: Commands['think'][0] | Commands['hint'][0]) {
+    const ready = this.start();
+    const worker = this.worker;
+    this.pending++;
+    try {
+      const engine = await ready;
+      return 'budget' in input ? await engine.call('think', input) : await engine.call('hint', input);
+    } finally {
+      if (worker === this.worker) this.pending--;
+    }
+  }
+
+  async reset(prepare = false) {
+    if (this.worker) await this.worker.call('clear');
+    else if (prepare) await this.start();
+  }
+
   stop(always = false) {
-    if (this.busy || always) {
+    if (this.pending || always) {
       this.worker?.terminate();
       this.worker = undefined;
       this.ready = undefined;
-      this.busy = false;
+      this.pending = 0;
     }
   }
 }
 export class Table {
-  private game = new WorkerBridge();
+  readonly game = new WorkerBridge();
+
+  async probe(url: string, signal: AbortSignal) {
+    const address = new URL(url);
+    if (!/^wss?:$/.test(address.protocol) || address.username || address.password || address.hash)
+      throw new Error('invalid engine address');
+    const answer = await exchange(url, await this.game.call('ping'), signal, 3500);
+    return this.game.call('accepts_pong', answer);
+  }
+  readonly ready: Promise<void>;
   private search = new Search();
+  private visible = false;
   private version = 0;
   private transport = new AbortController();
   private passTimer = 0;
-  private pendingAudit = 0;
+  private expiry = 0;
+  private ticket?: number;
+  private lensRequest = 0;
+  private seriesId = newId();
   state: State = { ...initial };
   private listeners = new Set<() => void>();
-  private ready: Promise<void>;
-  constructor() {
-    this.ready = this.game
-      .call('init')
-      .then(() => this.game.call('set_seat', { side: 'white', seat: { kind: 'verum', level: 'expert' } }))
-      .then((v) => {
-        this.set({ view: v });
-      })
-      .catch(() => {
-        this.set({ error: 'app.unavailable' });
-      });
+
+  constructor(private competition = false) {
+    this.ready = this.init().catch(() => this.set({ error: 'app.unavailable' }));
+  }
+  private async init() {
+    let view = await this.game.call('init');
+    if (this.competition) {
+      this.set({ view, setup: await this.game.call('series_options') });
+      return;
+    }
+    try {
+      const practice = await library.practice();
+      if (practice) {
+        view = await this.game.call('restore', practice);
+        if ([view.black, view.white].some((s) => s.kind === 'remote')) this.set({ paused: true });
+      }
+    } catch {
+      this.set({ storageError: true });
+    }
+    this.set({ view });
   }
   subscribe = (f: () => void) => {
     this.listeners.add(f);
@@ -92,184 +142,250 @@ export class Table {
     this.state = { ...this.state, ...p };
     for (const f of this.listeners) f();
   }
-  private cancel() {
+  private stop(revoke = true) {
     ++this.version;
-    this.pendingAudit++;
+    this.ticket = undefined;
+    ++this.lensRequest;
     this.search.stop();
     this.transport.abort();
     this.transport = new AbortController();
     clearTimeout(this.passTimer);
-    this.set({ busy: false, hint: null, pass: null, locked: false });
+    clearTimeout(this.expiry);
+    this.set({ busy: false, hint: null, pass: null, canPlay: false, deadline: null });
+    if (revoke)
+      void this.ready
+        .then(() => this.game.call('cancel'))
+        .catch(() => this.set({ error: 'app.unavailable' }));
     return this.version;
   }
-  halt() {
-    this.cancel();
+  show(visible: boolean) {
+    if (this.competition || this.visible === visible) return;
+    this.visible = visible;
+    if (!visible && !this.state.locked) this.stop();
+    else if (visible && !this.state.locked) void this.drive();
   }
   pause() {
-    this.cancel();
+    if (this.competition || this.state.locked) return;
+    this.stop();
     this.set({ paused: true });
   }
   resume() {
-    this.cancel();
+    if (this.state.locked) return;
+    this.stop();
     this.set({ paused: false, error: '' });
     void this.drive();
   }
-  private publish(v: View, from: number) {
-    const i = v.game.plies.findIndex((p, n) => n >= from && p.mv === 64);
-    this.set({ view: v });
+  private publish(view: GameView, from: number) {
+    const i = view.plies.findIndex((p, n) => n >= from && p.mv === 64);
+    const newlyFinished = view.result && !this.state.view?.result;
+    this.set({ view });
     if (i !== -1) {
       clearTimeout(this.passTimer);
-      this.set({ pass: v.game.positions[i].turn });
+      this.set({ pass: view.positions[i].turn });
       this.passTimer = window.setTimeout(() => this.set({ pass: null }), tokens.motion.pass);
     }
+    if (view.plies.length !== from || newlyFinished) this.save(view);
   }
-  private async edit(fn: () => Promise<View>, hold = false, series = false) {
-    const id = this.cancel();
-    this.set({ locked: true, error: '', paused: hold });
+  private save(view: GameView) {
+    if (this.competition) return;
+    const { black, white } = view;
+    void this.game
+      .call('export_games')
+      .then((bytes) => library.play({ bytes, black, white }))
+      .catch(() => this.set({ storageError: true }));
+  }
+  async current() {
+    const title = t('review.record', { n: this.state.view?.plies.length ?? 0 });
+    const bytes = await this.game.call('export_games');
+    return { book: await snapshot(bytes, title), bytes };
+  }
+  /** Give an unfinished game a way back before replacing it with another opening. */
+  private async archive() {
+    if (this.competition || (!this.state.view?.plies.length && !this.state.view?.result)) return;
+    try {
+      const { book, bytes } = await this.current();
+      if (!(await library.file(book.id))) await library.save(book, bytes);
+    } catch {
+      this.set({ storageError: true });
+    }
+  }
+  private async edit(fn: () => Promise<GameView>, replace = false, opponents?: Seat[]) {
+    if (this.state.locked) return false;
+    const id = this.stop();
+    this.set({ locked: true, error: '', paused: false });
     try {
       await this.ready;
-      if (this.version !== id) return;
-      const v = await fn();
-      const standing = series ? await this.game.call('series_view') : null;
-      if (this.version !== id) return;
-      this.set({ view: v, series: standing, locked: false });
-      if (!hold) void this.drive();
+      if (replace) await this.archive();
+      // Load the engine before a timed game. Nobody should spend their
+      // first move fetching WebAssembly or inherit the previous game.
+      await this.search.reset(opponents?.some((s) => s.kind === 'wuhui'));
+      const view = await fn();
+      const standing = opponents ? await this.game.call('series_view') : null;
+      if (id !== this.version) return false;
+      this.set({ view, series: standing, locked: false });
+      this.save(view);
+      if (!this.competition || opponents) void this.drive();
+      return true;
     } catch {
       if (id === this.version) this.set({ error: 'app.unavailable', locked: false, paused: true });
+      return false;
     }
   }
   newGame() {
-    this.search.stop(true);
-    return this.edit(() => this.game.call('new_game', { start: { kind: 'initial' } }));
+    return this.edit(() => this.game.call('new_game', { start: { kind: 'initial' } }), true);
   }
   seats(side: Side, seat: Seat) {
     return this.edit(() => this.game.call('set_seat', { side, seat }));
   }
-  branch(at: number) {
-    return this.edit(() => this.game.call('branch', { at }));
+  undo() {
+    return this.edit(() => this.game.call('undo'));
   }
-  series(a: Seat, b: Seat, pairs: number, ms: number) {
-    this.search.stop(true);
-    return this.edit(() => this.game.call('start_series', { a, b, pairs, ms }), false, true);
+  practice() {
+    return this.edit(() => this.game.call('practice'), true);
   }
-  async import(bytes: Uint8Array) {
-    let ok = false;
-    await this.edit(async () => {
-      const r = await this.game.call('import_games', { bytes, index: 0 });
-      ok = true;
-      return r.view;
-    }, true);
-    if (!ok) this.set({ error: 'review.file_failed' });
-    return ok;
+  configure(change: Partial<SeriesPlan>) {
+    const { setup, series, locked } = this.state;
+    if (!setup || series || locked) return;
+    this.set({ setup: { ...setup, plan: { ...setup.plan, ...change } } });
   }
-  export() {
-    return this.game.call('export_games');
+  series() {
+    const { setup, series, locked } = this.state;
+    if (!setup || series || locked) return;
+    const plan = setup.plan;
+    this.seriesId = newId();
+    return this.edit(() => this.game.call('start_series', plan), true, [plan.a, plan.b]);
+  }
+  async finishPair() {
+    const id = this.seriesId;
+    const series = await this.game.call('finish_pair');
+    if (id === this.seriesId && this.state.series) this.set({ series });
+  }
+  seriesBook(): Book {
+    return { id: this.seriesId, title: t('series.results'), updated: Date.now() };
+  }
+  private async advance(id: number) {
+    await this.search.reset();
+    const view = await this.game.call('advance_series');
+    const series = await this.game.call('series_view');
+    if (id !== this.version) return;
+    const book = this.seriesBook();
+    void this.game
+      .call('export_series')
+      .then((bytes) => library.save(book, bytes))
+      .catch(() => this.set({ storageError: true }));
+    this.set({ view, series, hint: null });
+    if (series?.current != null) void this.drive();
   }
   async drive() {
     const id = this.version;
     await this.ready;
-    if (id !== this.version || this.state.paused || this.state.locked) return;
-    const start = this.state.view?.game.plies.length ?? 0;
+    if (
+      id !== this.version ||
+      (!this.competition && !this.visible) ||
+      this.state.paused ||
+      this.state.locked ||
+      !this.state.view
+    )
+      return;
+    let ticket: number | undefined;
     try {
-      const { turn, view } = await this.game.call('next');
+      const { turn, view } = await this.game.call('turn');
       if (id !== this.version) return;
-      this.publish(view, start);
+      this.publish(view, this.state.view.plies.length);
       if (turn.kind === 'over') {
-        this.set({ busy: false });
-        if (this.state.series?.current != null) {
-          const next = await this.game.call('advance_series'),
-            series = await this.game.call('series_view');
-          if (id !== this.version) return;
-          this.set({ view: next, series, hint: null });
-          if (series?.current != null) void this.drive();
-        }
+        this.set({ busy: false, deadline: null, canPlay: false });
+        if (this.state.series?.current != null) await this.advance(id);
         return;
+      }
+      ticket = this.ticket = turn.ticket;
+      const left = view.clocks?.limit_ms;
+      if (left != null) {
+        this.set({ deadline: performance.now() + left });
+        // Only the referee can declare a time forfeit. Ask again when the clock is due.
+        this.expiry = window.setTimeout(() => {
+          if (id !== this.version || this.ticket !== turn.ticket) return;
+          this.stop(false);
+          void this.drive();
+        }, left + 2);
       }
       if (turn.kind === 'human') {
-        this.set({ busy: false });
+        this.set({ busy: false, canPlay: true });
         return;
       }
-      this.set({ busy: true, hint: null });
-      const both = view.game.black.kind !== 'human' && view.game.white.kind !== 'human';
+      this.set({ busy: true, hint: null, canPlay: false });
+      const both = view.black.kind !== 'human' && view.white.kind !== 'human';
       const [answer] = await Promise.all([
         turn.kind === 'engine'
           ? this.search.run(turn)
           : exchange(turn.url, turn.request, this.transport.signal).then((text) =>
-              this.game.call('read_reply', { text }),
+              this.game.call('read_reply', { text, ticket: turn.ticket }),
             ),
-        both && !this.state.series ? delay(tokens.motion.standard) : Promise.resolve(),
+        both && !this.competition ? delay(tokens.motion.standard) : Promise.resolve(),
       ]);
       if (id !== this.version) return;
-      const v = await this.game.call('play', { position: turn.position, reply: answer.reply });
-      if (id !== this.version) return;
-      this.publish(v, view.game.plies.length);
-      this.set({ busy: false, hint: null });
-      void this.drive();
+      await this.commit(turn.ticket, answer.reply);
     } catch {
-      if (id === this.version)
-        this.set({
-          error:
-            this.state.view?.game[this.state.view.game.positions.at(-1)!.turn].kind === 'remote'
-              ? 'seat.remote.failed'
-              : 'app.unavailable',
-          paused: true,
-          busy: false,
-        });
+      if (id !== this.version) return;
+      if (this.competition && ticket != null) {
+        clearTimeout(this.expiry);
+        try {
+          const view = await this.game.call('fail', { ticket });
+          if (id === this.version) {
+            this.set({ view, busy: false, deadline: null });
+            void this.drive();
+          }
+          return;
+        } catch {
+          /* A failed worker cannot adjudicate its own turn. */
+        }
+      }
+      this.set({
+        error:
+          this.state.view[this.state.view.positions.at(-1)!.turn].kind === 'remote'
+            ? 'seat.remote.failed'
+            : 'app.unavailable',
+        paused: true,
+        busy: false,
+        locked: false,
+        canPlay: false,
+      });
+    }
+  }
+  private async commit(ticket: number, reply: Commands['play'][0]['reply']) {
+    clearTimeout(this.expiry);
+    this.ticket = undefined;
+    const id = this.version;
+    this.set({ locked: true, canPlay: false, deadline: null });
+    try {
+      const next = await this.game.call('play', { ticket, reply });
+      if (id !== this.version) return;
+      this.publish(next, this.state.view!.plies.length);
+      this.set({ locked: false, busy: false, hint: null });
+      void this.drive();
+    } finally {
+      if (id === this.version && this.state.locked) this.set({ locked: false });
     }
   }
   async human(mv: number) {
-    const v = this.state.view;
-    if (!v || this.state.locked || this.state.paused) return;
-    const p = v.game.positions.at(-1)!;
-    if (v.game[p.turn].kind !== 'human' || !p.legal.includes(mv)) return;
-    const id = this.cancel();
-    this.set({ locked: true });
+    const { view, canPlay } = this.state;
+    const ticket = this.ticket;
+    if (!view || !canPlay || ticket == null || !view.positions.at(-1)!.legal.some((p) => p.mv === mv)) return;
+    this.stop(false);
     try {
-      const next = await this.game.call('play', {
-        position: p.position,
-        reply: { mv, best: null, value: null, exact: false },
-      });
-      if (id !== this.version) return;
-      this.set({ locked: false });
-      this.publish(next, v.game.plies.length);
-      void this.drive();
+      await this.commit(ticket, { mv, best: null, value: null, exact: false });
     } catch {
-      if (id === this.version) this.set({ locked: false, error: 'app.unavailable' });
+      this.set({ error: 'app.unavailable', paused: true });
     }
   }
   async lens(all: boolean) {
-    const v = this.state.view,
-      p = v?.game.positions.at(-1);
-    if (!v || !p || p.terminal || !p.legal.length || v.game[p.turn].kind !== 'human' || this.state.locked)
-      return;
-    const id = this.version;
-    const pos = p.position;
+    const p = this.state.view?.positions.at(-1);
+    if (!p || !this.state.canPlay || this.competition) return;
+    const id = ++this.lensRequest;
     try {
-      const answer = await this.search.run({ position: pos, budget: timeBudget(all ? 260 : 95, all) });
-      if (id === this.version && this.state.view?.game.positions.at(-1)?.position === pos)
-        this.set({ hint: answer });
+      const hint = await this.search.run({ position: p.position, alternatives: all });
+      if (id === this.lensRequest) this.set({ hint });
     } catch {
       /* A move or a seat change cancelled the lens. */
     }
-  }
-  async audit() {
-    const id = ++this.pendingAudit;
-    let v = this.state.view;
-    try {
-      while (v && id === this.pendingAudit && v.audited < v.game.plies.length) {
-        v = await this.game.call('audit_step', { budget: timeBudget(90, false) });
-        if (id === this.pendingAudit) this.set({ view: v });
-      }
-    } catch {
-      if (id === this.pendingAudit) this.set({ error: 'app.unavailable' });
-    }
-  }
-  endAudit() {
-    this.pendingAudit++;
-  }
-  dispose() {
-    this.cancel();
-    this.search.stop(true);
-    this.game.terminate();
   }
 }

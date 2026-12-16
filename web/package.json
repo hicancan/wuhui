@@ -1,7 +1,7 @@
 {
-  "name": "verum-web",
+  "name": "wuhui-web",
   "private": true,
-  "version": "0.1.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
@@ -9,7 +9,8 @@
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "prebuild": "node tokens.mjs",
     "predev": "node tokens.mjs",
-    "test": "node --test contract.test.mjs display.test.mjs"
+    "test": "node --test contract.test.mjs display.test.mjs",
+    "test:site": "node --test site.test.mjs"
   },
   "dependencies": {
     "react": "^19.1.0",

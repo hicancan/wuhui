@@ -1,0 +1,24 @@
+[package]
+name = "wuhui-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Command-line Othello search, matches, GTP and WebSocket service"
+
+[[bin]]
+name = "wuhui"
+path = "src/main.rs"
+
+[dependencies]
+wuhui = { workspace = true }
+wuhui-protocol = { workspace = true }
+clap = { workspace = true }
+rayon = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }

@@ -1,5 +1,4 @@
 export type Side = 'black' | 'white';
-export type Certainty = 'heuristic' | 'exact';
 /** A square `row * 8 + col` (a1 = 0, h8 = 63), or 64 for a pass. */
 export type Move = number;
 
@@ -10,7 +9,7 @@ export const moveName = (mv: Move): string =>
 export type Level = 'novice' | 'casual' | 'club' | 'expert' | 'master';
 
 /** Who sits in a colour's seat. */
-export type Seat = { kind: 'human' } | { kind: 'verum'; level: Level } | { kind: 'remote'; url: string };
+export type Seat = { kind: 'human' } | { kind: 'wuhui'; level: Level } | { kind: 'remote'; url: string };
 
 /** A position as the kernel describes it. */
 export interface PositionView {
@@ -23,8 +22,8 @@ export interface PositionView {
   white_count: number;
   empties: number;
   /** Squares the mover may play; none when it must pass or the game is over. */
-  legal: Move[];
-  /** The move that led here. */
+  legal: { mv: Move; flips: number }[];
+  /** The most recently placed disc, also after a pass. */
   last: Move | null;
   terminal: boolean;
 }
@@ -38,28 +37,34 @@ export interface Ply {
   time_ms: number | null;
 }
 
-export type End =
-  | { kind: 'finished' }
-  | { kind: 'illegal'; side: Side; mv: Move }
-  | { kind: 'time_forfeit'; side: Side }
-  | { kind: 'seat_failure'; side: Side; reason: string };
+export interface Forfeit {
+  side: Side;
+  cause: { kind: 'illegal'; mv: Move } | { kind: 'timeout' } | { kind: 'seat_failure'; reason: string };
+  time_ms: number;
+}
 
 export interface GameResult {
-  end: End;
+  forfeit: Forfeit | null;
   black_points: number;
   /** Final disc difference from Black's view, when the board reached its end. */
   black_discs: number | null;
 }
 
 /** The game record: `positions[i]` is the position before `plies[i]`, then the last one. */
-export interface GameView {
+export interface LineView {
   positions: PositionView[];
   plies: Ply[];
-  black: Seat;
-  white: Seat;
-  clocks: { black_ms: number; white_ms: number; running: Side | null } | null;
   result: GameResult | null;
 }
+export interface GameView extends LineView {
+  black: Seat;
+  white: Seat;
+  undo_at: number | null;
+  clocks: { black_ms: number; white_ms: number; running: Side | null; limit_ms: number | null } | null;
+}
+
+export type Player = Exclude<Seat, { kind: 'remote' }> | { kind: 'remote' };
+export type Interval = { lower: number; upper: number };
 
 /** Per-move regret computed by the kernel audit (mover's view, centi-discs). */
 export interface AuditView {
@@ -67,26 +72,55 @@ export interface AuditView {
   side: Side;
   empties: number;
   played: Move;
-  best: Move;
+  best: Move | null;
   best_value: number;
   played_value: number;
   regret: number;
-  exact: boolean;
+  before: Interval;
+  after: Interval;
+  loss: Interval;
+  best_proved: boolean;
+  lost_lead: boolean;
 }
 
-/** The game and its audit. */
-export interface View {
-  game: GameView;
-  audits: AuditView[];
-  /** The audit has examined the first `audited` plies. */
-  audited: number;
-}
-
-export interface ImportedGames {
+export interface StudyView {
+  index: number;
   count: number;
-  provenance: string;
-  view: View;
+  original: LineView;
+  opening_len: number;
+  black: Player | null;
+  white: Player | null;
+  at: number;
+  draft: LineView | null;
+  saved: { at: number; moves: Move[] }[];
+  rows: AuditView[];
+  decisions: number;
+  losses: {
+    side: Side;
+    checked: number;
+    proved: number;
+    mistakes: number;
+    cents: number;
+    proved_cents: number;
+    lower: number;
+    upper: number;
+  }[];
+  last_chance: number | null;
+  previous_loss: number | null;
+  largest: number | null;
+  largest_known: number | null;
+  comparison: {
+    played_flips: number;
+    best_flips: number;
+    forces_pass: boolean;
+    next_only: Move | null;
+  } | null;
 }
+export type StudyAction =
+  | { kind: 'select' | 'revisit' | 'remove'; index: number }
+  | { kind: 'seek'; at: number }
+  | { kind: 'place'; mv: Move }
+  | { kind: 'begin' | 'undo' | 'return' | 'keep' };
 
 /** What a seat reports with its move. */
 export interface Reply {
@@ -98,27 +132,19 @@ export interface Reply {
 
 /** What a search is asked. */
 export interface SearchBudget {
-  max_time_ms: number | null;
-  max_nodes: number | null;
-  max_depth: number | null;
+  limit:
+    | { kind: 'time'; ms: number }
+    | { kind: 'nodes'; count: number; clock_ms: number | null }
+    | { kind: 'depth'; placements: number; clock_ms: number | null };
+  pruning: { kind: 'full' | 'adaptive' } | { kind: 'capped'; sigma: number };
   analyze_all_moves: boolean;
-  max_selectivity_t: number | null;
-  mpc: boolean;
 }
-
-export const timeBudget = (ms: number, analyze: boolean): SearchBudget => ({
-  max_time_ms: ms,
-  max_nodes: null,
-  max_depth: null,
-  analyze_all_moves: analyze,
-  max_selectivity_t: null,
-  mpc: true,
-});
 
 export interface MoveEval {
   action: Move;
-  score: number; // centi-discs from mover's perspective
-  certainty: Certainty;
+  score: number | null;
+  depth: number | null;
+  interval: Interval;
 }
 
 /** An engine's answer, the same shape from the local engine and remote seats. */
@@ -128,34 +154,68 @@ export interface Analysis {
   nodes: number;
   elapsed_ms: number;
   pv: Move[];
+  higher_estimate: { mv: Move; fewer: number } | null;
   move_evals: MoveEval[];
 }
 
 /** What must happen now. */
 export type Turn =
-  | { kind: 'human'; position: string; legal: Move[] }
-  | { kind: 'engine'; position: string; budget: SearchBudget }
-  | { kind: 'remote'; position: string; url: string; request: string }
+  | { kind: 'human'; ticket: number; position: string; legal: Move[] }
+  | { kind: 'engine'; ticket: number; position: string; budget: SearchBudget }
+  | { kind: 'remote'; ticket: number; position: string; url: string; request: string }
   | { kind: 'over'; result: GameResult };
 
+export interface SeriesPlan {
+  a: Seat;
+  b: Seat;
+  first: number;
+  pairs: number;
+  seconds: number;
+}
+export interface SeriesOptions {
+  plan: SeriesPlan;
+  openings: number;
+  max_seconds: number;
+}
 export interface SeriesView {
-  a:Seat; b:Seat; wins:number; draws:number; losses:number; disc_margin:number|null; current:number|null;
-  games:{ opening:string; a_black:boolean; score:{points:number;discs:number|null}|null }[];
+  total: number;
+  a: Seat;
+  b: Seat;
+  wins: number;
+  draws: number;
+  losses: number;
+  paired: { count: number; margin: number; a_min: number; b_min: number } | null;
+  current: number | null;
+  games: { opening: string; a_black: boolean; score: { points: number; discs: number | null } | null }[];
 }
 /** Worker commands: payload and result. */
 export interface Commands {
-  init: [undefined, View];
-  start_series:[{a:Seat;b:Seat;pairs:number;ms:number},View];
-  advance_series:[undefined,View];
-  series_view:[undefined,SeriesView|null];
-  new_game: [{ start: { kind: 'initial' } | { kind: 'xot'; index: number } }, View];
-  set_seat: [{ side: Side; seat: Seat }, View];
-  next: [undefined, { turn: Turn; view: View }];
-  play: [{ position: string; reply: Reply }, View];
-  branch: [{ at: number }, View];
+  init: [undefined, GameView];
+  series_options: [undefined, SeriesOptions];
+  start_series: [SeriesPlan, GameView];
+  advance_series: [undefined, GameView];
+  series_view: [undefined, SeriesView | null];
+  finish_pair: [undefined, SeriesView];
+  new_game: [{ start: { kind: 'initial' } | { kind: 'xot'; index: number } }, GameView];
+  set_seat: [{ side: Side; seat: Seat }, GameView];
+  turn: [undefined, { turn: Turn; view: GameView }];
+  play: [{ ticket: number; reply: Reply }, GameView];
+  fail: [{ ticket: number }, GameView];
+  cancel: [undefined, void];
+  undo: [undefined, GameView];
+  clear: [undefined, void];
   think: [{ position: string; budget: SearchBudget }, Analysis];
-  read_reply: [{ text: string }, Analysis];
-  audit_step: [{ budget: SearchBudget }, View];
+  hint: [{ position: string; alternatives: boolean }, Analysis];
+  ping: [void, string];
+  accepts_pong: [string, boolean];
+  read_reply: [{ text: string; ticket: number }, Analysis];
   export_games: [undefined, Uint8Array];
-  import_games: [{ bytes: Uint8Array; index: number }, ImportedGames];
+  export_series: [undefined, Uint8Array];
+  restore: [{ bytes: Uint8Array; black: Seat; white: Seat }, GameView];
+  study_open: [{ bytes: Uint8Array }, StudyView];
+  study_diagram: [{ position: string }, StudyView];
+  study_act: [StudyAction, StudyView];
+  study_export: [undefined, Uint8Array];
+  audit_step: [undefined, StudyView];
+  practice: [undefined, GameView];
 }

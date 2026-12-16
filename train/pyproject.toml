@@ -1,11 +1,11 @@
 [project]
-name = "verum-train"
-version = "0.1.0"
+name = "wuhui-train"
+version = "2.0.0"
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.0",
     "torch>=2.7",
-    "verum",
+    "wuhui",
 ]
 
 [[tool.uv.index]]
@@ -15,4 +15,4 @@ explicit = true
 
 [tool.uv.sources]
 torch = { index = "pytorch-cu130" }
-verum = { path = "../crates/verum-py" }
+wuhui = { path = "../crates/wuhui-py" }

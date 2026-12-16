@@ -1,84 +1,469 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
-using Verum.Kernel;
 using Windows.Storage.Pickers;
-using static Verum.Design;
+using Wuhui.Kernel;
+using static Wuhui.Design;
 
-namespace Verum;
+namespace Wuhui;
 
 internal sealed partial class TableWindow
 {
-    void Choose(FrameworkElement anchor,Seat current,Action<Seat> apply)
+    void Choose(FrameworkElement anchor, Seat current, Action<Seat> apply, bool second = false)
     {
-        chooser?.Hide();var fly=new Flyout();chooser=fly;var s=Stack(N("space.xs"));s.Width=248;s.Children.Add(Text(T("seat.title"),"heading"));
-        void Option(Seat seat,string id){var item=Button(Table.Name(seat),()=>{fly.Hide();apply(seat);},"choice-"+id,seat==current);item.HorizontalAlignment=HorizontalAlignment.Stretch;s.Children.Add(item);}
-        Option(new Seat.Human(),"human");foreach(var level in Enum.GetValues<Level>())Option(new Seat.Verum(level),level.ToString().ToLowerInvariant());
-        foreach(var url in pref.Remotes??[]){var u=url;var opt=Button(u,()=>{fly.Hide();apply(new Seat.Remote(u));});s.Children.Add(opt);}
-        var field=new TextBox{PlaceholderText=T("seat.remote.placeholder")};Identify(field,"remote-url");s.Children.Add(field);
-        var add=Button(T("seat.remote.add"),()=>{if(Uri.TryCreate(field.Text,UriKind.Absolute,out var u) && u.Scheme is "ws" or "wss" && string.IsNullOrEmpty(u.UserInfo)){
-            var url=u.AbsoluteUri;Save(pref with {Remotes=(pref.Remotes??[]).Append(url).Distinct().ToArray()});fly.Hide();apply(new Seat.Remote(url));}else field.Description=T("seat.remote.failed");},"remote-add");s.Children.Add(add);
-        var options=Scroll(s);options.Background=Ink("surfaceRaised");fly.Content=options;fly.ShowAt(anchor);
+        chooser?.Hide();
+        var fly = new Flyout();
+        chooser = fly;
+        var s = Stack(N("space.xs"));
+        s.Width = 248;
+        s.Children.Add(Text(T("seat.title"), "heading"));
+        var field = new TextBox { PlaceholderText = T("seat.remote.placeholder") };
+        CancellationTokenSource? pending = null;
+        bool submitted = false;
+        void Cancel()
+        {
+            var previous = pending;
+            pending = null;
+            previous?.Cancel();
+            submitted = false;
+        }
+        // Invalidate before a new click. TextChanged arrives after rendering.
+        field.TextChanging += (_, _) => Cancel();
+        field.TextChanged += (_, _) =>
+        {
+            if (!submitted)
+                field.Description = null;
+        };
+        fly.Closing += (_, _) => Cancel();
+        async Task Connect(string value)
+        {
+            Cancel();
+            submitted = true;
+            if (
+                !Uri.TryCreate(value.Trim(), UriKind.Absolute, out var uri)
+                || uri.Scheme is not ("ws" or "wss")
+                || uri.Host.Length == 0
+                || uri.UserInfo.Length > 0
+                || uri.Fragment.Length > 0
+            )
+            {
+                field.Description = T("seat.remote.failed");
+                return;
+            }
+            var url = uri.AbsoluteUri;
+            using var deadline = new CancellationTokenSource(3500);
+            pending = deadline;
+            field.Description = T("seat.remote.connecting");
+            bool? ok;
+            try
+            {
+                var reply = await Table.Exchange(url, WuhuiAppMethods.Ping(), deadline.Token);
+                ok = WuhuiAppMethods.AcceptsPong(reply);
+            }
+            catch (Exception)
+            {
+                ok = null;
+            }
+            if (pending != deadline || chooser != fly)
+                return;
+            pending = null;
+            if (ok != true)
+            {
+                field.Description = T(
+                    ok == false ? "seat.remote.incompatible" : "seat.remote.failed"
+                );
+                return;
+            }
+            fly.Hide();
+            if (!(pref.Remotes ?? []).Contains(url))
+                Save(pref with { Remotes = (pref.Remotes ?? []).Append(url).ToArray() });
+            apply(new Seat.Remote(url));
+        }
+        void Option(Seat seat, string id)
+        {
+            var item = Button(
+                Table.Name(seat, second),
+                () =>
+                {
+                    Cancel();
+                    fly.Hide();
+                    apply(seat);
+                },
+                "choice-" + id,
+                seat == current
+            );
+            item.HorizontalAlignment = HorizontalAlignment.Stretch;
+            s.Children.Add(item);
+        }
+        Option(new Seat.Human(), "human");
+        foreach (var level in Enum.GetValues<Level>())
+            Option(new Seat.Wuhui(level), level.ToString().ToLowerInvariant());
+        foreach (var url in pref.Remotes ?? [])
+            s.Children.Add(Button(url, () => _ = Connect(url)));
+        Identify(field, "remote-url");
+        s.Children.Add(field);
+        s.Children.Add(Button(T("seat.remote.add"), () => _ = Connect(field.Text), "remote-add"));
+        var options = Scroll(s);
+        options.Background = Ink("surfaceRaised");
+        fly.Content = options;
+        fly.ShowAt(anchor);
     }
-    void SeriesPanel(StackPanel host){
-        host.Children.Add(Text(T("series.title"),"title"));if(table.Contest==null){
-            host.Children.Add(Text(T("series.setup"),"body","muted"));var row=Stack(N("space.s"),true);
-            foreach(var first in new[]{true,false}){var btn=Button(Table.Name(first?a:b),null,first?"series-a":"series-b");btn.Click+=(_,_)=>Choose(btn,first?a:b,x=>{if(first)a=x;else b=x;Draw();});row.Children.Add(btn);}host.Children.Add(row);
-            var inputs=Stack(N("space.m"),true);var np=new NumberBox{Header=T("series.pairs"),Minimum=1,Maximum=VerumAppMethods.XotCount(),Value=pairs,Width=110,SpinButtonPlacementMode=NumberBoxSpinButtonPlacementMode.Compact};Identify(np,"series-pairs");np.ValueChanged+=(_,e)=>{if(double.IsFinite(e.NewValue))pairs=(uint)Math.Max(1,e.NewValue);};inputs.Children.Add(np);
-            var limits=new ComboBox{Header=T("series.per_move")};Identify(limits,"series-time");foreach(var n in new[]{1,2,5,10,30})limits.Items.Add(T("unit.seconds",("n",n)));limits.SelectedIndex=Array.IndexOf(new[]{1,2,5,10,30},(int)seconds);limits.SelectionChanged+=(_,_)=>{if(limits.SelectedIndex>=0)seconds=new[]{1,2,5,10,30}[limits.SelectedIndex];};inputs.Children.Add(limits);host.Children.Add(inputs);
-            host.Children.Add(Button(T("action.start"),()=>table.StartSeries(a,b,pairs,seconds),"start-series",true));
-        }else{var s=table.Contest.View();host.Children.Add(Text(T("series.progress",("n",(s.Current??(uint)(s.Games.Length-1))+1),("total",s.Games.Length)),"body","muted"));
-            host.Children.Add(Text($"{s.Wins} {T("series.win")}   {s.Draws} {T("series.draw")}   {s.Losses} {T("series.loss")}","heading"));
-            if(s.DiscMargin is double d)host.Children.Add(Text(T("series.margin_per_game",("discs",Discs(d*100)))));
+
+    void SeriesPanel(StackPanel host)
+    {
+        host.Children.Add(Text(T("series.title"), "title"));
+        if (table.Contest == null)
+        {
+            host.Children.Add(Text(T("series.setup"), "body", "muted"));
+            var row = Stack(N("space.s"), true);
+            foreach (var first in new[] { true, false })
+            {
+                var second = !first && plan.A is Seat.Human;
+                var btn = Button(
+                    Table.Name(first ? plan.A : plan.B, second),
+                    null,
+                    first ? "series-a" : "series-b"
+                );
+                btn.Click += (_, _) =>
+                    Choose(
+                        btn,
+                        first ? plan.A : plan.B,
+                        x =>
+                        {
+                            plan = first ? plan with { A = x } : plan with { B = x };
+                            Draw();
+                        },
+                        second
+                    );
+                row.Children.Add(btn);
+            }
+            host.Children.Add(row);
+            var inputs = Stack(N("space.m"), true);
+            var np = new NumberBox
+            {
+                Header = T("series.pairs"),
+                Minimum = 1,
+                Maximum = Options.Openings - plan.First,
+                Value = plan.Pairs,
+                Width = 110,
+                SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
+            };
+            Identify(np, "series-pairs");
+            np.ValueChanged += (_, e) =>
+            {
+                if (double.IsFinite(e.NewValue))
+                    plan = plan with
+                    {
+                        Pairs = (uint)Math.Clamp(Math.Round(e.NewValue), 1, np.Maximum),
+                    };
+                if (e.NewValue != plan.Pairs)
+                    np.Value = plan.Pairs;
+            };
+            inputs.Children.Add(np);
+            var limits = new ComboBox { Header = T("series.per_move") };
+            Identify(limits, "series-time");
+            for (uint n = 1; n <= Options.MaxSeconds; n++)
+                limits.Items.Add(T("unit.seconds", ("n", n)));
+            limits.SelectedIndex = (int)plan.Seconds - 1;
+            limits.SelectionChanged += (_, _) =>
+            {
+                if (limits.SelectedIndex >= 0)
+                    plan = plan with { Seconds = (uint)limits.SelectedIndex + 1 };
+            };
+            inputs.Children.Add(limits);
+            host.Children.Add(inputs);
+            host.Children.Add(
+                Button(T("action.start"), () => table.StartSeries(plan), "start-series", true)
+            );
+            return;
+        }
+        var s = competition.Contest!.View();
+        host.Children.Add(
+            Text(
+                T(
+                    "series.progress",
+                    ("n", (s.Current ?? (uint)(s.Games.Length - 1)) + 1),
+                    ("total", s.Total)
+                ),
+                "body",
+                "muted"
+            )
+        );
+        if (
+            s.Current != null
+            && competition.Deadline is long end
+            && competition.View.Clocks?.Running is Side running
+        )
+        {
+            var clock = Text("", "heading", "action");
+            var timer = DispatcherQueue.CreateTimer();
+            timer.Interval = TimeSpan.FromMilliseconds(100);
+            void Tick()
+            {
+                var seconds = Math.Max(0, end - Environment.TickCount64) / 1000d;
+                clock.Text = T(
+                    "play.over.clock",
+                    ("side", Table.SideName(running)),
+                    ("seconds", seconds.ToString("0.0"))
+                );
+                if (seconds == 0)
+                    timer.Stop();
+            }
+            timer.Tick += (_, _) => Tick();
+            clock.Loaded += (_, _) =>
+            {
+                timer.Start();
+                Tick();
+            };
+            clock.Unloaded += (_, _) => timer.Stop();
+            host.Children.Add(clock);
+        }
+        var tally = Stack(N("space.xs"));
+        tally.Children.Add(
+            Text(
+                T(
+                    "seat.versus",
+                    ("first", Table.Name(s.A)),
+                    ("second", Table.Name(s.B, s.A is Seat.Human))
+                ),
+                "heading"
+            )
+        );
+        tally.Children.Add(Text(T("series.perspective"), "caption", "muted"));
+        tally.Children.Add(
+            Text(
+                $"{s.Wins} {T("series.win")}   {s.Draws} {T("series.draw")}   {s.Losses} {T("series.loss")}",
+                "heading"
+            )
+        );
+        if (s.Paired is { } paired)
+        {
+            tally.Children.Add(
+                Text(
+                    T("series.margin_per_game", ("discs", paired.Margin.ToString("+0.##;-0.##;0")))
+                        + " · "
+                        + T("series.counted", ("n", paired.Count))
+                )
+            );
+            foreach (
+                var (seat, n) in new[]
+                {
+                    ("series.first", paired.AMin),
+                    ("series.second", paired.BMin),
+                }
+            )
+                if (n > 0)
+                    tally.Children.Add(
+                        Text(T("series.lower", ("seat", T(seat)), ("n", n)), "caption", "muted")
+                    );
+        }
+        host.Children.Add(tally);
+        if (s.Games[0].Score != null)
+        {
+            var list = Stack(2);
+            for (int i = 0; i < s.Games.Length && s.Games[i].Score != null; i++)
+            {
+                int idx = i;
+                var game = s.Games[i];
+                var result = game.Score!;
+                var margin = result.Discs is int score
+                    ? score.ToString("+0;-0;0")
+                    : T("series.forfeit");
+                var desc =
+                    T("review.game", ("n", i + 1))
+                    + "    "
+                    + T(game.ABlack ? "seat.plays_black" : "seat.plays_white")
+                    + "    "
+                    + T(
+                        result.Points == 1 ? "series.win"
+                        : result.Points == 0 ? "series.loss"
+                        : "series.draw"
+                    )
+                    + "    "
+                    + margin;
+                var item = Button(desc, () => ReviewGame(idx), "game-" + idx);
+                item.HorizontalAlignment = HorizontalAlignment.Stretch;
+                list.Children.Add(item);
+            }
+            var scroll = Scroll(list);
+            scroll.MaxHeight = 210;
+            host.Children.Add(scroll);
+            host.Children.Add(
+                Tool(
+                    "action.export",
+                    "export",
+                    () => _ = FileOut(competition.Contest.Export),
+                    "series-export"
+                )
+            );
+        }
+        if (s.Games.Length < s.Total)
+            host.Children.Add(
+                Button(
+                    T("series.finish"),
+                    () =>
+                    {
+                        competition.Contest!.FinishPair();
+                        Draw();
+                    },
+                    "series-finish"
+                )
+            );
+        if (s.Current == null)
+            host.Children.Add(Button(T("series.new"), competition.ResetSeries, "series-new", true));
+    }
+
+    async Task FileIn()
+    {
+        try
+        {
+            var pick = new FileOpenPicker();
+            WinRT.Interop.InitializeWithWindow.Initialize(
+                pick,
+                WinRT.Interop.WindowNative.GetWindowHandle(this)
+            );
+            pick.FileTypeFilter.Add(".games");
+            if (await pick.PickSingleFileAsync() is { } file)
+            {
+                var data = await File.ReadAllBytesAsync(file.Path);
+                notebook.Import(data);
+                Top();
+            }
+        }
+        catch (Exception)
+        {
+            ShowFailure("review.file_failed");
         }
     }
-    UIElement ReviewPage(){
-        var v=table.View;int i=table.Index;double gap=N(Narrow?"space.m":"space.xl");
-        double width=Math.Max(235,Math.Min(1120,root.ActualWidth-2*gap-14));var all=Stack(N("space.l"));all.Width=width;all.Margin=new(gap);all.HorizontalAlignment=HorizontalAlignment.Center;
-        var heading=new Grid();heading.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});heading.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-        var names=Stack(N("space.xs"));names.Children.Add(Text(T("nav.review"),"title"));var players=T("review.title",("black",Table.Name(v.Black)),("white",Table.Name(v.White,v.Black is Seat.Human)));
-        names.Children.Add(Text(players+(v.Result!=null?"    "+Table.Result(v):""),"body","muted"));heading.Children.Add(names);var files=Stack(N("space.s"),true);
-        files.Children.Add(Tool("action.import","import",()=>_=FileIn(),"import"));files.Children.Add(Tool("action.export","export",()=>_=FileOut(),"export"));
-        if(!Narrow){files.VerticalAlignment=VerticalAlignment.Center;Grid.SetColumn(files,1);heading.Children.Add(files);}all.Children.Add(heading);if(Narrow)all.Children.Add(files);
-        if(v.Plies.Length==0){all.Children.Add(Text(T("review.empty"),"body","muted"));return all;}
-        Chart(all,v,i,width);var columns=Stack(gap,!Narrow);all.Children.Add(columns);
-        var play=Stack(N("space.s"));play.Width=Narrow?width:Math.Min(466,(width-gap)*.43);columns.Children.Add(play);
-        board=new(table,colors);var area=new Grid{Width=play.Width,Height=play.Width};area.Children.Add(board);play.Children.Add(area);
-        var selected=table.Losses.FirstOrDefault(x=>x.Ply==i);board.Draw(v,i,pref,null,false,selected);
-        var steps=Stack(N("space.s"),true);steps.HorizontalAlignment=HorizontalAlignment.Center;
-        foreach(var (glyph,target) in new[]{("first",0),("prev",Math.Max(0,i-1)),("next",Math.Min(i+1,v.Plies.Length)),("last",v.Plies.Length)}){
-            var step=Button(T("play.move_number",("n",target)),()=>table.Inspect(target),"step-"+glyph);Flat(step);step.Content=Glyph(glyph,Ink("ink"));steps.Children.Add(step);}
-        play.Children.Add(steps);play.Children.Add(Tool("action.redo_here","branch",()=>{page="play";table.Branch();},"branch"));
-        var losses=Stack(N("space.m"));losses.Width=Narrow?width:width-play.Width-gap;columns.Children.Add(losses);losses.Children.Add(Text(T("review.mistakes"),"heading"));
-        if(table.Audited<v.Plies.Length){losses.Children.Add(Text(T("review.analyzing"),"caption","muted"));losses.Children.Add(new ProgressBar{Maximum=v.Plies.Length,Value=table.Audited});}
-        var cards=new Grid{ColumnSpacing=N("space.s")};foreach(var side in new[]{Side.Black,Side.White}){cards.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});
-            var lost=table.Losses.Where(x=>x.Side==side).ToArray();var group=Stack(N("space.s"));var name=Stack(N("space.xs"),true);name.Children.Add(Stone(side,11));name.Children.Add(Text(Table.SideName(side),"label"));group.Children.Add(name);
-            group.Children.Add(Text(T("review.total_lost",("discs",(lost.Any(x=>!x.Exact)?"≈":"")+Discs(lost.Sum(x=>(long)x.Regret))),("count",lost.Length)),"heading"));
-            var box=new Border{Child=group,Background=Ink("surface"),CornerRadius=new(N("radius.card")),Padding=new(N("space.m"))};Grid.SetColumn(box,side==Side.Black?0:1);cards.Children.Add(box);}losses.Children.Add(cards);
-        if(table.Losses.Count==0 && table.Audited==v.Plies.Length)losses.Children.Add(Text(T("review.none"),"body","muted"));
-        foreach(var l in table.Losses.OrderByDescending(x=>x.Regret)){
-            string played=Table.Square(l.Played),title=T("play.move_number",("n",l.Ply+1)),better=T("review.better",("move",Table.Square(l.Best))),lost=T("review.mistake",("discs",(l.Exact?"":"≈")+Discs(l.Regret)));
-            var item=Button(title,()=>table.Inspect((int)l.Ply),"loss-"+l.Ply);Flat(item);item.Padding=new(N("space.s"),N("space.xs"),N("space.s"),N("space.xs"));item.HorizontalAlignment=HorizontalAlignment.Stretch;item.HorizontalContentAlignment=HorizontalAlignment.Stretch;
-            var row=new Grid();row.ColumnDefinitions.Add(new(){Width=new(1,GridUnitType.Star)});row.ColumnDefinitions.Add(new(){Width=GridLength.Auto});
-            var left=Stack(N("space.xs"),true);left.Children.Add(Text(title,"caption","muted"));left.Children.Add(Stone(l.Side,10));left.Children.Add(Text(played,"label"));left.Children.Add(Text(better,"caption","muted"));row.Children.Add(left);
-            var delta=Text(lost,"label","regret");Grid.SetColumn(delta,1);row.Children.Add(delta);item.Content=row;AutomationProperties.SetName(item,title+" "+played+" "+better+" "+lost);losses.Children.Add(item);losses.Children.Add(new Border{Height=1,Background=Ink("line")});}
-        return all;
+
+    async Task FileOut(Func<byte[]> export)
+    {
+        try
+        {
+            var bytes = export();
+            var pick = new FileSavePicker { SuggestedFileName = Design.Latin };
+            WinRT.Interop.InitializeWithWindow.Initialize(
+                pick,
+                WinRT.Interop.WindowNative.GetWindowHandle(this)
+            );
+            pick.FileTypeChoices.Add(T("play.moves"), new List<string> { ".games" });
+            if (await pick.PickSaveFileAsync() is { } file)
+                await File.WriteAllBytesAsync(file.Path, bytes);
+        }
+        catch (Exception)
+        {
+            ShowFailure("file.failed");
+        }
     }
-    async Task FileIn(){
-        var pick=new FileOpenPicker();WinRT.Interop.InitializeWithWindow.Initialize(pick,WinRT.Interop.WindowNative.GetWindowHandle(this));pick.FileTypeFilter.Add(".games");
-        if(await pick.PickSingleFileAsync() is {} file){try{table.Import(await File.ReadAllBytesAsync(file.Path));page="review";await table.Review();}catch(Exception){body.Children.Clear();body.Children.Add(Card(T("review.empty")));}}
-    }
-    async Task FileOut(){
-        var pick=new FileSavePicker{SuggestedFileName=T("app.latin")};WinRT.Interop.InitializeWithWindow.Initialize(pick,WinRT.Interop.WindowNative.GetWindowHandle(this));pick.FileTypeChoices.Add(T("play.moves"),new List<string>{".games"});if(await pick.PickSaveFileAsync() is {} file)await File.WriteAllBytesAsync(file.Path,table.Game.Export());
-    }
-    UIElement Settings(){
-        var s=Stack(N("space.l"));s.Width=Math.Max(280,Math.Min(580,root.ActualWidth-2*N("space.xl")));s.Margin=new(N("space.xl"));s.HorizontalAlignment=HorizontalAlignment.Center;s.Children.Add(Text(T("nav.settings"),"title"));
-        s.Children.Add(Text(T("settings.appearance"),"heading"));var themes=Stack(N("space.s"),true);foreach(var key in new[]{"system","light","dark"})themes.Children.Add(Button(T("settings.theme."+key),()=>Save(pref with{Theme=key}),"theme-"+key,pref.Theme==key));s.Children.Add(themes);
-        s.Children.Add(Text(T("settings.board"),"heading"));void Toggle(string key,bool on,Func<Preferences,bool,Preferences> change){var cb=new CheckBox{Content=T("settings."+key),IsChecked=on};cb.Resources["CheckBoxCheckBackgroundFillChecked"]=Ink("action");cb.Resources["CheckBoxCheckBackgroundStrokeChecked"]=Ink("action");cb.Resources["CheckBoxCheckGlyphForegroundChecked"]=Ink("onAction");cb.Click+=(_,_)=>Save(change(pref,cb.IsChecked==true));s.Children.Add(cb);}
-        Toggle("show_legal",pref.Legal,(p,x)=>p with{Legal=x});Toggle("show_suggestion",pref.Suggest,(p,x)=>p with{Suggest=x});Toggle("show_coords",pref.Coordinates,(p,x)=>p with{Coordinates=x});Toggle("show_details",pref.Details,(p,x)=>p with{Details=x});Toggle("sound",pref.Sound,(p,x)=>p with{Sound=x});
-        s.Children.Add(Text(T("settings.engines"),"heading"));if(pref.Remotes is not {Length:>0})s.Children.Add(Text(T("settings.engines.none"),"body","muted"));else foreach(var u in pref.Remotes)s.Children.Add(Text(u,"label"));
-        s.Children.Add(Text(T("settings.about"),"heading"));s.Children.Add(Text(T("settings.version",("version",Product.GetProperty("version").GetString()!)),"body","muted"));
-        var update=Stack(N("space.s"),true);update.Children.Add(Button(T("update.check"),()=>_=CheckNow(),"update-check"));if(checkNote!=null)update.Children.Add(Text(checkNote,"label","muted"));if(checkNote==T("update.portable"))update.Children.Add(new HyperlinkButton{Content=T("update.page"),NavigateUri=new Uri(Product.GetProperty("origin").GetString()+"/download/")});s.Children.Add(update);
-        var links=Stack(N("space.s"),true);var license=Button(T("settings.license"));license.Click+=(_,_)=>new Flyout{Content=Scroll(new TextBlock{Text=File.ReadAllText(Path.Combine(AppContext.BaseDirectory,"LICENSE")),MaxWidth=420,TextWrapping=TextWrapping.Wrap})}.ShowAt(license);links.Children.Add(license);links.Children.Add(new HyperlinkButton{Content=T("settings.integration"),NavigateUri=new Uri(Product.GetProperty("origin").GetString()+"/protocol/")});s.Children.Add(links);return s;
+
+    UIElement Settings()
+    {
+        var s = Stack(N("space.l"));
+        s.Width = Math.Max(280, Math.Min(580, root.ActualWidth - 2 * N("space.xl")));
+        s.Margin = new(N("space.xl"));
+        s.HorizontalAlignment = HorizontalAlignment.Center;
+        s.Children.Add(Text(T("nav.settings"), "title"));
+        s.Children.Add(Text(T("settings.appearance"), "heading"));
+        var themes = Stack(N("space.s"), true);
+        foreach (var key in new[] { "system", "light", "dark" })
+            themes.Children.Add(
+                Button(
+                    T("settings.theme." + key),
+                    () => Save(pref with { Theme = key }),
+                    "theme-" + key,
+                    pref.Theme == key
+                )
+            );
+        s.Children.Add(themes);
+        s.Children.Add(Text(T("settings.board"), "heading"));
+        void Toggle(string key, bool on, Func<Preferences, bool, Preferences> change)
+        {
+            var cb = new CheckBox { Content = T("settings." + key), IsChecked = on };
+            cb.Resources["CheckBoxCheckBackgroundFillChecked"] = Ink("action");
+            cb.Resources["CheckBoxCheckBackgroundStrokeChecked"] = Ink("action");
+            cb.Resources["CheckBoxCheckGlyphForegroundChecked"] = Ink("onAction");
+            cb.Click += (_, _) => Save(change(pref, cb.IsChecked == true));
+            s.Children.Add(cb);
+        }
+        Toggle("show_legal", pref.Legal, (p, x) => p with { Legal = x });
+        Toggle("show_suggestion", pref.Suggest, (p, x) => p with { Suggest = x });
+        Toggle("show_coords", pref.Coordinates, (p, x) => p with { Coordinates = x });
+        Toggle("show_details", pref.Details, (p, x) => p with { Details = x });
+        Toggle("sound", pref.Sound, (p, x) => p with { Sound = x });
+        s.Children.Add(Text(T("settings.engines"), "heading"));
+        if (pref.Remotes is not { Length: > 0 })
+            s.Children.Add(Text(T("settings.engines.none"), "body", "muted"));
+        else
+            foreach (var u in pref.Remotes)
+            {
+                var row = Stack(N("space.xs"), true);
+                var label = Text(u, "label");
+                label.MaxWidth = 190;
+                row.Children.Add(label);
+                row.Children.Add(
+                    Button(T("action.remove"), () =>
+                        Save(
+                            pref with
+                            {
+                                Remotes = (pref.Remotes ?? []).Where(x => x != u).ToArray(),
+                            }
+                        )
+                    )
+                );
+                s.Children.Add(row);
+            }
+        s.Children.Add(Text(T("settings.about"), "heading"));
+        s.Children.Add(
+            Text(
+                T("settings.version", ("version", Product.GetProperty("version").GetString()!)),
+                "body",
+                "muted"
+            )
+        );
+        var update = Stack(N("space.s"), true);
+        if (Installation.Updates is { } updates)
+        {
+            update.Children.Add(
+                Button(T("update.check"), () => _ = CheckNow(updates), "update-check")
+            );
+            if (checkNote != null)
+                update.Children.Add(Text(checkNote, "label", "muted"));
+        }
+        else
+        {
+            update.Children.Add(Text(T("update.portable"), "label", "muted"));
+            update.Children.Add(
+                new HyperlinkButton
+                {
+                    Content = T("update.page"),
+                    NavigateUri = new Uri(Product.GetProperty("origin").GetString() + "/download/"),
+                }
+            );
+        }
+        s.Children.Add(update);
+        var links = Stack(N("space.s"), true);
+        var license = Button(T("settings.license"));
+        license.Click += (_, _) =>
+            new Flyout
+            {
+                Content = Scroll(
+                    new TextBlock
+                    {
+                        Text = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "LICENSE")),
+                        MaxWidth = 420,
+                        TextWrapping = TextWrapping.Wrap,
+                    }
+                ),
+            }.ShowAt(license);
+        links.Children.Add(license);
+        links.Children.Add(
+            new HyperlinkButton
+            {
+                Content = T("settings.integration"),
+                NavigateUri = new Uri(Product.GetProperty("origin").GetString() + "/protocol/"),
+            }
+        );
+        s.Children.Add(links);
+        return s;
     }
 }

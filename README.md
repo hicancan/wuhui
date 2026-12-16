@@ -1,107 +1,116 @@
-# Verum
+# 无悔 Wuhui
 
-Verum is an Othello (Reversi) engine. Every position has a true value V*, the final disc
-difference under perfect play, fixed by the rules alone. Verum approximates V* under a compute
-budget and plays by it. Its Chinese name, 无悔, comes from 落子无悔: a move without regret.
+一套黑白棋（Othello / Reversi）引擎和复盘工具。可以和人、无悔或接入的引擎对弈，也可以从实战里挑出一手，亲自把另一条路下完。
 
-Regret is how both goals are measured. A move's regret is the value before it minus the value
-after it, from the mover's side. Every game satisfies
+![无悔对局。打开提示后，棋盘在各个落点标出行棋方的预计子差](README.assets/play.png)
 
-    final margin = V*(start) + opponent's total regret − own total regret
+## 试一手
 
-and the initial position is a draw ([Takizawa 2023](https://arxiv.org/abs/2310.19387)), so
-winning means making smaller errors. Verum's goals are to regret less than the strongest engines
-at equal compute, and to drive its own regret toward zero.
+把 [两局示例棋谱](bench/chance.games) 导入「复盘」，选第一局的第 59 手。你执黑，盘面还剩两个空格。D8 和 H4 都翻四子。先点「自己再想想」，选一个落点。
 
-![Playing Verum on the web, hints on: every legal square shows the final disc difference it leads to](README.assets/play.png)
+- 实战黑下 D8，白收 H4。黑 29，白 35，黑负 6 子。
+- 换成 H4，白方无处可下，只能停一手。余下的 D8 仍归黑方，黑胜 6 子。
 
-## One game, one module each
+这一手丢了 **12 子**。保留变化，回到原局，比分仍是 29 比 35。再打开第二局，便能核对这条变化。两局前 58 手相同，都是演示棋路。
 
-- Before the first move the board needs **rules**: legal moves, flips, passes, the final score.
-  [`board.rs`](crates/verum/src/board.rs), proved by Perft.
-- A game is a **record**: a start position, the moves, and what each seat reported about them.
-  A seat is a person, the engine, a WebSocket peer or a GTP process; the match owns the clocks.
-  [`game.rs`](crates/verum/src/game.rs) holds the record, its `.games` file format, the referee
-  and the color-swapped series that compares two seats.
-- Mid-game the engine **guesses** V* with a learned model and **refines** the guess by search.
-  Search keeps an interval around V*: the model gives a point estimate, stable discs give sound
-  bounds, Multi-ProbCut gives probable ones. [`model/`](crates/verum/src/model),
-  [`search/`](crates/verum/src/search).
-- Near the end the same search reaches every terminal and the interval closes: the value is
-  exact. There is no endgame mode. The +64 wipeout proof is the same question asked about +64,
-  exported as a certificate.
-- The **engine** turns the clock into a budget and the budget into a move.
-  [`engine.rs`](crates/verum/src/engine.rs).
-- After the game, the **audit** gives each move's regret.
-  [`audit.rs`](crates/verum/src/audit.rs).
-- Games the engine plays against itself are its **training data**. [`train/`](train) fits the
-  next model offline on a GPU, and the weights ([`weights/model.bin`](weights)) are compiled into
-  the next binary: one engine version is one binary.
+![从第 59 手比较两条变化，原局、替代走法和整盘失分分开显示](README.assets/review.png)
 
-The kernel is one crate with no IO. [`verum-app`](crates/verum-app) is what every client calls:
-a game's turns between seats (human, the engine at a level, a remote engine), series, views and
-the engine on a background thread; the web reaches it through [`verum-wasm`](crates/verum-wasm)
-([`web/`](web)), Android and Windows through UniFFI ([`android/kernel.ps1`](android/kernel.ps1),
-[`windows/kernel.ps1`](windows/kernel.ps1)). The other hosts only translate:
-[`verum-cli`](crates/verum-cli) (binary `verum`), [`verum-py`](crates/verum-py) for training,
-and [`verum-protocol`](crates/verum-protocol), the WebSocket JSON contract in
-[docs/protocol.md](docs/protocol.md). [`bench/`](bench) holds the frozen instruments.
+三个客户端共用棋规、裁判、引擎和棋谱。各自的构建与操作说明见 [网页](web/README.md)、[Android](android/README.md)、[Windows](windows/README.md)。在「对局」里点棋手可以换人、选择棋力或接入[远程引擎](docs/protocol.md)。「对抗赛」把同一开局交换黑白下两盘。长赛可以选「下完这组就停」，双方下完本组的两盘才收尾。「复盘」也可以从一幅棋图开始。
 
-## Run
+## 子差、选着与失分
+
+设 $s$ 包含棋盘和行棋方，$T(s,a)$ 是落子或停手后的局面。每一步都交换行棋方。终局从当前一方看子差，余下空格计给胜方，和棋计零。其余局面满足
+
+$$
+Q^*(s,a)=-V^*(T(s,a)), \qquad
+V^*(s)=\max_a Q^*(s,a), \qquad
+R(s,a)=V^*(s)-Q^*(s,a).
+$$
+
+只有一个选择时，失分必为零。开局四个落点可以靠旋转和反射互相重合，任意一手的失分也为零。两条结论都不必先求出局面的绝对分数。
+
+第 58 手给了另一个例子。白下 H4 能赢 4 子，有时仅凭「H5 最多赢 4 子」就能确定 H4 最优。要回答实战走 H5 到底丢了多少，还得继续算。这里 H5 实际输 6 子，白在这一手丢了 10 子。
+
+内核用百分之一子为单位，分别保存**证明的区间**和**可选的估分及其推演手数**。终局子差为偶数，估分可以更细。建议着法回答「现在下哪里」，各候选的估分可能来自不同深度。界不足以当作估分，未看过的选择也不能按零失分计入复盘。
+
+有些着法没算到底，也足以确认至少丢了几子。用每手 1,000 个节点复盘示例第一局，白方 29 次选择里有 3 次算清了，合计丢 10 子。把其他手已经证明的最低损失也算上，白方至少丢了 44 子。整盘估计丢 180 子，仍可能随复盘深入而改变。
+
+整盘复盘还要让相邻两手对同一局面的判断相容。假如白方上一次落子前至少能赢 24 子，这次落子后只能赢 14 子，中间黑方即使出错也只会帮白方。白方两手合计就至少丢了 10 子，有时还不能说是哪一手丢的。[实战反例和计算方法](docs/results.md#为什么知道总数却不知道错在哪手)说明了这个区别。
+
+固定黑方视角，取双方开始自由选择时的局面 $s_0$。逐手消去前后局面值，每盘自然结束的棋都有
+
+$$
+D_\text{黑}=V^*_\text{黑}(s_0)+\sum_{\text{白}} R-\sum_{\text{黑}} R.
+$$
+
+看示例第一局的最后三次选择。第 57 手前，黑方能赢 2 子。黑下 A8 丢了 6 子，白下 H5 丢了 10 子，黑下 D8 再丢 12 子。余下的 H4 是白方唯一能下的地方。黑方的完美子差一路从 $+2$ 变到 $-4$、$+6$、$-6$，恰好是 $2-6+10-12=-6$。这一段黑方累计丢了 18 子，白方丢了 10 子。双方能反复交出胜机，所以一盘棋的累计失分可以超过 64 子。
+
+同一开局换色下两盘，记 A 两局净胜子数之和为 $s$，双方在这两局的总失分为 $R_A,R_B$。开局项抵消，因此
+
+$$
+s=R_B-R_A,\qquad (R_A,R_B)=\bigl(\max(0,-s),\max(0,s)\bigr)+(c,c),\quad c\ge 0.
+$$
+
+若第一组净胜 6 子，第二组净负 6 子，系列赛在子差上打平，但双方都至少丢过 6 子。先逐组取下界，再相加。不能从平手推断双方都下得完美。判负只影响积分，缺少任一终局就不能用这组推断子差和失分。
+
+无悔的两个目标是同等计算资源下比最强对手少丢子，以及让自己的失分趋近零。配对比赛揭示两者的失分之差。复盘能继续约束双方共同丢掉、在差值中看不出来的那部分。
+
+## 从源码运行
+
+使用 Rust 2024 工具链。以下是支持 x86-64-v3 的 Windows 主机上的 PowerShell 示例，先进入 Visual Studio 的 x64 开发环境。其他架构请去掉目标 CPU 设置。
 
 ```powershell
 $env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
-cargo test --workspace --release
-cargo build --release
+cargo test --locked --release
+cargo build --locked --release -p wuhui-cli
+$w = '.\target\release\wuhui.exe'
 
-# one thread, fixed depth: equal output, node counts included, means equal search
-.\target\release\verum.exe search --file bench\mid.obf --depth 20
-# exact solving with the answers checked (FFO #1-#59; the last few take hours on one thread)
-.\target\release\verum.exe search --file bench\ffo.obf
-# regret of every move in recorded games
-.\target\release\verum.exe search --games games.games --depth 16
-# 30 color-swapped XOT pairs against another engine, 15 s per game each
-.\target\release\verum.exe match "engine[threads=1]" "gtp:edax.exe -gtp -n 1" --pairs 30 --time 15
-# two versions of Verum: build each, seat each binary
-.\target\release\verum.exe match "gtp:old\verum.exe gtp" "gtp:new\verum.exe gtp" --pairs 100 --time 15
-# GTP for third-party referees; any seat behind WebSocket JSON for the clients
-.\target\release\verum.exe gtp
-.\target\release\verum.exe serve --bind 127.0.0.1:9001
-.\target\release\verum.exe serve --bind 127.0.0.1:9002 --seat "gtp:edax.exe -gtp -n 1"
+# 第 58 手和第 59 手。手号从 1 开始，停手也占一手
+& $w search --games bench/chance.games --game 1 --ply 58 --all-moves
+& $w search --games bench/chance.games --game 1 --ply 59 --all-moves
+& $w search --games bench/chance.games --game 1 --nodes 1000 --tt-mb 2
+
+# 按题或按实战选择导出证据。报告写入新文件
+& $w search --file bench/mid.obf --depth 20 --report mid.jsonl
+& $w search --games bench/chance.games --nodes 8800 --report review.jsonl
+
+# 两档本机棋力，两个换色开局，保存棋谱供三个客户端打开
+& $w match 'engine[level=4]' 'engine[level=8]' --pairs 2 --time 15 --record match.games --report match.jsonl
+
+# 以 GTP 或 WebSocket 接受外部请求，分别运行
+& $w gtp --threads 1
+& $w serve --bind 127.0.0.1:9001
 ```
 
-## Play
+报告中的 `played` 是实战落点，`recorded` 保留当时的局面分、是否声称精确、建议着法和用时。复盘从棋盘重新推演，`before`、`after` 和 `loss` 分别给出局面、实战选择和失分的已证区间。只查一手时，`interval` 是该局面的已证区间。两种查询都能对照棋手的原话。
 
-Verum plays in three clients with one look ([`design/`](design)) and one set of rules (the
-kernel): the web at **https://verum.hicancan.top**, Android and Windows from
-[the download page](https://verum.hicancan.top/download/). Each colour's seat holds a person, Verum
-at one of five levels, or any engine that speaks [the protocol](docs/protocol.md) (for example
-`verum serve --seat "gtp:edax.exe -gtp"`), so human-human, human-engine, engine-engine and series
-between any two seats are the same screen.
+单线程、相同初始记忆和固定深度或节点预算，适合逐题回归。限时对弈另测。权重编入引擎，比较两版时分别构建，再用 `wuhui match` 让两个程序参赛。命令、实测范围和局限见[实验结果](docs/results.md)，已有反例见[否决记录](docs/refuted.md)。
+
+## 从问题找代码
+
+| 问题 | 归属 |
+| --- | --- |
+| 哪里能下，翻哪些子，何时结束 | [棋规](crates/wuhui/src/board.rs) |
+| 棋局发生过什么，谁有权落子，成绩怎么算 | [棋谱](crates/wuhui/src/game/record.rs)、[裁判](crates/wuhui/src/game/referee.rs)、[系列赛](crates/wuhui/src/game/series.rs) |
+| 什么已经证明，一手最多能丢多少 | [证据](crates/wuhui/src/evidence.rs)、[复盘](crates/wuhui/src/audit.rs) |
+| 有限资源下如何判断，怎样找到一手棋 | [模型](crates/wuhui/src/model)、[搜索](crates/wuhui/src/search)、[引擎](crates/wuhui/src/engine.rs) |
+| 当前轮到谁，正看到哪里，试走如何保存 | [应用](crates/wuhui-app/src)、[设计语言](design/language.md) |
+| 怎样接到别的程序和设备上 | [命令行](crates/wuhui-cli)、[协议](crates/wuhui-protocol)、[浏览器绑定](crates/wuhui-wasm)、[训练绑定](crates/wuhui-py) |
+| 如何提出和检验下一版 | [训练](train/train.py)、[入选权重](weights/model.bin)、[冻结题与独立验算](bench) |
+
+## 训练
+
+用 `match --record` 收集带评估的对局，必要时给本机棋手设置探索率，如 `engine[depth=12,eps=0.1]`。特征、着法重放、权重读写和最终整数评估由 Rust 提供。训练端按首个有监督信号的局面分组，旋转和镜像归到同一组，再从验证集剔除与训练集重叠的局面。
 
 ```powershell
-# web (no target-cpu flag for wasm)
-wasm-pack build crates/verum-wasm --target web --out-dir ../../web/src/wasm-pkg --profile wasm-release
-cd web; npm ci; npm run build          # dist/ is the site: app, /download/, /protocol/
-# Android: kernel and Kotlin bindings, then Gradle (see android/README.md)
-.\android\kernel.ps1; cd android; .\gradlew.bat :app:assembleRelease
-# Windows: kernel and C# bindings, then publish and pack (see windows/README.md)
-.\windows\kernel.ps1; cd windows; dotnet publish -c Release -r win-x64 -o $pub; .\pack.ps1 -PublishDir $pub -OutputDir $out
+Set-Location train
+uv sync --locked
+$data = Get-ChildItem data -Filter *.games -File | Sort-Object Name | ForEach-Object FullName
+.\.venv\Scripts\python.exe train.py --data $data --out checkpoints\candidate.bin
 ```
 
-Training: self-play is a match of two exploring engine seats (`engine[...,eps=0.1]`) with
-`--record`, Multi-ProbCut samples come from `verum search --games X --calibrate N --out Y`, and
-`train/train.py` fits the next `weights/model.bin`. The current model was fitted with
+棋谱里的 `exact` 是原报标记。训练对这些位置直接拟合原报分数，对其他位置混合搜索估分和实战终局。`--reported-exact-weight` 调整前者的相对权重。验证报告里的 `reported_exact_mae_discs` 衡量与原报的偏差。要度量与完美着法的差距，需要独立求解或已核准的标签。
 
-```powershell
-cd train
-$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'   # uv sync builds the kernel bindings (crates/verum-py)
-uv sync
-.\.venv\Scripts\python.exe train.py --out ..\weights\model.bin --iters 150 --nnue-epochs 10 `
-  --mpc-csv data\mpc_v12.csv --data data\gen6a_d12_pv.games data\gen6b_d12_div.games `
-  data\gen7a_d12_pv.games data\gen7b_d12_div.games data\gen11a_d12_pv.games data\gen11b_d12_div.games `
-  data\gen12a_nnue_pv.games data\gen12b_nnue_div.games data\gen13a_nnue_pv.games data\gen13b_nnue_div.games
-```
+训练数据和中间权重留在本机。新权重旁的 `.bin.json` 记录输入摘要、划分、参数和验证结果。需要拟合概率剪枝时，用 `wuhui search --games <棋谱> --calibrate <深度> --out <文件>` 生成数据，训练时传入 `--mpc-csv`。候选必须另行验证，训练过程不会替换已发布的引擎。
 
-Measured results are in [docs/results.md](docs/results.md); refuted ideas and their evidence are
-in [docs/refuted.md](docs/refuted.md). Source is under the [AGPL-3.0](LICENSE).
+代码采用 [GNU AGPL v3](LICENSE)。

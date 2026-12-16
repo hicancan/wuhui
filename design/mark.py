@@ -112,25 +112,23 @@ def android(res):
         ("drawable/ic_launcher_background.xml", background),
         ("drawable/ic_launcher_foreground.xml", foreground),
         ("drawable/ic_launcher_monochrome.xml", monochrome),
-        ("mipmap-anydpi-v26/ic_launcher.xml", adaptive),
+        ("mipmap-anydpi/ic_launcher.xml", adaptive),
     ]:
         write(res / name, text)
 
 
 def write(path, text):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(text.replace("\n", "\r\n").encode())
+    path.write_bytes(text.encode())
 
 
 def main():
-    write(ROOT / "design/mark.svg", svg(512, TILE))
     write(ROOT / "web/public/favicon.svg", svg(512, TILE))
-    raster(32, TILE).save(ROOT / "web/public/favicon-32.png")
     # Apple masks the touch icon itself: full bleed.
     raster(180, {**TILE, "corner": 0.0}).save(ROOT / "web/public/apple-touch-icon.png")
     sizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
     images = [raster(s, TILE) for s in sizes]
-    images[-1].save(ROOT / "windows/Assets/Verum.ico", sizes=[(s, s) for s in sizes], append_images=images[:-1])
+    images[-1].save(ROOT / "windows/Assets/Wuhui.ico", sizes=[(s, s) for s in sizes], append_images=images[:-1])
     android(ROOT / "android/app/src/main/res")
 
 

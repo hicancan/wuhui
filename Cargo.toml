@@ -1,33 +1,33 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/verum",
-    "crates/verum-protocol",
-    "crates/verum-app",
-    "crates/verum-cli",
-    "crates/verum-wasm",
-    "crates/verum-py",
+    "crates/wuhui",
+    "crates/wuhui-protocol",
+    "crates/wuhui-app",
+    "crates/wuhui-cli",
+    "crates/wuhui-wasm",
+    "crates/wuhui-py",
 ]
 # The Python extension is built by maturin (`train/`); the plain build needs no Python.
 default-members = [
-    "crates/verum",
-    "crates/verum-protocol",
-    "crates/verum-app",
-    "crates/verum-cli",
-    "crates/verum-wasm",
+    "crates/wuhui",
+    "crates/wuhui-protocol",
+    "crates/wuhui-app",
+    "crates/wuhui-cli",
+    "crates/wuhui-wasm",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "2.0.0"
 edition = "2024"
 license = "AGPL-3.0"
 authors = ["hicancan"]
-repository = "https://github.com/hicancan/verum-reversi"
+repository = "https://github.com/hicancan/wuhui"
 
 [workspace.dependencies]
-verum = { path = "crates/verum" }
-verum-protocol = { path = "crates/verum-protocol" }
-verum-app = { path = "crates/verum-app" }
+wuhui = { path = "crates/wuhui" }
+wuhui-protocol = { path = "crates/wuhui-protocol" }
+wuhui-app = { path = "crates/wuhui-app" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.8"
@@ -37,7 +37,6 @@ tokio = { version = "1.44", features = ["rt-multi-thread", "macros", "net", "syn
 tokio-tungstenite = "0.26"
 futures-util = "0.3"
 wasm-bindgen = "0.2.130"
-js-sys = "0.3"
 pyo3 = { version = "0.30", features = ["abi3-py312"] }
 numpy = "0.30"
 

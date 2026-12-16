@@ -1,0 +1,11 @@
+[bindings.kotlin]
+package_name = "top.hicancan.wuhui"
+generate_immutable_records = true
+# The JNA cleaner, at the Android client's API 26 floor.
+android = true
+android_cleaner = false
+disable_java_cleaner = true
+
+[bindings.csharp]
+namespace = "Wuhui.Kernel"
+cdylib_name = "wuhui_app"

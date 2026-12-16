@@ -1,9 +1,9 @@
 -keep class com.sun.jna.** { *; }
 -keep interface com.sun.jna.** { *; }
--keep class top.hicancan.verum.Uniffi* { *; }
--keep interface top.hicancan.verum.Uniffi* { *; }
--keep class top.hicancan.verum.** extends com.sun.jna.Structure { *; }
--keep interface top.hicancan.verum.** extends com.sun.jna.Callback { *; }
+-keep class top.hicancan.wuhui.Uniffi* { *; }
+-keep interface top.hicancan.wuhui.Uniffi* { *; }
+-keep class top.hicancan.wuhui.** extends com.sun.jna.Structure { *; }
+-keep interface top.hicancan.wuhui.** extends com.sun.jna.Callback { *; }
 
 # Desktop-only signatures on the cross-platform JNA class.
 -dontwarn java.awt.Component

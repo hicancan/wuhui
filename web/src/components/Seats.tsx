@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState } from 'react';
-import { Icon, t, name, type Prefs } from '../ui';
-import { ping } from '../ws/remoteSeat';
-import type { Seat, Side, Level } from '../types';
+import './Seats.css';
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { Icon, t, name, product, type Prefs } from '../ui';
+import type { Seat, Level } from '../types';
 export function SeatPicker({
-  side,
+  label,
+  second,
   seat,
   urls,
+  probe,
   save,
   close,
   choose,
 }: {
-  side: Side;
+  label: string | null;
+  second: boolean;
   seat: Seat;
   urls: string[];
+  probe: (url: string, signal: AbortSignal) => Promise<boolean>;
   save: (url: string) => void;
   close: () => void;
   choose: (s: Seat) => void;
@@ -28,7 +32,12 @@ export function SeatPicker({
       ac.current?.abort();
     };
   }, []);
+  const cancel = () => {
+    ac.current?.abort();
+    setStatus('');
+  };
   const select = (s: Seat) => {
+    cancel();
     choose(s);
     close();
   };
@@ -38,8 +47,12 @@ export function SeatPicker({
     ac.current = c;
     setStatus('seat.remote.connecting');
     try {
-      await ping(value, c.signal);
+      const ok = await probe(value, c.signal);
       if (c.signal.aborted) return;
+      if (!ok) {
+        setStatus('seat.remote.incompatible');
+        return;
+      }
       save(value);
       select({ kind: 'remote', url: value });
     } catch {
@@ -54,44 +67,68 @@ export function SeatPicker({
       onClick={(e) => {
         if (e.target === dlg.current) {
           const b = dlg.current!.getBoundingClientRect();
-          if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom)
-            close();
+          if (e.clientX < b.left || e.clientX > b.right || e.clientY < b.top || e.clientY > b.bottom) close();
         }
       }}
     >
       <div className="picker-head">
-        <h2>{t('seat.title')}</h2>
-        <span>{t('seat.plays_' + side)}</span>
+        <h2>{t(label ? 'seat.title' : 'seat.remote.add')}</h2>
+        {label && <span>{label}</span>}
       </div>
-      <div className="seg">
-        {(['human', 'verum', 'remote'] as const).map((k) => (
-          <button key={k} aria-checked={kind === k} role="radio" onClick={() => setKind(k)}>
-            <Icon n={k === 'verum' ? 'engine' : k} />
-            {t(k === 'human' ? 'seat.you' : k === 'verum' ? 'app.latin' : 'seat.remote')}
-          </button>
-        ))}
-      </div>
-      {kind === 'verum' ? (
+      {label && (
+        <div className="seg" role="radiogroup" aria-label={label}>
+          {(['human', 'wuhui', 'remote'] as const).map((k) => (
+            <button
+              key={k}
+              aria-checked={kind === k}
+              role="radio"
+              onClick={() => {
+                cancel();
+                setKind(k);
+              }}
+            >
+              <Icon n={k === 'wuhui' ? 'engine' : k} />
+              {k === 'wuhui'
+                ? product.latin
+                : t(k === 'human' ? (second ? 'seat.opponent' : 'seat.you') : 'seat.remote')}
+            </button>
+          ))}
+        </div>
+      )}
+      {kind === 'wuhui' ? (
         <div className="opts">
           {(['novice', 'casual', 'club', 'expert', 'master'] as Level[]).map((l) => (
-            <button className="opt" key={l} onClick={() => select({ kind: 'verum', level: l })}>
+            <button
+              className="opt"
+              aria-pressed={seat.kind === 'wuhui' && seat.level === l}
+              key={l}
+              onClick={() => select({ kind: 'wuhui', level: l })}
+            >
               <div>
                 <b>{t('level.' + l)}</b>
                 <span>{t('level.' + l + '.note')}</span>
               </div>
-              {seat.kind === 'verum' && seat.level === l ? '✓' : ''}
             </button>
           ))}
         </div>
       ) : kind === 'human' ? (
-        <button className="opt" onClick={() => select({ kind: 'human' })}>
-          <b>{name({ kind: 'human' }, side)}</b>
+        <button
+          className="opt"
+          aria-pressed={seat.kind === 'human'}
+          onClick={() => select({ kind: 'human' })}
+        >
+          <b>{name({ kind: 'human' }, second)}</b>
         </button>
       ) : (
         <>
           <div className="opts">
             {urls.map((u) => (
-              <button key={u} className="opt" onClick={() => connect(u)}>
+              <button
+                key={u}
+                className="opt"
+                aria-pressed={seat.kind === 'remote' && seat.url === u}
+                onClick={() => connect(u)}
+              >
                 {u}
               </button>
             ))}
@@ -108,7 +145,10 @@ export function SeatPicker({
               aria-label={t('seat.remote')}
               placeholder={t('seat.remote.placeholder')}
               value={url}
-              onChange={(e) => setUrl(e.target.value)}
+              onChange={(e) => {
+                cancel();
+                setUrl(e.target.value);
+              }}
             />
             <button className="btn" disabled={!url.trim()}>
               {t('action.done')}
@@ -125,6 +165,12 @@ export function SeatPicker({
     </dialog>
   );
 }
+
+function watchOffline(update: () => void) {
+  navigator.serviceWorker?.addEventListener('controllerchange', update);
+  return () => navigator.serviceWorker?.removeEventListener('controllerchange', update);
+}
+
 export function Settings({
   prefs,
   change,
@@ -134,6 +180,7 @@ export function Settings({
   change: (p: Partial<Prefs>) => void;
   add: () => void;
 }) {
+  const offline = useSyncExternalStore(watchOffline, () => !!navigator.serviceWorker?.controller);
   const group = (title: string, content: React.ReactNode) => (
     <section className="group">
       <h2>{t(title)}</h2>
@@ -148,8 +195,7 @@ export function Settings({
       {group(
         'settings.appearance',
         <div className="row">
-          <b>{t('settings.appearance')}</b>
-          <div className="seg">
+          <div className="seg" role="radiogroup" aria-label={t('settings.appearance')}>
             {['system', 'light', 'dark'].map((v) => (
               <button
                 key={v}
@@ -216,9 +262,13 @@ export function Settings({
             <b>{t('app.tagline')}</b>
             <span>{t('settings.version', { version: product.version })}</span>
           </div>
+          <div className="row">
+            <b>{t('settings.offline')}</b>
+            <span role="status">{t(offline ? 'settings.ready' : 'settings.not_ready')}</span>
+          </div>
           {[
-            ['settings.license', 'https://www.gnu.org/licenses/agpl-3.0.html'],
-            ['settings.integration', new URL('/protocol/', product.origin).href],
+            ['settings.license', '/license.txt'],
+            ['settings.integration', '/protocol/'],
             ['settings.other_clients', '/download/'],
           ].map(([label, url]) => (
             <a className="row" key={label} href={url}>
@@ -231,4 +281,3 @@ export function Settings({
     </main>
   );
 }
-import { product } from '../ui';

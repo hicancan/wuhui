@@ -554,9 +554,8 @@ wheels = [
 ]
 
 [[package]]
-name = "verum"
-version = "0.1.0"
-source = { directory = "../crates/verum-py" }
+name = "wuhui"
+source = { directory = "../crates/wuhui-py" }
 dependencies = [
     { name = "numpy" },
 ]
@@ -565,18 +564,18 @@ dependencies = [
 requires-dist = [{ name = "numpy", specifier = ">=2.0" }]
 
 [[package]]
-name = "verum-train"
-version = "0.1.0"
+name = "wuhui-train"
+version = "2.0.0"
 source = { virtual = "." }
 dependencies = [
     { name = "numpy" },
     { name = "torch" },
-    { name = "verum" },
+    { name = "wuhui" },
 ]
 
 [package.metadata]
 requires-dist = [
     { name = "numpy", specifier = ">=2.0" },
     { name = "torch", specifier = ">=2.7", index = "https://download.pytorch.org/whl/cu130" },
-    { name = "verum", directory = "../crates/verum-py" },
+    { name = "wuhui", directory = "../crates/wuhui-py" },
 ]

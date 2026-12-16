@@ -1,24 +1,23 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Table } from './table';
+import { Study } from './study';
 import { Nav, t, usePrefs, type Page, type Prefs } from './ui';
 import { Play } from './components/Play';
 import { Review } from './components/Review';
 import { SeriesPage } from './components/Series';
 import { Settings, SeatPicker } from './components/Seats';
 import type { Seat, Side } from './types';
+type Picker = { kind: 'play'; side: Side } | { kind: 'series'; player: 0 | 1 } | { kind: 'settings' };
 const play = new Table(),
-  series = new Table();
+  series = new Table(true),
+  study = new Study(play);
 const pages = ['play', 'series', 'review', 'settings'];
 const locationPage = (): Page =>
   pages.includes(location.hash.slice(1)) ? (location.hash.slice(1) as Page) : 'play';
 export function App() {
   const [page, setPage] = useState<Page>(locationPage),
     [prefs, setPrefs] = usePrefs(),
-    [sheet, show] = useState<{ kind: 'play' | 'series' | 'settings'; side: Side } | null>(null),
-    [players, setPlayers] = useState<[Seat, Seat]>([
-      { kind: 'verum', level: 'casual' },
-      { kind: 'verum', level: 'novice' },
-    ]);
+    [sheet, show] = useState<Picker | null>(null);
   const a = useSyncExternalStore(play.subscribe, play.read),
     b = useSyncExternalStore(series.subscribe, series.read);
   const audio = useRef<AudioContext | null>(null);
@@ -27,15 +26,20 @@ export function App() {
     const go = () => {
       const next = locationPage();
       show(null);
-      if (next === 'review' && !play.read().paused) play.pause();
       setPage(next);
       window.scrollTo(0, 0);
     };
     addEventListener('hashchange', go);
-    document.title = t('app.name') + ' ' + t('app.latin');
     return () => removeEventListener('hashchange', go);
   }, []);
 
+  useEffect(() => {
+    play.show(page === 'play');
+    if (page === 'review') void study.enter();
+    return () => {
+      if (page === 'review') study.leave();
+    };
+  }, [page]);
   useEffect(() => {
     if (!prefs.sound) return;
     const start = () => {
@@ -48,10 +52,10 @@ export function App() {
   useEffect(() => {
     const s = page === 'series' ? b : a,
       v = s.view,
-      n = v?.game.plies.length ?? 0,
-      stamp = v?.game.positions[0].position ?? '';
+      n = v?.plies.length ?? 0,
+      stamp = v?.positions[0].position ?? '';
     if (page !== 'review' && v && stamp === previous.current.game && n > previous.current.n) {
-      if (prefs.haptics && navigator.vibrate) navigator.vibrate(v.game.result ? 32 : 10);
+      if (prefs.haptics && navigator.vibrate) navigator.vibrate(v.result ? 32 : 10);
       const ac = audio.current;
       if (prefs.sound && ac?.state === 'running') {
         const o = ac.createOscillator(),
@@ -67,10 +71,9 @@ export function App() {
       }
     }
     previous.current = { n, game: stamp };
-  }, [a.view?.game.plies.length, b.view?.game.plies.length, page, prefs.sound, prefs.haptics]);
+  }, [a.view?.plies.length, b.view?.plies.length, page, prefs.sound, prefs.haptics]);
   const go = (p: Page) => {
-    if (p === 'review') play.pause();
-    if (p === 'play' && page === 'review') play.resume();
+    show(null);
     location.hash = p;
     setPage(p);
     window.scrollTo(0, 0);
@@ -80,17 +83,22 @@ export function App() {
   const current = page === 'series' ? b : a;
   const picked =
     sheet?.kind === 'play'
-      ? a.view?.game[sheet.side]
+      ? a.view?.[sheet.side]
       : sheet?.kind === 'series'
-        ? players[sheet.side === 'black' ? 0 : 1]
+        ? b.setup?.plan[sheet.player ? 'b' : 'a']
         : ({ kind: 'remote', url: '' } as Seat);
   const choose = (s: Seat) => {
     if (sheet?.kind === 'play') void play.seats(sheet.side, s);
-    else if (sheet?.kind === 'series') setPlayers((v) => (sheet.side === 'black' ? [s, v[1]] : [v[0], s]));
+    else if (sheet?.kind === 'series') series.configure(sheet.player ? { b: s } : { a: s });
   };
   return (
     <>
       <Nav page={page} jump={go} />
+      {current.storageError && (
+        <div className="issue" role="alert">
+          {t('storage.failed')}
+        </div>
+      )}
       {current.error && (
         <div className="issue" role="alert">
           {t(current.error)}{' '}
@@ -105,25 +113,24 @@ export function App() {
         </div>
       )}
       {page === 'settings' ? (
-        <Settings prefs={prefs} change={change} add={() => show({ kind: 'settings', side: 'black' })} />
+        <Settings prefs={prefs} change={change} add={() => show({ kind: 'settings' })} />
       ) : page === 'series' ? (
         <SeriesPage
           s={b}
           table={series}
           prefs={prefs}
-          players={players}
-          choose={(i) => show({ kind: 'series', side: i ? 'white' : 'black' })}
+          review={async (index) => {
+            if (await study.series(series, index)) go('review');
+          }}
+          choose={(player) => show({ kind: 'series', player })}
         />
       ) : a.view ? (
         page === 'review' ? (
           <Review
-            view={a.view}
-            table={play}
+            study={study}
             prefs={prefs}
-            branch={(i) => {
-              location.hash = 'play';
-              setPage('play');
-              void play.branch(i);
+            practice={async () => {
+              if (await play.practice()) go('play');
             }}
           />
         ) : (
@@ -131,7 +138,11 @@ export function App() {
             table={play}
             s={a}
             prefs={prefs}
-            review={() => go('review')}
+            review={(at) => {
+              play.show(false);
+              void study.current(at);
+              go('review');
+            }}
             choose={(side) => show({ kind: 'play', side })}
           />
         )
@@ -142,7 +153,19 @@ export function App() {
       )}
       {sheet && picked && (
         <SeatPicker
-          side={sheet.side}
+          label={
+            sheet.kind === 'play'
+              ? t('seat.plays_' + sheet.side)
+              : sheet.kind === 'series'
+                ? t(sheet.player ? 'series.second' : 'series.first')
+                : null
+          }
+          second={
+            sheet.kind === 'play'
+              ? sheet.side === 'white' && a.view?.black.kind === 'human'
+              : sheet.kind === 'series' && sheet.player === 1 && b.setup?.plan.a.kind === 'human'
+          }
+          probe={(url, signal) => play.probe(url, signal)}
           seat={picked}
           urls={prefs.urls}
           save={save}

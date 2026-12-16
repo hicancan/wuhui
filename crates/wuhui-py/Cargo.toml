@@ -1,0 +1,20 @@
+[package]
+name = "wuhui-py"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Game records, features and weight evaluation for training Wuhui"
+
+[lib]
+name = "wuhui_py"
+crate-type = ["cdylib"]
+# The extension runs only inside Python; its checks live in `train/`.
+test = false
+doctest = false
+
+[dependencies]
+wuhui = { workspace = true }
+pyo3 = { workspace = true }
+numpy = { workspace = true }

@@ -7,6 +7,7 @@ rules, legality, forced passes, and every legal defensive reply until all oppone
 from __future__ import annotations
 
 import functools
+import re
 import sys
 
 if not __debug__:
@@ -67,6 +68,9 @@ def main() -> None:
             line = line.strip()
             if not line:
                 continue
+            assert re.fullmatch(
+                r"[0-9a-f]{16} [0-9a-f]{16} [XO] (?:[0-9]|[1-5][0-9]|6[0-3])", line
+            ), "invalid certificate row"
             bx, wx, turn, mv = line.split()
             key = (mask_to_board(int(bx, 16), int(wx, 16)), turn)
             assert key not in choices, "duplicate state row in certificate"

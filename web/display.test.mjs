@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { discText, lossesBySide } from './src/display.ts';
+import { discText, candidate } from './src/display.ts';
 
 test('whole-disc display preserves the estimate and sign, with no negative zero', () => {
   assert.deepEqual(
@@ -16,20 +16,24 @@ test('whole-disc display preserves the estimate and sign, with no negative zero'
   );
 });
 
-test('totals retain cents and use reported mover, including someone moving again after a pass', () => {
-  const totals = lossesBySide([
-    { ply: 7, side: 'black', regret: 49, exact: false },
-    { ply: 9, side: 'black', regret: 49, exact: true },
-    { ply: 10, side: 'white', regret: 150, exact: true },
-    { ply: 11, side: 'black', regret: 0, exact: true },
-  ]);
-  assert.deepEqual(totals.black, { cents: 98, count: 2, estimated: true });
-  assert.deepEqual(totals.white, { cents: 150, count: 1, estimated: false });
-  assert.equal(discText(totals.black.cents / 100, totals.black.estimated), '≈1');
-  assert.equal(discText(totals.white.cents / 100, totals.white.estimated), '2');
+test('missing predictions retain both sides of a proof without entering the heat scale', () => {
+  assert.deepEqual(
+    [
+      [null, -6400, 400],
+      [null, -200, 6400],
+      [null, -600, 400],
+      [0, 0, 0],
+      [25, -6400, 6400],
+      [400, 200, 600],
+    ].map(([score, lower, upper]) => candidate({ score, interval: { lower, upper } })),
+    ['≤+4', '≥−2', '−6…4', '0', '≈0', '≈+4'],
+  );
 });
 
 test('measured series means have no search uncertainty marker', () => {
-  assert.deepEqual([2.5, -2.5].map(n => discText(n)), ['3', '−3']);
+  assert.deepEqual(
+    [2.5, -2.5].map((n) => discText(n)),
+    ['3', '−3'],
+  );
   assert.equal(discText(-2.5, true), '≈−3');
 });

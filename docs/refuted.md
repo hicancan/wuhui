@@ -1,78 +1,104 @@
-# Refuted
+# 否决记录
 
-Ideas that were built, measured and rejected, with the evidence. Read this before proposing one of
-them again; a new attempt needs a reason the old evidence does not apply. Commits are reachable
-from tag `archive/research-20261210`.
+## 有限预算下的判断
 
-## Model
+### 已确定最优分，便给每一手都贴上搜索返回的分
 
-- **Color-swap antisymmetry on top of D4** (tie the weights of a pattern and its color-swapped
-  twin): −39 Elo. The side to move has a tempo that breaks the symmetry; plain D4 is better.
-- **Flat L2 prior shrinking every weight to 0**: −52 Elo against the hierarchical prior that shrinks
-  each stage toward a shared mean, with a Laplacian across same-parity stages.
-- **Global scalar features** (frontier, quadrant and corner counts) through a small MLP: MAE
-  −0.007, close-game MAE +0.015. The 50 patterns plus the mobility table already span them.
-- **Two-layer head (V4)**. A CReLU skip version lost 17.4 Elo and 0.74 discs per game to the
-  one-layer SCReLU residual. An SCReLU skip plus a 64→16→1 `vpmaddubsw` layer reached parity
-  (93–20–87, −0.06 discs) but stayed slower and worse on exact and close positions
-  (MAE 4.851 vs 4.677, 2.583 vs 2.548). Joint AdamW fine-tuning of linear and residual weights
-  relaxed the prior on rare pattern entries (exact MAE 4.995 vs 4.794).
-- **Close-game reweighting** (upweight |y| ≤ 12 in the loss): close-game MAE −0.20 but global
-  MAE +0.18, biased toward 0 on sacrifices; −10.4 ± 46.0 Elo over 200 games.
-- **Adding depth-8 labels** (1.8 M positions) to depth-12+ data: worse on all six unseen metrics
-  (exact MAE 5.046 vs 4.919).
-- **Stage- and direction-specific lazy evaluation margins** instead of a fixed 5.5 discs: cut
-  wrong-side skips on a fixed tree from 0.238% to 0.041%, but 120 paired public XOT games at
-  15 s gave 41–41–38, −0.033 discs per game. The fixed margin stays.
+[第 58 手](../bench/chance.games)轮白方。只找最优着时，8 个节点已经证明 H4 为 +4，H5 的上界也恰为 +4。把 H5 写成另一个 +4，复盘会判实战没有损失。要求逐着精算后，15 个节点给出 H5 为 −6，白方丢了 10 子。剪枝只支持不等式。只有区间闭合，才能把端点当成已确定的值。
 
-## Search
+更大的反例出在对 Egaroucid 的首轮第 19 局。第 45 手黑下 B2，能赢 30 子。求最优着用了 17,170 个节点，A2 留下的区间是 [−64, +30]。要求逐着解完，用了 168,223 个节点，A2 实际输 42 子。若把上界当点值，坏棋就被抬高了 72 子。在同一批 120 局的 24 空以内，类似的「上界等于最优值」有 11,334 次，10,659 次严格较差。
 
-- **Storing Multi-ProbCut results in the table, or heuristic table cutoffs at PV nodes**:
-  reported depth rose by 8 plies while the PV degraded; −0.90 discs per game.
-- **Late-move reduction by 2 plies in the midgame**: 96–17–87 over 200 games but −0.24 discs per
-  game from tactical misses.
-- **Unconditional 8-ply jump to the exact horizon** (`mid_end = h - 8`) with selectivity t = 1.10:
-  one-thread searches at 23–31 empties stalled on terminals they could not reach. Gating the jump
-  (h ≤ 22 at one thread, h ≤ 26 at twelve) with t = 1.20 gained 203 Elo against Egaroucid.
-- **Lazy SMP**: 9× the nodes on exact endgames. Replaced by cooperative YBWC (10.2× speedup on
-  12 cores at 20 empties).
-- **Deferred interior PV split at four threads** (`cf1e76d`): −6.62% nodes at depth 10, +0.28% at
-  depth 12; paired control games did not favor it.
-- **Shallow-search fallback as a move choice**: rescued one lost game against Egaroucid
-  (−16 → +2 at move 36), but on 192 independent positions it saved none and turned 2 wins into
-  losses.
+```text
+--XXXXX---XXXX--OOOOOOXXOOOXXOXXOOOXXXXXO-OOXXXX--O-OX-X--OOOO-- X
+```
 
-## Exact search
+### 把各自的估分排个序，直接下数字最高的一手
 
-- **Second table move in 10–11-empty narrow windows** (`40070a5`): identical scores and nodes on
-  three full-window positions; on a narrow window it skipped the fast path (2 → 4 nodes).
-- **Cold-table ordering variant** (`3845c85`): 56 pairs on #53/#54 subtrees gave no new proof; of
-  the 7 pairs both finished, 1 used fewer nodes, 1 equal, 5 more.
-- **Learned end-ordering model (EO16)**: 12 positions went from 5.668 M to 5.662 M nodes
-  (−0.106%), 4 better, 4 equal, 4 worse. Deleted with its weights tail.
-- **Ordering by whether the opponent can take a corner**: 0 of 6 new solves.
-- **Micro-solver handoff at 10 empties** instead of 12: 14.5–17.8% slower at 18 and 20 empties.
-- **Handing each child its legal moves** from the 7–12-empty solver's ordering pass (the opponent's
-  moves are computed there anyway): node-identical, but FFO #40–#53 went from 131.8 s to 134.6 s
-  (A-B-B-A, one thread), slower on 6 of 14 positions and on every position above 3 s. The queue
-  entry grows from 24 to 32 bytes, which costs more than the saved generation.
+对 1,563 个至多 14 空的真实选择，逐个求完所有候选作参照。每题 512 节点并开启 `--all-moves` 时，有 7 次出现高于主搜索估分的候选。改下估分最高的一手，4 次更差、2 次相同、1 次更好。各自推演的手数可能不同。只能让已经证明的不等式淘汰被推翻的建议。
 
-## Architecture
+### 把所有较高的候选估分压到局面估分以下
 
-- **A game-agnostic search kernel** (`gamecore`, Tic-Tac-Toe and Connect-3 as test games). The
-  generic evaluator needed 12 Othello-shaped hooks, the exact horizon assumed every move fills a
-  square, and side-to-move branches existed for games other than Othello and never ran. The
-  Othello-only search visits the same nodes with less code.
-- **ResNet policy/value network with PUCT MCTS**: removed in the 2026-12-10 refactor. It had not
-  been the playing engine since the pattern model; no head-to-head numbers were kept, so this
-  entry records the removal, not a measured refutation.
+同一批题，每题 32 节点并开启 `--all-moves`。把建议手的分数改成局面估分，再把其他估分截到该值以下，候选估分的绝对误差之和增加 70 子。数学上的 $V^*=\max Q^*$ 不推出几次独立、受限的预测都满足这个等式。保留原始观察和各自的推演手数，要求证明相容。
 
-## Clients
+### 只认最后一轮完整搜索
 
-- **Caching the Android board as bitmaps, or deferring the off-screen move list**, to remove the
-  dropped frame at each flip. Same run on the x86_64 emulator (human vs human, suggestions off,
-  3 x 24 moves): 2.86% janky frames at baseline, 2.83% with the search on a background-priority
-  thread, 2.87% with settled discs and board rasterized, 2.75% with the move list composed
-  lazily. Perfetto shows one missed deadline per move, spent in the render thread's buffer
-  swap and queue; no Compose composition, measure or draw phase exceeds 16 ms, and the emulator
-  reports no GPU stages. Only the background-priority search shipped (1.0.1).
+在一组来自早期自我对弈的 14 空局面上，中断时一律丢掉本轮进展，真实失分合计由 140 子增至 158 子。以下棋图限 256 节点，保留本轮信息能选到 F4（终值 −20），退回完整的两手搜索则选 E2（终值 −36）。
+
+```text
+-OOOO---X-OX-X--XOOOX---XOOXO--XXOXOOOXOXOOXOXXO-OOOOOOOOOOOOOOO X
+```
+
+### 把上一题的排序历史留给下一题
+
+`3a0880e` 清空了置换表，排序统计仍在。`bench/mid.obf` 第 18 题单独搜 20 手是 C6、−25，按文件顺序搜成了 D6、−26。两个分数都是估计。拿这种结果作独立题的基准，同一个反例换个行号就可能消失。题间清空工作记忆，同一盘棋的延续仍可使用本方已有的搜索。
+
+### 按对手下一手可走的位置数给残局排序
+
+[六空题](../bench/order.obf)来自 96 个不同局面，每题再转 180°。独立实验用单线程、无置换表的 α–β 搜索，与按 A1 至 H8 访问相比，先试对手合法点少的走法，总节点从 44,312 降至 27,772。逐项却有 10 次变多。42 次节点更少而生成合法着的次数更多，58 次节点更少而实际构造后继的次数更多。第 155 题从 157 增至 199，旋转后的第 156 题却从 303 降至 152。两者得到的最优值相同。这个实验足以否定无条件替换，不能据此估计正式引擎的用时。
+
+### 把棋手声称的精确当成终局答案
+
+早期自我对弈的 `gen0` 第 2,780 局第 44 手，原报 G6 最佳、局面 −32 子。独立重解确认 G6 最佳，局面却是 −40 子。估值错了 8 子，实战这一手没丢子。同一盘相邻两次声称精确时，从落子方看，走后局面的值不能超过走前的最优值。4,342,361 对相邻记录中有 113 对连这个条件都不满足。条件成立也不能反推两个分数都正确。全量复核找出 414 个错标。实战记录保留棋手原报，训练副本按独立求解结果更正，详见[标签复核](results.md#训练标签)。
+
+### 用尾部若干盘当验证集
+
+按盘截开防止一盘棋跨集，却挡不住同一局面从另一盘或旋转后的开局进入训练。实测按末尾位置数截取并对齐到整盘，15,249 盘验证棋中有 6,560 盘的首个有标签局面在训练侧也当过起点。按首个有标签局面的对称类分组，随后在全盘剔除相同局面。重复分布与未见局面的误差分开解释。
+
+### 把逐手失分的下界相加，当作能证明的全部
+
+下面轮到黑方。实战接着走 G8、H4、H5、E7。在 4 MiB 置换表、每手 8,800 节点下，两次白方选择单独算都可能没丢子，逐手估计相加为 2 子。但白下 H4 前至少能赢 24 子，走完 E7 只赢 14 子。黑方夹在中间的 H5 不可能让白方的真值下降。故白在这段至少丢了 10 子。总估计须服从这个约束。只看其中一手，另一手未查时，仍不能把这 10 子记到已查的一手上。穷举确认 H4 实际丢 14 子，E7 没丢子。[整段合算的推导](results.md#为什么知道总数却不知道错在哪手)和[四手回归](../crates/wuhui/src/audit.rs)都保留了这个区别。
+
+```text
+-OOOOOOOX-OOOOOOXXXXXOOXXOXXOOX-XOXXOOX-XXOXXOX-X-OO-OX---O----X X
+```
+
+### 用平均净胜子推断自己下得完美
+
+同一开局换色后，一组的净胜子只确定双方总失分之差。两组净胜子之和为零，双方可能都丢过子。按组保留差值的正负部分，再累加到各自名下。任何一局靠裁决结束，整组只有积分，不能把其余一局当作已经消除了开局优势。
+
+### 把同一开局对不同对手的成绩分别解释
+
+首轮 XOT 第 22 组，无悔对 Edax 执黑 −2、执白 +6，对 Egaroucid 执黑 +6、执白 −2。两场各净胜 4 子。单看一场，无悔零失分仍有可能。可是对 Edax 执黑一局若零失分，开局对黑方就至多值 −2 子。对 Egaroucid 执白一局若也零失分，开局对黑方就至少值 +2 子。两者不能同时成立。这四盘里无悔至少丢了 4 子，无法单凭成绩把它归到某一场。
+
+[合用开局真值](results.md#一个开局只有一个真值)还能简化计算。首轮以黑方视角把 6,301 次着法连接起来，相同局面合并，强制着两端取等值。把每个偶数阈值以上的局面看成一组，行棋约束给出组间的切割方向。约束逆向边和强制着边不能切，其余正向边按所查棋手实走的次数计费。固定终局和已知残局，逐阈值算最小割，再乘两子相加。算出的无悔下界与只在各开局内排序相同。中途相遇在这批棋里没有带来更紧的结论，因而没有把图算法放进日常对局。
+
+## 早期实验
+
+以下数字来自当时的版本和样本，留作复现实验的线索。相关历史见 `archive/research-20261210`。
+
+### 估值
+
+- **在八种几何对称之外强制换色反对称**。把图案与交换双方棋子后的图案绑定成相反权重，掉了 39 Elo。谁先行也会影响局面价值。
+- **把每个权重单独拉向零**。与按阶段共享均值、同奇偶阶段之间加拉普拉斯约束的分层先验相比，掉了 52 Elo。
+- **另加全局特征**。把前沿子、四个象限和角的计数送进小型感知机，整体平均绝对误差减少 0.007 子，接近和棋时反而增加 0.015 子。已有 50 个图案实例和行动力表，额外特征没有带来一致收益。
+- **两层输出头**。V4 的 CReLU 跳连版比单层 SCReLU 残差低 17.4 Elo，平均每盘少 0.74 子。改成 SCReLU 跳连加 `64→16→1` 的 `vpmaddubsw` 层后，战绩 93 胜 20 和 87 负，平均 −0.06 子，用时更长。已解局面误差 4.851 对 4.677 子，接近和棋时 2.583 对 2.548 子。用 AdamW 联合微调线性表和残差会削弱稀有图案的先验约束，已解局面误差 4.995 对 4.794 子。
+- **提高接近和棋的样本权重**。对目标绝对值不超过 12 子的样本加权，这部分误差减少 0.20 子，整体增加 0.18 子，牺牲型局面的估值偏向零。200 盘为 −10.4 ± 46.0 Elo。
+- **掺入 180 万个深度 8 的标签**。相对只用深度 12 及以上的样本，六项未见局面指标都变差。已解局面误差 5.046 对 4.919 子。
+- **按阶段和方向设置跳过完整估值的阈值**。相对固定 5.5 子，固定树上的错误跳过率从 0.238% 降至 0.041%。公开 XOT 换色 120 盘，每方 15 秒，41 胜 41 和 38 负，平均 −0.033 子，保留固定值。
+
+### 搜索
+
+- **把 Multi-ProbCut 的结果存入置换表，或在主变化节点按启发式表项截断**。报告深度增加 8 手，主变化质量下降，平均每盘少 0.90 子。
+- **中盘对排序靠后的着法减两层**。200 盘为 96 胜 17 和 87 负，漏算战术导致平均 −0.24 子。
+- **一律提前 8 层跳到终局深度**。选择系数 1.10 时，单线程在 23 到 31 空的局面难以完成这一轮。限制为单线程至多 22 空、十二线程至多 26 空，并调至 1.20 后，当时对 Egaroucid 的结果改善了 203 Elo。
+- **Lazy SMP**。残局精算的节点数扩大到 9 倍。改用协作式 YBWC，20 空时在 12 核上加速 10.2 倍。
+- **四线程推迟主变化内部的分工**（`cf1e76d`）。深度 10 节点减少 6.62%，深度 12 反增 0.28%，换色对照也没有优势。
+- **在最后改信浅搜的选着**。对 Egaroucid 的一局在第 36 手由 −16 变成 +2。另测 192 个独立局面，没有救回一局，反把两局胜势下成了败势。
+
+### 精算
+
+- **10 到 11 空的窄窗口使用置换表第二着**（`40070a5`）。三道全窗口题的分数、节点均相同，窄窗口却绕过快速路径，从 2 个节点增至 4 个。
+- **空置换表时改排序**（`3845c85`）。从第 53、54 题子树取 56 组，没有新增证明。同限额都完成的 7 组中，1 组更少、1 组相等、5 组更多。
+- **学习残局排序**（EO16）。12 题的节点数从 566.8 万降至 566.2 万，降幅 0.106%，其中 4 题改善、4 题不变、4 题退步。模型和对应权重已移除。
+- **按对手能否取角排序**。六题没有新增解。
+- **把小残局专用递推的入口从 12 空推迟到 10 空**。在 18 空和 20 空时慢了 14.5% 到 17.8%。
+- **把排序时算过的合法着传给子节点**。7 到 12 空时队列项从 24 字节变成 32 字节。FFO 第 40 到 53 题节点完全相同，单线程 A–B–B–A 从 131.8 秒变成 134.6 秒，14 题有 6 题变慢，超过 3 秒的题全部变慢。
+
+### 架构
+
+- **通用棋类内核**。`gamecore` 还用井字棋和三子连线做测试。通用估值器却要提供 12 个黑白棋特有的接口，精算深度假设一手填一格，另有从不运行的行棋方分支。直接用黑白棋建模，搜索访问相同节点，代码更少。
+- **ResNet 策略价值网络与 PUCT 蒙特卡洛树搜索**。切换图案模型后已不再用于实战，2026 年 12 月 10 日重构时删除。没有留存直接对局数据，不能据此断言其棋力较差。
+
+### Android
+
+**把棋盘缓存为位图或推迟合成屏外着法列表**。在 x86_64 模拟器关闭提示，双人对局三次各 24 手。原掉帧率 2.86%，搜索改用后台优先级后 2.83%，已落定的棋子和棋盘栅格化后 2.87%，着法列表按需合成后 2.75%。Perfetto 中每手约有一帧超时，时间花在渲染线程的缓冲交换和排队。Compose 合成、测量、绘制各阶段均未超过 16 毫秒，模拟器没有报告 GPU 各阶段。1.0.1 只采用了搜索线程后台优先级。

@@ -1,85 +1,92 @@
-import { useState } from 'react';
-import { discText } from '../display';
+import './Series.css';
+import { useState, useEffect } from 'react';
+import { download } from '../library';
 import { Board } from './Board';
 import { name, t, Icon, type Prefs } from '../ui';
 import type { Seat, Side } from '../types';
 import type { State, Table } from '../table';
+function Clock({ deadline, side }: { deadline: number; side: Side }) {
+  const [time, setTime] = useState(() => performance.now());
+  useEffect(() => {
+    const timer = setInterval(() => setTime(performance.now()), 100);
+    return () => clearInterval(timer);
+  }, []);
+  return (
+    <span className="clock">
+      {t('play.over.clock', {
+        side: t('side.' + side),
+        seconds: Math.max(0, (deadline - time) / 1000).toFixed(1),
+      })}
+    </span>
+  );
+}
 export function SeriesPage({
   table,
   s,
   prefs,
-  players,
   choose,
+  review,
 }: {
   table: Table;
   s: State;
   prefs: Prefs;
-  players: [Seat, Seat];
-  choose: (i: number) => void;
+  choose: (player: 0 | 1) => void;
+  review: (i: number) => void;
 }) {
-  const [pairs, setPairs] = useState(1),
-    [seconds, setSeconds] = useState(2),
-    series = s.series,
-    v = s.view,
-    g = v?.game,
+  if (!s.setup)
+    return (
+      <main className="page" role="status">
+        {t('play.hint_pending')}
+      </main>
+    );
+  const { plan, openings, max_seconds } = s.setup;
+  const { pairs, seconds } = plan;
+  const series = s.series,
+    paired = series?.paired,
+    g = s.view,
     p = g?.positions.at(-1),
-    [a, b] = series ? [series.a, series.b] : players;
-  const contender = (seat: Seat, i: number) => (
-    <div className={'contender ' + (i ? 'r' : '')}>
+    { a, b } = series ?? plan;
+  const playerName = (first: boolean) => (first ? name(a) : name(b, a.kind === 'human'));
+  const contender = (seat: Seat, i: 0 | 1) => {
+    const role = t(i ? 'series.second' : 'series.first');
+    const player = playerName(i === 0);
+    return (
       <button
-        className="badge"
-        disabled={!!series}
+        className={'contender ' + (i ? 'r' : '')}
         onClick={() => choose(i)}
-        aria-label={t('seat.plays_' + (i ? 'white' : 'black'))}
+        aria-label={role + '，' + player}
       >
-        <Icon n={seat.kind === 'verum' ? 'engine' : seat.kind} />
+        <span className="badge">
+          <Icon n={seat.kind === 'wuhui' ? 'engine' : seat.kind} />
+        </span>
+        <span className="identity">
+          <b>{player}</b>
+          <span>{role}</span>
+          {seat.kind === 'remote' && <span className="url">{seat.url}</span>}
+        </span>
       </button>
-      <div>
-        <b>{name(seat, i ? 'white' : 'black')}</b>
-        <span>{seat.kind === 'remote' ? seat.url : t('seat.plays_' + (i ? 'white' : 'black'))}</span>
-      </div>
-    </div>
-  );
-  return (
-    <main className="page series">
-      <div className="page-head">
-        <div>
-          <h1>{t('series.title')}</h1>
-          <p>{t('series.setup')}</p>
-        </div>
-      </div>
-      <div className="versus">
-        {contender(a, 0)}
-        <div className="tally">
-          <div className="nums">
-            {(['win', 'draw', 'loss'] as const).map((k, i) => (
-              <div key={k}>
-                {series ? [series.wins, series.draws, series.losses][i] : 0}
-                <small>{t('series.' + k)}</small>
-              </div>
-            ))}
+    );
+  };
+
+  if (!series || !p)
+    return (
+      <main className="page series setup">
+        <div className="page-head">
+          <div>
+            <h1>{t('series.title')}</h1>
+            <p>{t('series.setup')}</p>
           </div>
-          {series?.disc_margin != null && (
-            <p>
-              {t('series.margin_per_game', {
-                discs: discText(series.disc_margin),
-              })}
-            </p>
-          )}
         </div>
-        {contender(b, 1)}
-      </div>
-      {series && series.current == null && (
-        <button className="btn" onClick={() => table.newGame()}>
-          {t('play.over.again')}
-        </button>
-      )}
-      {!series && (
+        <div className="versus">
+          {contender(a, 0)}
+          {contender(b, 1)}
+        </div>
         <form
           className="series-controls"
           onSubmit={(e) => {
             e.preventDefault();
-            void table.series(...players, pairs, seconds * 1000);
+            window.scrollTo(0, 0);
+            void table.series();
           }}
         >
           <label>
@@ -88,80 +95,130 @@ export function SeriesPage({
               aria-label={t('series.pairs')}
               required
               min="1"
-              max="50"
+              max={openings - plan.first}
               type="number"
-              value={pairs}
-              onChange={(e) => setPairs(+e.target.value)}
+              value={pairs || ''}
+              onChange={(e) => table.configure({ pairs: +e.target.value })}
             />
           </label>
           <span>{t('series.games', { n: pairs * 2 })}</span>
           <label>
             {t('series.per_move')}{' '}
-            <select value={seconds} onChange={(e) => setSeconds(+e.target.value)}>
-              {[1, 2, 5, 15, 30].map((n) => (
+            <select value={seconds} onChange={(e) => table.configure({ seconds: +e.target.value })}>
+              {Array.from({ length: max_seconds }, (_, i) => i + 1).map((n) => (
                 <option key={n} value={n}>
                   {t('unit.seconds', { n })}
                 </option>
               ))}
             </select>
           </label>
-          <button className="btn primary">{t('action.start')}</button>
+          <button className="btn primary" disabled={s.locked}>
+            {t('action.start')}
+          </button>
         </form>
-      )}
-      {series && p && g && (
-        <div className="series-body">
-          <section className="live">
-            <div className="live-head">
-              <b>{t('series.current')}</b>
-              <span>
-                {t('series.progress', {
-                  n: (series.current ?? series.games.length - 1) + 1,
-                  total: series.games.length,
-                })}
-              </span>
-            </div>
-            <Board
-              pos={p}
-              prefs={prefs}
-              onMove={
-                g[p.turn].kind === 'human' && series.current != null
-                  ? (i) => void table.human(i)
-                  : undefined
-              }
-            />
-            <div className="live-seats">
-              {(['black', 'white'] as Side[]).map((k) => (
-                <span key={k}>
-                  <i className={'mini-disc ' + k[0]} />
-                  {name(g[k], k)} <b>{p[k === 'black' ? 'black_count' : 'white_count']}</b>
-                </span>
-              ))}
-            </div>
-          </section>
-          <section>
-            <h2>{t('series.results')}</h2>
-            <ol className="pairs">
-              {series.games.map((x, i) => (
-                <li className={'pair ' + (series.current === i ? 'is-live' : '')} key={i}>
-                  <b>{i + 1}</b>
-                  <span className="open">{x.opening.toUpperCase()}</span>
-                  <span>{t('seat.plays_' + (x.a_black ? 'black' : 'white'))}</span>
-                  <span>
-                    {x.score
-                      ? t(
-                          'series.' +
-                            (x.score.points === 1 ? 'win' : x.score.points === 0 ? 'loss' : 'draw'),
-                        )
-                      : series.current === i
-                        ? t('series.current')
-                        : '—'}
-                  </span>
-                </li>
-              ))}
-            </ol>
-          </section>
+      </main>
+    );
+  const live = series.current != null;
+  const index = series.current ?? series.games.length - 1;
+  const firstBlack = series.games[index].a_black;
+  return (
+    <main className="page series series-body" aria-label={t('series.title')}>
+      <section className="live">
+        <div className="live-head">
+          <b>{t('series.progress', { n: index + 1, total: series.total })}</b>
+          {live && s.deadline != null && <Clock key={s.deadline} deadline={s.deadline} side={p.turn} />}
         </div>
-      )}
+        <div className="live-seats">
+          {(['black', 'white'] as Side[]).map((k) => (
+            <span key={k}>
+              <i className={'mini-disc ' + k[0]} />
+              {playerName((k === 'black') === firstBlack)}
+              <b>{p[k === 'black' ? 'black_count' : 'white_count']}</b>
+            </span>
+          ))}
+        </div>
+        <Board pos={p} prefs={prefs} onMove={s.canPlay && live ? (i) => void table.human(i) : undefined} />
+      </section>
+      <section className="ledger">
+        <h1>{t('seat.versus', { first: playerName(true), second: playerName(false) })}</h1>
+        <div className="tally">
+          <div className="nums">
+            {(['win', 'draw', 'loss'] as const).map((k, i) => (
+              <div key={k}>
+                {[series.wins, series.draws, series.losses][i]}
+                <small>{t('series.' + k)}</small>
+              </div>
+            ))}
+          </div>
+          <small>{t('series.perspective')}</small>
+          {paired && (
+            <>
+              <p>
+                {t('series.margin_per_game', { discs: Number(paired.margin.toFixed(2)) })}
+                {' · '}
+                {t('series.counted', { n: paired.count })}
+              </p>
+              {[paired.a_min, paired.b_min].map(
+                (n, i) =>
+                  n > 0 && (
+                    <p className="muted" key={i}>
+                      {t('series.lower', { seat: t(i ? 'series.second' : 'series.first'), n })}
+                    </p>
+                  ),
+              )}
+            </>
+          )}
+        </div>
+        <div className="series-actions">
+          {!live && (
+            <button
+              className="btn"
+              onClick={() => {
+                window.scrollTo(0, 0);
+                void table.newGame();
+              }}
+            >
+              {t('series.new')}
+            </button>
+          )}
+          {series.games.length < series.total && (
+            <button className="btn" onClick={() => void table.finishPair()}>
+              {t('series.finish')}
+            </button>
+          )}
+          {series.games[0].score && (
+            <button className="btn" onClick={async () => download(await table.game.call('export_series'))}>
+              <Icon n="export" />
+              {t('action.export')}
+            </button>
+          )}
+        </div>
+        <h2>{t('series.results')}</h2>
+        <ol className="pairs">
+          {series.games.map((x, i) => (
+            <li className={'pair ' + (series.current === i ? 'is-live' : '')} key={i}>
+              <b>{i + 1}</b>
+              <span className="open">{x.opening.toUpperCase()}</span>
+              <span>{t('seat.plays_' + (x.a_black ? 'black' : 'white'))}</span>
+              {x.score ? (
+                <button
+                  className="score-link"
+                  onClick={() => review(i)}
+                  aria-label={t('review.game', { n: i + 1 }) + ' · ' + t('nav.review')}
+                >
+                  {t('series.' + (x.score.points === 1 ? 'win' : x.score.points === 0 ? 'loss' : 'draw'))}
+                  {x.score.discs == null
+                    ? ' · ' + t('series.forfeit')
+                    : ' ' + (x.score.discs > 0 ? '+' : '') + x.score.discs}{' '}
+                  ›
+                </button>
+              ) : (
+                <span>{series.current === i ? t('series.current') : '—'}</span>
+              )}
+            </li>
+          ))}
+        </ol>
+      </section>
     </main>
   );
 }

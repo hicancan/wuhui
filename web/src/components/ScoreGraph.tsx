@@ -1,19 +1,22 @@
+import './ScoreGraph.css';
 import { useRef, useEffect } from 'react';
 import { pov, t, sq } from '../ui';
-import type { View } from '../types';
+import type { LineView, AuditView } from '../types';
+import { point } from '../display';
 type Props = {
-  view: View;
+  view: LineView;
+  rows?: AuditView[];
   at: number;
   hover: number | null;
   onHover: (n: number | null) => void;
-  jump: (n: number) => void;
+  jump: (n: number, from: HTMLElement | SVGSVGElement) => void;
 };
-export function ScoreGraph({ view, at, hover, onHover, jump }: Props) {
-  const { game: g, audits } = view,
+export function ScoreGraph({ view, rows, at, hover, onHover, jump }: Props) {
+  const g = view,
     n = g.plies.length,
     points = g.positions.map((p, i) => {
-      const a = audits.find((a) => a.ply === i);
-      const raw = a?.best_value ?? g.plies[i]?.value;
+      const a = rows?.find((a) => a.ply === i);
+      const raw = rows ? a?.best_value : g.plies[i]?.value;
       return i === n && g.result?.black_discs != null
         ? g.result.black_discs
         : raw != null
@@ -23,7 +26,11 @@ export function ScoreGraph({ view, at, hover, onHover, jump }: Props) {
   const max = Math.max(4, ...points.map((v) => Math.abs(v ?? 0))),
     x = (i: number) => 8 + (i / Math.max(1, n)) * 384,
     y = (v: number) => 89 - (73 * v) / max;
-  const data = points.flatMap((v, i) => (v === null ? [] : [{ x: x(i), y: y(v) }]));
+  const data = points.flatMap((v, i) => {
+    if (v == null) return [];
+    const row = rows?.find((a) => a.ply === i);
+    return [{ i, x: x(i), y: y(v), exact: i === n || (row ? point(row.before) : g.plies[i]?.exact) }];
+  });
   const target = hover ?? at;
   const pos = (e: React.PointerEvent<SVGSVGElement>) => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -44,38 +51,46 @@ export function ScoreGraph({ view, at, hover, onHover, jump }: Props) {
         onKeyDown={(e) => {
           if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
             e.preventDefault();
-            jump(Math.min(n, Math.max(0, at + (e.key === 'ArrowLeft' ? -1 : 1))));
+            jump(Math.min(n, Math.max(0, at + (e.key === 'ArrowLeft' ? -1 : 1))), e.currentTarget);
           }
         }}
         onPointerDown={(e) => {
           e.currentTarget.setPointerCapture(e.pointerId);
-          jump(pos(e));
+          onHover(pos(e));
         }}
         onPointerMove={(e) => {
           onHover(pos(e));
-          if (e.buttons) jump(pos(e));
         }}
         onPointerLeave={() => onHover(null)}
-        onPointerUp={() => onHover(null)}
+        onPointerCancel={() => onHover(null)}
+        onPointerUp={(e) => {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) jump(pos(e), e.currentTarget);
+          onHover(null);
+        }}
       >
         <line className="tl-zero" x1="5" y1="89" x2="395" y2="89" />
-        {data.length > 0 && (
-          <>
-            <path
-              fill="var(--surface)"
-              d={
-                'M' +
-                data[0].x +
-                ' 89 ' +
-                data.map((p) => 'L' + p.x + ' ' + p.y).join(' ') +
-                ' L' +
-                data.at(-1)!.x +
-                ' 89Z'
-              }
-            />
-            <polyline className="tl-line est" points={data.map((p) => p.x + ',' + p.y).join(' ')} />
-          </>
-        )}
+        {data.map((d, k) => {
+          const prev = data[k - 1];
+          return (
+            <g key={d.i}>
+              {prev && prev.i + 1 === d.i && (
+                <line
+                  x1={prev.x}
+                  y1={prev.y}
+                  x2={d.x}
+                  y2={d.y}
+                  className={'tl-line ' + (prev.exact && d.exact ? 'exact' : 'est')}
+                />
+              )}
+              <circle
+                cx={d.x}
+                cy={d.y}
+                r={d.exact ? 2.5 : 1.9}
+                fill={d.exact ? 'var(--action)' : 'var(--muted)'}
+              />
+            </g>
+          );
+        })}
         <line className="tl-cursor" x1={x(target)} y1="2" x2={x(target)} y2="176" />
         {points[target] != null && (
           <circle className="tl-point" cx={x(target)} cy={y(points[target]!)} r="4" />
@@ -100,14 +115,15 @@ export function Moves({ view, at, hover, onHover, jump }: Props) {
   }, [at, hover]);
   return (
     <div className="moves" ref={box} onMouseLeave={() => onHover(null)}>
-      {view.game.plies.map((p, i) => (
+      {view.plies.map((p, i) => (
         <button
           key={i}
           className={'mv ' + ((hover ?? at) === i + 1 ? 'on' : '')}
           onFocus={() => onHover(i + 1)}
           onBlur={() => onHover(null)}
           onMouseEnter={() => onHover(i + 1)}
-          onClick={() => jump(i + 1)}
+          aria-label={t('review.position', { n: i + 1, move: sq(p.mv) })}
+          onClick={(e) => jump(i, e.currentTarget)}
         >
           <span className="n">{i + 1}</span>
           <span>{sq(p.mv)}</span>

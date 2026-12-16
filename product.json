@@ -1,15 +1,12 @@
 {
   "name": "无悔",
-  "latin": "Verum",
-  "id": "top.hicancan.verum",
-  "version": "1.0.4",
-  "origin": "https://verum.hicancan.top",
-  "downloadOrigin": "https://dl.hicancan.top/verum",
-  "downloads": {
-    "android": "https://dl.hicancan.top/verum/android/verum-1.0.4.apk",
-    "windows": "https://dl.hicancan.top/verum/windows/top.hicancan.verum-win-Setup.exe"
-  },
-  "repository": "https://github.com/hicancan/verum-reversi",
-  "sizes": { "android": "38 MB", "windows": "48 MB" },
-  "android": { "minSdk": 26 }
+  "latin": "Wuhui",
+  "id": "top.hicancan.wuhui",
+  "version": "2.0.0",
+  "origin": "https://wuhui.hicancan.top",
+  "downloadOrigin": "https://dl.hicancan.top/wuhui",
+  "repository": "https://github.com/hicancan/wuhui",
+  "android": {
+    "minSdk": 26
+  }
 }

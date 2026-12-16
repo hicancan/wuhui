@@ -1,5 +1,7 @@
+import './Board.css';
 import { useLayoutEffect, useRef, type CSSProperties, type ReactNode } from 'react';
-import { tokens, t, sq, signed, type Prefs } from '../ui';
+import { tokens, t, sq, type Prefs } from '../ui';
+import { candidate } from '../display';
 import type { PositionView, MoveEval } from '../types';
 const color = (c: number) => (c === 1 ? 'b' : 'w');
 const ease = (x: number[]) => 'cubic-bezier(' + x.join(',') + ')';
@@ -20,13 +22,14 @@ function Disc({
     const before = previous.current;
     previous.current = cell;
     const disc = el.current;
-    if (!disc || !animate || last === null || last === 64 || !cell) return;
+    if (!disc || !animate || last === null || !cell || before === cell) return;
     const body = disc.querySelector<HTMLElement>('.disc-body')!,
       shade = disc.firstElementChild!;
     const layers: Animation[] = [];
+    let settle: (() => void) | undefined;
     const m = tokens.motion;
     if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      if (before !== cell) layers.push(body.animate([{ opacity: 0.3 }, { opacity: 1 }], 160));
+      layers.push(body.animate([{ opacity: 0.3 }, { opacity: 1 }], 160));
     } else if (i === last && !before) {
       layers.push(
         body.animate(
@@ -37,7 +40,7 @@ function Disc({
           { duration: m.place, easing: ease(m.curve.standard) },
         ),
       );
-    } else if (before && before !== cell) {
+    } else if (before && i !== last) {
       const dx = (i % 8) - (last % 8),
         dy = (i >> 3) - (last >> 3),
         length = Math.hypot(dx, dy),
@@ -48,16 +51,37 @@ function Disc({
         easing: ease(m.curve.flip),
         fill: 'backwards',
       };
-      const back = body.querySelector<HTMLElement>('.back')!;
+      // The position owns the resting face. The old face exists only while
+      // flipping. At edge-on, switch the visible side on the rotation's clock.
+      const front = body.firstElementChild!;
+      const back = document.createElement('span');
+      back.className = 'face ' + color(before);
       back.style.transform = 'rotate3d(' + axis + ',180deg) translateZ(var(--half))';
+      body.append(back);
+      body.classList.add('flipping');
+      const side = (from: number, to: number) => [
+        { opacity: from },
+        { opacity: from, offset: 0.5 },
+        { opacity: to, offset: 0.5 },
+        { opacity: to },
+      ];
+      const oldFace = back.animate(side(1, 0), { ...options, fill: 'both' });
+      settle = () => {
+        oldFace.onfinish = null;
+        back.remove();
+        body.classList.remove('flipping');
+      };
+      oldFace.onfinish = settle;
       layers.push(
+        oldFace,
+        front.animate(side(0, 1), options),
         body.animate(
           [
-            { transform: 'rotate3d(' + axis + ',-180deg)' },
+            { transform: 'translateZ(0px) rotate3d(' + axis + ',-180deg)' },
             {
               transform: 'translateZ(calc(var(--cell) * ' + m.flipLift + ')) rotate3d(' + axis + ',-90deg)',
             },
-            { transform: 'rotate3d(' + axis + ',0deg)' },
+            { transform: 'translateZ(0px) rotate3d(' + axis + ',0deg)' },
           ],
           options,
         ),
@@ -71,16 +95,16 @@ function Disc({
         ),
       );
     }
-    return () => layers.forEach((a) => a.cancel());
+    return () => {
+      layers.forEach((a) => a.cancel());
+      settle?.();
+    };
   }, [cell, i, last, animate]);
   return cell ? (
     <div className="disc" ref={el} data-c={color(cell)}>
       <div className="disc-shadow" />
       <div className="disc-body">
         <span className={'face front ' + color(cell)} />
-        <span className="slice s1" />
-        <span className="slice s2" />
-        <span className={'face back ' + color(-cell)} />
       </div>
       <span className="last-mark" />
     </div>
@@ -105,7 +129,7 @@ export function Board({
   children?: ReactNode;
   animate?: boolean;
 }) {
-  const scores = heat.map((e) => e.score),
+  const scores = heat.map((e) => e.score).filter((s) => s != null),
     lo = Math.min(...scores),
     hi = Math.max(...scores);
   return (
@@ -125,9 +149,7 @@ export function Board({
         </>
       )}
       <div
-        className={
-          'board ' + (heat.length ? 'show-heat ' : '') + (children && pos.terminal ? 'is-over' : '')
-        }
+        className={'board ' + (heat.length ? 'show-heat ' : '') + (children && pos.terminal ? 'is-over' : '')}
         data-mover={pos.turn === 'black' ? 'b' : 'w'}
         role="group"
         aria-label={t('settings.board')}
@@ -138,20 +160,21 @@ export function Board({
           <path
             d={Array.from({ length: 7 }, (_, i) => 'M' + (i + 1) + ' 0V8M0 ' + (i + 1) + 'H8').join('')}
           />
-          {[
-            [2, 2],
-            [6, 2],
-            [2, 6],
-            [6, 6],
-          ].map(([x, y]) => (
-            <circle key={x + ',' + y} cx={x} cy={y} r={tokens.board.starDiameter / 2} />
+          {tokens.board.starPoints.map((p) => (
+            <circle
+              key={p}
+              cx={p.charCodeAt(0) - 97}
+              cy={Number(p[1]) - 1}
+              r={tokens.board.starDiameter / 2}
+            />
           ))}
         </svg>
         <div className="cells">
           {pos.cells.map((c, i) => {
-            const legal = pos.legal.includes(i),
+            const legal = pos.legal.find((p) => p.mv === i),
               h = heat.find((e) => e.action === i),
-              strength = h ? (hi === lo ? 1 : (h.score - lo) / (hi - lo)) : 0,
+              label = h && candidate(h),
+              strength = h?.score != null ? (hi === lo ? 1 : (h.score - lo) / (hi - lo)) : 0,
               m = tokens.board.marks.heat;
             return (
               <button
@@ -160,23 +183,43 @@ export function Board({
                 data-square={i}
                 className={[
                   'cell',
+                  h ? 'has-score' : '',
                   legal && (prefs.legal || h) ? 'is-legal' : '',
                   i === best ? 'is-rec' : '',
                   i === ghost ? 'is-ghost' : '',
                   i === pos.last ? 'is-last' : '',
-                  h && h.score === hi ? 'is-best' : '',
                 ].join(' ')}
                 disabled={!legal || !onMove}
                 aria-label={sq(i)}
+                aria-description={
+                  [
+                    legal
+                      ? t('play.legal', { n: legal.flips })
+                      : c
+                        ? t('side.' + (c > 0 ? 'black' : 'white'))
+                        : '',
+                    i === pos.last ? t('play.last') : '',
+                    i === best ? t('play.suggestion') : i === ghost ? t('review.played') : '',
+                    h ? candidate(h) : '',
+                  ]
+                    .filter(Boolean)
+                    .join('，') || undefined
+                }
                 onClick={() => onMove?.(i)}
                 style={{ '--heat': m.lightMin + (m.lightMax - m.lightMin) * strength } as CSSProperties}
               >
                 <span className="heat" />
                 <span className="ghost" />
                 <span className="mark" />
-                {h && (
-                  <span className="heat-label" style={{ opacity: 0.65 + 0.35 * strength }}>
-                    {signed(h.score, h.certainty === 'exact')}
+                {label && (
+                  <span
+                    className="heat-label"
+                    style={{
+                      opacity: 0.65 + 0.35 * strength,
+                      fontSize: label.length > 5 ? 'calc(var(--cell) * 0.16)' : undefined,
+                    }}
+                  >
+                    {label}
                   </span>
                 )}
                 <Disc cell={c} i={i} last={pos.last} animate={animate} />

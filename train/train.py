@@ -1,6 +1,6 @@
-"""Fit the Verum evaluation model to recorded games and write `model.bin`.
+"""Fit the Wuhui evaluation model to recorded games and write `model.bin`.
 
-Everything about the game and the model comes from the kernel through `verum` (crates/verum-py):
+Everything about the game and the model comes from the kernel through `wuhui` (crates/wuhui-py):
 the training positions of a `.games` file, the parameter classes active in each position (the
 model file's own indexing), the model's shape and fixed point, and the only model-file writer.
 This file only optimizes:
@@ -10,29 +10,32 @@ This file only optimizes:
    Delta shrinks toward zero, toward its twin stage of opposite parity (2k, 2k+1) and toward the
    same-parity neighbour (s, s+2), so classes a stage rarely sees inherit the shared value.
 2. A one-layer SCReLU residual network over the frozen, quantized linear table.
-3. Multi-ProbCut regressions from the CSV of `verum search --games X --calibrate N --out Y`.
+3. Multi-ProbCut regressions from the CSV of `wuhui search --games X --calibrate N --out Y`.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import json
 import math
+import sys
 import time
 from collections import defaultdict
+from hashlib import file_digest, sha256
 from pathlib import Path
 
 import numpy as np
 import torch
-import verum
+import wuhui
 
 CENTI = 100.0  # centi-discs per disc: the kernel scores in centi-discs, training in discs
-P = verum.PACKED_STRIDE - 1  # parameter classes of the active features; the stage bias is the last class
-S = verum.STAGES
+P = wuhui.PACKED_STRIDE - 1  # parameter classes of the active features; the stage bias is the last class
+S = wuhui.STAGES
 
 
 def stage_mid_ply(st: int) -> float:
-    return float(np.mean([p for p in range(60) if verum.stage(p) == st]))
+    return float(np.mean([p for p in range(60) if wuhui.stage(p) == st]))
 
 
 def fit_mpc_csv(csv_path: Path) -> list[tuple[int, int, int, float, float, float]]:
@@ -46,13 +49,15 @@ def fit_mpc_csv(csv_path: Path) -> list[tuple[int, int, int, float, float, float
         for row in csv.DictReader(f):
             dd = int(row["deep_depth"])
             sd = int(row["shallow_depth"])
-            if (dd & 1) != (sd & 1):
-                continue
-            samples_by_pair[(dd, sd)].append(
-                (stage_mid_ply(int(row["stage"])), float(row["shallow_score"]), float(row["deep_score"]))
-            )
+            st = int(row["stage"])
+            x, y = float(row["shallow_score"]), float(row["deep_score"])
+            if not (0 <= st < S and 0 <= sd < dd and (dd - sd) % 2 == 0):
+                raise ValueError("invalid stage or depth pair")
+            if not (abs(x) <= 64 * CENTI and abs(y) <= 64 * CENTI):
+                raise ValueError("score out of range")
+            samples_by_pair[(dd, sd)].append((stage_mid_ply(st), x, y))
 
-    # 1. Global `(a, b)` per `(dd, sd)`, and trimmed robust bin sigmas for the surface fit
+    # 1. Global regressions `(a, b)` per `(dd, sd)`, and trimmed robust bin sigmas for the surface fit
     ab_by_pair: dict[tuple[int, int], tuple[float, float]] = {}
     surf_X: list[list[float]] = []
     surf_y: list[float] = []
@@ -90,6 +95,8 @@ def fit_mpc_csv(csv_path: Path) -> list[tuple[int, int, int, float, float, float
     if not surf_X:
         return []
 
+    if not surf_X:
+        raise ValueError("insufficient same-parity calibration samples at shallow depths >= 2")
     X = np.array(surf_X, dtype=np.float64)
     yv = np.array(surf_y, dtype=np.float64)
     wv = np.sqrt(np.array(surf_w, dtype=np.float64))[:, None]
@@ -110,13 +117,8 @@ def fit_mpc_csv(csv_path: Path) -> list[tuple[int, int, int, float, float, float
         sig_discs = q0 + q1 * zv + q2 * (max(0.0, zv) ** 2) + cushion
         return max(120.0, min(900.0, sig_discs * 100.0))
 
-    # Same-parity deep schedule `sd = 2 * floor(dd / 4) + (dd & 1)` (sd = 0 for dd = 4)
-    schedule: list[tuple[int, int]] = [(4, 0), (5, 1)]
-    for dd in range(6, 32):
-        sd = 2 * (dd // 4) + (dd & 1)
-        if sd == 0:
-            sd = dd - 2
-        schedule.append((dd, sd))
+    # Match parity. The first two probes compare against static or one-ply evaluation.
+    schedule = [(d, d - 4 if d < 6 else 2 * (d // 4) + (d & 1)) for d in wuhui.MPC_DEPTHS]
 
     # Reference (a, b) for odd and even extrapolated depths
     even_ab = ab_by_pair.get((12, 6), ab_by_pair.get((12, 4), (1.03, 0.0)))
@@ -157,12 +159,12 @@ def train_residual(
     import torch.nn as nn
     import torch.nn.functional as F
 
-    hidden = verum.HIDDEN
+    hidden = wuhui.HIDDEN
     # The float network clamps hidden units to `h_max` and weighs `sq * h^2`; the kernel's fixed
     # point turns that into integers (embeddings and hidden biases in `1/ACT_SCALE`, output
     # weights in `1/OUT_SCALE`, the squared activation shifted right by OUT_SHIFT into centi-discs).
-    h_max = (verum.ACT_MAX + 1) / verum.ACT_SCALE
-    sq = verum.ACT_SCALE**2 * verum.OUT_SCALE / 2**verum.OUT_SHIFT / CENTI
+    h_max = (wuhui.ACT_MAX + 1) / wuhui.ACT_SCALE
+    sq = wuhui.ACT_SCALE**2 * wuhui.OUT_SCALE / 2**wuhui.OUT_SHIFT / CENTI
 
     device = tr_feats.device
     n_tr = tr_feats.shape[0]
@@ -188,8 +190,6 @@ def train_residual(
     va_lin_err = va_base - val_y
     base_mae = float(va_lin_err.abs().mean().item())
     base_rmse = float(torch.sqrt((va_lin_err * va_lin_err).mean()).item())
-    tr_fc = tr_feats.long()
-    va_fc = val_feats.long()
 
     class Residual(nn.Module):
         def __init__(self) -> None:
@@ -229,7 +229,7 @@ def train_residual(
         for s in range(0, n_tr, bs):
             idx = order[s : s + bs]
             opt.zero_grad(set_to_none=True)
-            loss = F.huber_loss(model(tr_fc[idx], tr_stages[idx]), tr_res[idx], delta=huber_delta)
+            loss = F.huber_loss(model(tr_feats[idx], tr_stages[idx]), tr_res[idx], delta=huber_delta)
             loss.backward()
             opt.step()
             sched.step()
@@ -237,7 +237,7 @@ def train_residual(
                 model.emb.weight.clamp_(-1.95, 1.95)
         model.eval()
         with torch.no_grad():
-            preds = [model(va_fc[s : s + 32768], val_stages[s : s + 32768]) for s in range(0, n_val, 32768)]
+            preds = [model(val_feats[s : s + 32768], val_stages[s : s + 32768]) for s in range(0, n_val, 32768)]
             err = (va_base + torch.cat(preds)) - val_y
             mae = float(err.abs().mean().item())
             rmse = float(torch.sqrt((err * err).mean()).item())
@@ -254,24 +254,10 @@ def train_residual(
     assert best_sd is not None
     model.load_state_dict(best_sd)
     with torch.no_grad():
-        e_q = torch.clamp(torch.round(model.emb.weight * verum.ACT_SCALE), -127, 127)
-        bh_q = torch.clamp(torch.round(model.st_bias.weight * verum.ACT_SCALE), -16000, 16000)
-        u_q = torch.clamp(torch.round(model.out_w.weight * verum.OUT_SCALE), -16000, 16000)
+        e_q = torch.clamp(torch.round(model.emb.weight * wuhui.ACT_SCALE), -127, 127)
+        bh_q = torch.clamp(torch.round(model.st_bias.weight * wuhui.ACT_SCALE), -16000, 16000)
+        u_q = torch.clamp(torch.round(model.out_w.weight * wuhui.OUT_SCALE), -16000, 16000)
         ob_q = torch.clamp(torch.round(model.out_b.weight.squeeze(-1) * CENTI), -15000, 15000)
-        q_preds = []
-        for s in range(0, n_val, 32768):
-            h = F.embedding_bag(va_fc[s : s + 32768], e_q, mode="sum") + bh_q[val_stages[s : s + 32768]]
-            h = torch.clamp(h, 0, verum.ACT_MAX)
-            dot = (h * h * u_q[val_stages[s : s + 32768]]).sum(dim=-1)
-            centi = torch.floor(dot / 2**verum.OUT_SHIFT) + ob_q[val_stages[s : s + 32768]]
-            q_preds.append(centi / CENTI)
-        q_err = (va_base + torch.cat(q_preds)) - val_y
-        q_mae = float(q_err.abs().mean().item())
-        q_rmse = float(torch.sqrt((q_err * q_err).mean()).item())
-        print(
-            f"  Quantized INT8/INT16 verified: val_MAE={q_mae:.4f} (Δ={q_mae-base_mae:+.4f}) | val_RMSE={q_rmse:.4f} (Δ={q_rmse-base_rmse:+.4f})",
-            flush=True,
-        )
         return (
             e_q.cpu().numpy().astype(np.int8),
             bh_q.cpu().numpy().astype(np.int16),
@@ -306,7 +292,7 @@ def solve_hierarchical_gmrf_lbfgs(
     chunk_n = 262_144
     n_tr = tr_feats.shape[0]
     n_val = val_feats.shape[0]
-    active = verum.ACTIVE
+    active = wuhui.ACTIVE
 
     cnt_g = torch.zeros(P, dtype=torch.float32, device=device)
     cnt_dw = torch.zeros(stage_total, dtype=torch.float32, device=device)
@@ -498,9 +484,49 @@ def solve_hierarchical_gmrf_lbfgs(
     return w_eff, best_x[off_b:]
 
 
+def split(me: np.ndarray, opp: np.ndarray, game: np.ndarray) -> tuple[np.ndarray, np.ndarray, dict]:
+    """Hold out whole games by opening, then score only positions absent from training."""
+    if not len(game):
+        raise ValueError("no labeled positions from completed games")
+    # The first supervised decision is the opening we can identify in every file.
+    # Hash only for fold assignment. Overlap checks use all 128 bits, never a hash.
+    keys = wuhui.canonical(me, opp).astype("<u8", copy=False).view("V16").ravel()
+    first = np.flatnonzero(np.r_[True, game[1:] != game[:-1]])
+    openings = keys[first].tolist()
+    held = np.fromiter((sha256(k).digest()[0] < 13 for k in openings), dtype=bool)
+    if not held.any() or held.all():
+        raise ValueError("need labeled games from both training and held-out openings")
+    validation = np.repeat(held, np.diff(np.r_[first, len(game)]))
+    train = np.flatnonzero(~validation)
+    candidates = np.flatnonzero(validation)
+    unseen = set(keys[candidates].tolist())
+    for start in range(0, len(train), 524288):
+        unseen.difference_update(keys[train[start : start + 524288]].tolist())
+    if not unseen:
+        raise ValueError("all held-out positions occur in training")
+    valid = candidates[np.fromiter((k in unseen for k in keys[candidates].tolist()), dtype=bool)]
+    reserved = sorted({k for k, flag in zip(openings, held) if flag})
+    return train, valid, {
+        "games": len(openings),
+        "openings": len(set(openings)),
+        "validation_games": int(held.sum()),
+        "validation_openings": len(reserved),
+        "validation_openings_sha256": sha256(b"".join(reserved)).hexdigest(),
+        "train": len(train),
+        "shared_removed": len(candidates) - len(valid),
+        "validation": len(valid),
+        "validation_distinct": len(unseen),
+    }
+
+
+def source(path: Path) -> dict:
+    with path.open("rb") as f:
+        return {"name": path.name, "sha256": file_digest(f, "sha256").hexdigest()}
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--data", nargs="+", required=True, help=".games files")
+    ap.add_argument("--data", nargs="+", type=Path, required=True, help=".games files")
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--iters", type=int, default=140)
     ap.add_argument("--lam-g", type=float, default=1.5)
@@ -509,41 +535,64 @@ def main() -> None:
     ap.add_argument("--lam2", type=float, default=45.0)
     ap.add_argument("--huber-delta", type=float, default=4.0)
     ap.add_argument("--search-blend", type=float, default=0.90)
-    ap.add_argument("--exact-weight", type=float, default=1.0, help="Relative weight of exact labels (e.g. 1.4)")
+    ap.add_argument(
+        "--reported-exact-weight", type=float, default=1.0,
+        help="Relative weight of scores marked exact by their source. Training does not verify the claim.",
+    )
     ap.add_argument("--nnue-epochs", type=int, default=6)
     ap.add_argument("--nnue-wd", type=float, default=2e-4)
     ap.add_argument("--mpc-csv", type=Path, default=None)
     args = ap.parse_args()
 
+    if args.iters < 1 or args.nnue_epochs < 1:
+        ap.error("iteration and epoch counts must be positive")
+    if not 0 <= args.search_blend <= 1 or args.reported_exact_weight <= 0 or args.huber_delta <= 0:
+        ap.error("require blend in [0,1], positive exact weight and Huber delta")
+    if any(not math.isfinite(v) or v < 0 for v in vars(args).values() if isinstance(v, float)):
+        ap.error("expected finite nonnegative parameters")
+    report = args.out.with_name(args.out.name + ".json")
+    if args.out.exists() or report.exists():
+        ap.error("model or training report already exists, choose a new --out")
     t0 = time.time()
-    files = [verum.read_games(p) for p in args.data]
+    inputs = [source(p) for p in args.data]
+    if len({src["sha256"] for src in inputs}) != len(inputs):
+        ap.error("the same game file was supplied more than once")
+    mpc_source = source(args.mpc_csv) if args.mpc_csv else None
+    try:
+        mpc = fit_mpc_csv(args.mpc_csv) if args.mpc_csv else []
+    except (ValueError, KeyError) as error:
+        ap.error(f"invalid calibration: {error}")
+    files = [wuhui.read_games(p) for p in args.data]
     cols = ("me", "opp", "value", "exact", "outcome")
     raw = {c: np.concatenate([f[c] for f in files]) for c in cols}
     # Game indices made unique across files, so a validation split never cuts through a game
     offsets = np.cumsum([0] + [int(f["game"][-1]) + 1 if len(f["game"]) else 0 for f in files])
     game = np.concatenate([f["game"].astype(np.int64) + o for f, o in zip(files, offsets)])
     n = len(game)
-    print(f"Loaded {n:,} positions of {offsets[-1]:,} games from {len(args.data)} file(s)", flush=True)
+    del files
 
+    try:
+        tr_idx, val_idx, partition = split(raw["me"], raw["opp"], game)
+    except ValueError as error:
+        ap.error(str(error))
+    print(f"Loaded {n:,} positions | {partition}", flush=True)
+
+    del game
     search_discs = raw["value"].astype(np.float32) / CENTI
     outcome_discs = raw["outcome"].astype(np.float32) / CENTI
-    is_exact = raw["exact"].astype(np.float32)
+    # Both sources are observations. Only a separate solve can certify the position.
+    reported = raw["exact"]
     sb = args.search_blend
-    targets = is_exact * search_discs + (1.0 - is_exact) * (sb * search_discs + (1.0 - sb) * outcome_discs)
-    sample_w = (1.0 + (args.exact_weight - 1.0) * is_exact).astype(np.float32)
-    sample_w /= float(sample_w.mean())
+    targets = np.where(reported, search_discs, sb * search_discs + (1.0 - sb) * outcome_discs)
+    weight = args.reported_exact_weight
+    sample_w = np.where(reported, np.float32(weight), np.float32(1))
+    sample_w /= float(sample_w[tr_idx].mean())
     print(
-        f"Exact labels: {float(is_exact.mean() * 100.0):.1f}% | search_blend={sb:.2f} | exact_w={args.exact_weight:.2f}",
+        f"Reported exact: {reported.mean():.1%} | search_blend={sb:.2f} | reported_exact_weight={weight:.2f}",
         flush=True,
     )
 
-    stages, feats = verum.features(raw["me"], raw["opp"])
-
-    # Validation: the last games, at least 5% of the positions
-    val_start = int(np.searchsorted(game, game[n - max(8192, n // 20)]))
-    tr_idx = np.arange(0, val_start, dtype=np.int64)
-    val_idx = np.arange(val_start, n, dtype=np.int64)
-
+    del search_discs, outcome_discs
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(
         f"Hierarchical Bayesian GMRF L-BFGS on {device} | stages={S} | "
@@ -551,15 +600,23 @@ def main() -> None:
         flush=True,
     )
 
-    tr_feats = torch.from_numpy(feats[tr_idx]).to(device)
-    tr_stages = torch.from_numpy(stages[tr_idx]).long().to(device)
-    tr_y = torch.from_numpy(targets[tr_idx]).to(device)
+    # Materialize each row once on the training device. A full host matrix
+    # and an int64 duplicate of all feature IDs would exceed a laptop's memory.
+    def tensors(idx: np.ndarray) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        features = torch.empty((len(idx), wuhui.ACTIVE), dtype=torch.int32, device=device)
+        stages = torch.empty(len(idx), dtype=torch.long, device=device)
+        for start in range(0, len(idx), 65536):
+            batch = idx[start : start + 65536]
+            stage, active = wuhui.features(raw["me"][batch], raw["opp"][batch])
+            features[start : start + len(batch)].copy_(torch.from_numpy(active))
+            stages[start : start + len(batch)].copy_(torch.from_numpy(stage))
+        return features, stages, torch.from_numpy(targets[idx]).to(device)
+
+    tr_feats, tr_stages, tr_y = tensors(tr_idx)
     tr_w = torch.from_numpy(sample_w[tr_idx]).to(device)
+    val_feats, val_stages, val_y = tensors(val_idx)
 
-    val_feats = torch.from_numpy(feats[val_idx]).to(device)
-    val_stages = torch.from_numpy(stages[val_idx]).long().to(device)
-    val_y = torch.from_numpy(targets[val_idx]).to(device)
-
+    del sample_w
     w_eff, b_opt = solve_hierarchical_gmrf_lbfgs(
         tr_feats,
         tr_stages,
@@ -591,10 +648,31 @@ def main() -> None:
 
     lin = torch.cat([w_eff.view(S, P), b_opt[:, None]], dim=1).detach().cpu().numpy()
     lin = np.clip(np.rint(lin * CENTI), -15000, 15000).astype(np.int16)
-    mpc = fit_mpc_csv(args.mpc_csv) if args.mpc_csv else []
-    data = verum.write_weights(lin, emb, st_bias, out_w, out_b, mpc)
+    data = wuhui.write_weights(lin, emb, st_bias, out_w, out_b, mpc)
+    predicted = wuhui.evaluate(raw["me"][val_idx], raw["opp"][val_idx], data)
+    error = predicted / CENTI - targets[val_idx]
+    reported_error = error[reported[val_idx]]
+    metrics = {
+        "target_mae_discs": float(np.abs(error).mean()),
+        "target_rmse_discs": float(np.sqrt(np.square(error).mean())),
+        "reported_exact_labels": len(reported_error),
+        "reported_exact_mae_discs": float(np.abs(reported_error).mean()) if len(reported_error) else None,
+    }
+    experiment = {
+        "weights_sha256": sha256(data).hexdigest(),
+        "trainer": source(Path(__file__)),
+        "kernel": source(Path(sys.modules[wuhui.read_games.__module__].__file__)),
+        "numpy": np.__version__, "torch": torch.__version__, "device": str(device),
+        "games": inputs, "calibration": mpc_source, "split": partition,
+        "parameters": {k: v for k, v in vars(args).items() if k not in ("data", "out", "mpc_csv")},
+        "validation": metrics,
+    }
+    result = json.dumps(experiment, indent=2, allow_nan=False) + "\n"
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(data)
+    with args.out.open("xb") as model, report.open("x", encoding="utf-8") as log:
+        model.write(data)
+        log.write(result)
+    print(f"Kernel validation | {metrics}", flush=True)
     print(
         f"Wrote {args.out} ({len(data) / 1024:.1f} KiB, {len(mpc)} MPC entries) in {time.time() - t0:.1f}s",
         flush=True,

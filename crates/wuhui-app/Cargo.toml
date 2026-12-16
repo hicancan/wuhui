@@ -1,0 +1,25 @@
+[package]
+name = "wuhui-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Shared game, match and replay sessions for Wuhui"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+# The Kotlin and C# clients' bindings; the web reaches the same API through wuhui-wasm.
+uniffi = ["dep:uniffi"]
+bindgen = ["uniffi", "uniffi/cli"]
+
+[dependencies]
+wuhui = { workspace = true }
+wuhui-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uniffi = { version = "~0.32.0", optional = true }

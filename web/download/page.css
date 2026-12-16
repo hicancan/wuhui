@@ -34,6 +34,9 @@ article p { margin: 0; font: var(--body); }
 small { font: var(--caption); color: var(--muted); }
 small { margin-bottom: 14px; }
 article .button { margin-top: auto; }
+footer { align-items: center; }
+footer a { display: inline-flex; align-items: center; min-height: var(--target); color: var(--action); overflow-wrap: anywhere; }
+footer a:hover { text-decoration: underline; }
 @media (--compact) {
   .hero { padding-top: 40px; }
   .lead { font: var(--heading); font-weight: 400; text-wrap: balance; }

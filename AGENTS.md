@@ -1,29 +1,13 @@
-# Verum
+# Wuhui · 无悔
 
-Othello (Reversi) engine. Every position has a true value V* fixed by the rules; Verum
-approximates it under a compute budget. Its two goals are measured as regret against V*: lose
-fewer discs than the strongest engines at equal compute, and drive regret toward zero.
+Othello engine and replay studio. Measure progress by regret relative to perfect play. The two goals are lower regret than the strongest opponents at equal compute and convergence of our own regret to zero. A paired win alone cannot establish either claim.
 
 ## Invariants
 
-- **The directory tree is the model.** `crates/verum` answers what one game needs (rules, game
-  record, model, search, engine, audit); `crates/verum-app` is the one contract every client
-  (`web/`, `android/`, `windows/`) calls; hosts (`verum-cli`, `verum-wasm`, `verum-py`) only
-  translate. Every concept exists once: rules, model definition and weights I/O, search, match,
-  audit, game record. The only deliberate second copy is `bench/verify_certificate.py`, whose
-  purpose is independence.
-- **One search; scale is a special case.** Search is budget-driven (time, nodes or depth) over
-  one score scale (centi-discs in `[-6400, +6400]`). A value is exact when the search reaches
-  every terminal; there is no endgame mode. The last-few-empties kernels are base cases of the
-  same recursion and must agree with it value for value. The wipeout proof is the same question
-  asked about `+64`, with its tree exported as a certificate.
-- **One engine version is one binary.** Weights are compiled in. Comparing two weight sets or two
-  code versions means building two binaries and seating them in `verum match`.
-- **Reproducible.** One thread plus a depth or node budget gives bit-identical output, node counts
-  included. A refactor must reproduce `verum search` output exactly on `bench/`; an algorithm
-  change must be Pareto-better there (nodes and time) and, for evaluation changes, in matches.
-- **Training is isolated from runtime.** Runtime is pure Rust. `train/` only optimizes; positions,
-  features and weight files come from the kernel through `verum-py`. Training data are game
-  records (`.games`); positions are derived from moves, never stored.
-- **Record dead ends.** A refuted idea goes to `docs/refuted.md` with its evidence; current
-  measured numbers live in `docs/results.md`. History stays in Git.
+- Keep one owner for each question. In `crates/wuhui/src`, `board.rs` defines positions, `game/` records events and adjudicates games and series, `evidence.rs` defines what a score can establish, `model/` owns features and weight I/O, `search/` solves positions, `engine.rs` allocates work and `audit.rs` compares choices. Only `bench/verify_certificate.py` intentionally implements independent rules.
+- Use one mover-relative score scale in hundredths of a disc. Perfect values lie in [−6400, 6400] on a 200-unit lattice. A heuristic prediction cannot narrow a proof. A cutoff alone supplies no point prediction. Count a pass as a ply, never as a placement. Search limits are time, nodes or depth. A clock can cap work. Endgame kernels are base cases of the same recursion. The +64 proof exports a strategy for independent verification.
+- The referee owns the clock and result. Only a current ticket can advance a live game. A ruling without a final board earns points but has no disc margin. Prescribed openings, passes and forced moves are not player decisions. A variation, a cursor or an estimate never rewrites the recorded line. A score reported by a seat is separate from a review proof.
+- All three clients call `crates/wuhui-app`. Protocol messages belong to `wuhui-protocol`. The CLI, WebAssembly and Python hosts translate and schedule. Product identity lives in `product.json`, visual values and words in `design/`. Keep a single current format for each artifact. Convert retained data once outside the runtime.
+- One engine version is one binary with weights compiled in. Compare versions by seating binaries in `wuhui match`. Training is offline. Derive positions and features from `.games` via `wuhui-py`, isolate equivalent openings and exclude all train positions from validation. Validate the written weights with the Rust evaluator.
+- On the same input, memory and fixed depth or node budget, one search thread must reproduce the same decisions, scores, proofs and node counts. Run independent positions cold. Refactors preserve the per-position baseline. Test algorithm changes on real cases for both nodes and time, and evaluation changes in paired matches. Report forfeits and uncertainty. Never trade an unexplained regression for an average gain.
+- Current measurements belong in `docs/results.md`. Record rejected ideas and their evidence in `docs/refuted.md`. Leave superseded implementations in Git.

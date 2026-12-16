@@ -1,8 +1,8 @@
 /// <reference lib="webworker" />
-import init, { Verum } from '../wasm-pkg/verum_wasm';
+import init, { Wuhui } from '../wasm-pkg/wuhui_wasm';
 import type { Commands } from '../types';
 
-let verum: Verum;
+let wuhui: Wuhui;
 
 type Handlers = {
   [K in keyof Commands]: (payload: Commands[K][0]) => Commands[K][1] | Promise<Commands[K][1]>;
@@ -11,23 +11,37 @@ type Handlers = {
 const handlers: Handlers = {
   init: async () => {
     await init();
-    verum = new Verum();
-    return JSON.parse(verum.view());
+    wuhui = new Wuhui();
+    return JSON.parse(wuhui.view());
   },
-  start_series: ({ a, b, pairs, ms }) =>
-    JSON.parse(verum.start_series(JSON.stringify(a), JSON.stringify(b), pairs, ms)),
-  advance_series: () => JSON.parse(verum.advance_series()),
-  series_view: () => JSON.parse(verum.series_view()),
-  new_game: ({ start }) => JSON.parse(verum.new_game(JSON.stringify(start))),
-  set_seat: ({ side, seat }) => JSON.parse(verum.set_seat(side, JSON.stringify(seat))),
-  next: () => JSON.parse(verum.next()),
-  play: ({ position, reply }) => JSON.parse(verum.play(position, JSON.stringify(reply))),
-  branch: ({ at }) => JSON.parse(verum.branch(at)),
-  think: ({ position, budget }) => JSON.parse(verum.think(position, JSON.stringify(budget))),
-  read_reply: ({ text }) => JSON.parse(Verum.read_reply(text)),
-  audit_step: ({ budget }) => JSON.parse(verum.audit_step(JSON.stringify(budget))),
-  export_games: () => verum.export_games(),
-  import_games: ({ bytes, index }) => JSON.parse(verum.import_games(bytes, index)),
+  series_options: () => JSON.parse(Wuhui.series_options()),
+  start_series: (plan) => JSON.parse(wuhui.start_series(JSON.stringify(plan))),
+  advance_series: () => JSON.parse(wuhui.advance_series()),
+  series_view: () => JSON.parse(wuhui.series_view()),
+  finish_pair: () => JSON.parse(wuhui.finish_pair()),
+  new_game: ({ start }) => JSON.parse(wuhui.new_game(JSON.stringify(start))),
+  set_seat: ({ side, seat }) => JSON.parse(wuhui.set_seat(side, JSON.stringify(seat))),
+  turn: () => JSON.parse(wuhui.turn()),
+  play: ({ ticket, reply }) => JSON.parse(wuhui.play(ticket, JSON.stringify(reply))),
+  cancel: () => wuhui.cancel(),
+  fail: ({ ticket }) => JSON.parse(wuhui.fail(ticket)),
+  undo: () => JSON.parse(wuhui.undo()),
+  clear: () => wuhui.clear(),
+  hint: ({ position, alternatives }) => JSON.parse(wuhui.hint(position, alternatives)),
+  think: ({ position, budget }) => JSON.parse(wuhui.think(position, JSON.stringify(budget))),
+  ping: () => Wuhui.ping(),
+  accepts_pong: (text) => Wuhui.accepts_pong(text),
+  read_reply: ({ text, ticket }) => JSON.parse(Wuhui.read_reply(text, ticket)),
+  audit_step: () => JSON.parse(wuhui.audit_step()),
+  export_games: () => wuhui.export_games(),
+  export_series: () => wuhui.export_series(),
+  restore: ({ bytes, black, white }) =>
+    JSON.parse(wuhui.restore(bytes, JSON.stringify(black), JSON.stringify(white))),
+  study_open: ({ bytes }) => JSON.parse(wuhui.study_open(bytes)),
+  study_diagram: ({ position }) => JSON.parse(wuhui.study_diagram(position)),
+  study_act: (action) => JSON.parse(wuhui.study_act(JSON.stringify(action))),
+  study_export: () => wuhui.study_export(),
+  practice: () => JSON.parse(wuhui.practice()),
 };
 
 self.onmessage = async (ev: MessageEvent) => {

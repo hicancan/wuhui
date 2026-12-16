@@ -481,17 +481,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
-name = "js-sys"
-version = "0.3.107"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a"
-dependencies = [
- "cfg-if",
- "futures-util",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -949,6 +938,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures",
+ "digest",
+]
+
+[[package]]
 name = "siphasher"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1311,70 +1311,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "verum"
-version = "0.1.0"
-dependencies = [
- "js-sys",
- "rand 0.8.8",
- "serde",
-]
-
-[[package]]
-name = "verum-app"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "uniffi",
- "verum",
- "verum-protocol",
-]
-
-[[package]]
-name = "verum-cli"
-version = "0.1.0"
-dependencies = [
- "clap",
- "futures-util",
- "rand 0.8.8",
- "rayon",
- "serde_json",
- "tokio",
- "tokio-tungstenite",
- "verum",
- "verum-protocol",
-]
-
-[[package]]
-name = "verum-protocol"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "verum",
-]
-
-[[package]]
-name = "verum-py"
-version = "0.1.0"
-dependencies = [
- "numpy",
- "pyo3",
- "verum",
-]
-
-[[package]]
-name = "verum-wasm"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "verum",
- "verum-app",
- "wasm-bindgen",
-]
-
-[[package]]
 name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1486,6 +1422,71 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "wuhui"
+version = "2.0.0"
+dependencies = [
+ "rand 0.8.8",
+ "serde",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "wuhui-app"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uniffi",
+ "wuhui",
+ "wuhui-protocol",
+]
+
+[[package]]
+name = "wuhui-cli"
+version = "2.0.0"
+dependencies = [
+ "clap",
+ "futures-util",
+ "rand 0.8.8",
+ "rayon",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "wuhui",
+ "wuhui-protocol",
+]
+
+[[package]]
+name = "wuhui-protocol"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wuhui",
+]
+
+[[package]]
+name = "wuhui-py"
+version = "2.0.0"
+dependencies = [
+ "numpy",
+ "pyo3",
+ "wuhui",
+]
+
+[[package]]
+name = "wuhui-wasm"
+version = "2.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wuhui",
+ "wuhui-app",
+]
 
 [[package]]
 name = "zerocopy"

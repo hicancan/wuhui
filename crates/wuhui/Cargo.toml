@@ -1,0 +1,17 @@
+[package]
+name = "wuhui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Othello rules, evaluation, search and regret analysis"
+
+[dependencies]
+serde = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+rand = { workspace = true }

@@ -9,7 +9,7 @@ def product = new JsonSlurper().parse(new File(source, 'product.json'), 'UTF-8')
 def bindings = rootProject.file('kernel/kotlin')
 def nativeLibs = rootProject.file('kernel/jniLibs')
 def visuals = tasks.register('copyProductAssets', Sync) {
-    from(new File(source, 'design')) { include 'tokens.json', 'strings.json' }
+    from(new File(source, 'design')) { include 'tokens.json', 'strings.json', 'wordmark.json' }
     from(new File(source, 'product.json'))
     from(new File(source, 'LICENSE'))
     into layout.buildDirectory.dir('generated/productAssets')
@@ -25,26 +25,16 @@ android {
         targetSdk = 36
         versionName = product.version
         // The release number orders installs: 1.2.3 is 10203.
+        if (!(product.version ==~ /[1-9][0-9]?\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)/)) throw new GradleException('Use major.minor.patch with parts below 100')
         versionCode = product.version.tokenize('.').inject(0) { code, part -> code * 100 + part.toInteger() }
         resValue 'string', 'app_name', product.name
         testInstrumentationRunner 'androidx.test.runner.AndroidJUnitRunner'
         ndk { abiFilters 'arm64-v8a', 'x86_64' }
     }
-    signingConfigs {
-        if (providers.gradleProperty('verum.keystore').isPresent()) {
-            create('owner') {
-                storeFile = file(providers.gradleProperty('verum.keystore').get())
-                keyAlias = providers.gradleProperty('verum.keyAlias').get()
-                storePassword = providers.gradleProperty('verum.storePassword').get()
-                keyPassword = storePassword
-            }
-        }
-    }
     buildTypes {
         release {
-            minifyEnabled true
-            shrinkResources true
-            signingConfig = signingConfigs.findByName('owner') ?: signingConfigs.debug
+            minifyEnabled = true
+            shrinkResources = true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'rules.pro'
         }
     }
@@ -59,14 +49,14 @@ android {
 tasks.named('preBuild') {
     dependsOn visuals
     doFirst {
-        if (fileTree(bindings).matching { include '**/*.kt' }.isEmpty() || ['arm64-v8a', 'x86_64'].any { !new File(nativeLibs, it + '/libverum_app.so').isFile() })
+        if (fileTree(bindings).matching { include '**/*.kt' }.isEmpty() || ['arm64-v8a', 'x86_64'].any { !new File(nativeLibs, it + '/libwuhui_app.so').isFile() })
             throw new GradleException('Run android/kernel.ps1 first to build both libraries and the Kotlin contract.')
     }
 }
 baselineProfile {
     saveInSrc = true
     automaticGenerationDuringBuild = false
-    filter { include 'top.hicancan.verum.**' }
+    filter { include 'top.hicancan.wuhui.**' }
 }
 dependencies {
     implementation 'androidx.profileinstaller:profileinstaller:1.4.1'

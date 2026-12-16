@@ -3,7 +3,7 @@ plugins {
     id 'androidx.baselineprofile'
 }
 android {
-    namespace = 'top.hicancan.verum.profile'
+    namespace = 'top.hicancan.wuhui.profile'
     compileSdk = 36
     defaultConfig {
         minSdk = 26

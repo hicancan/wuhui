@@ -1,115 +1,271 @@
-# Results
+# 无悔 2.0.0 实测
 
-Measured on an Intel Core Ultra 9 275HX (24 cores), 32 GB DDR5, Windows 11, release build with
-`-C target-cpu=x86-64-v3`. One thread unless a row says otherwise. Every number names the build
-that produced it; numbers from older builds are kept only where the current build has not been
-measured yet.
+一盘棋能证明哪些事，取决于问法。下对一手可以只用排除法。给另一手定分，需要求出它的后果。检验整个棋手，先让两边从同一开局各执一次黑白，再看哪些失分能追溯到具体的一手。
 
-## Rules
+## 计算条件
 
-Perft 1–9 from the initial position equals OEIS A124004 (3,005,288 leaves at depth 9); the
-test runs in `cargo test`.
+Windows 11，Intel Core Ultra 9 275HX，32 GB 内存。原生引擎按 `-C target-cpu=x86-64-v3` 构建。单次搜索一个线程，多个独立问题可以并行。表中子差和失分以整子为单位，程序报告以百分之一子记录局面分。对局报告的 `discs` 和 `loss_lower_discs` 直接用子数。
 
-## Search on the frozen suites (`bench/`)
+| 对象 | 识别方式 |
+| --- | --- |
+| 发布命令行 | `75afd05da7f7d21dc8ec3e0e6d6744d1778420be2af36d1fc6eb21a23deb13c6` |
+| 第二轮对抗程序 | `e63d08f5790d77cf2fcc899749b93f898abad02579b9a63ae450ccc2afcc4894` |
+| 首轮对抗程序 | `bdda86b45bfcaae2b0154dfb94761c7feeb07bb81b4ea90c2f152f97f26e54ec` |
+| 内置权重 | `61794372d33beba4069fe9cd1ee4c3084b44108db74124e9741eb8348b4eaf1b` |
+| 对照版本 | `3a0880e`，`0b9aef2d011972822ccdca6e74088a8cf6a4e08b3aefd1b469e2559c969d28dd` |
 
-`verum search` with one thread and a depth budget is deterministic: equal output, node counts
-included, means equal search. These totals are the equivalence gate of every refactor.
+哈希均为实测文件的 SHA-256。不同机器、工具链和链接时间可能改变程序摘要。在同一台机器上比较程序时，以实际运行文件为准。第二轮补充了棋手原报和换色组失分下界，第三轮使用发布程序，能合算一段棋路的失分。三轮未更换搜索策略和权重。使用了不同的程序和开局，成绩分别列出。
 
-| Suite | Budget | Positions | Nodes |
-| --- | --- | ---: | ---: |
-| `mid.obf` (52 and 36 empties) | depth 20 | 24 | 78,982,867 |
-| `ffo.obf` #1–#39 | exact | 39 | 133,906,094 |
-| `ffo.obf` #40–#53 | exact | 14 | 4,843,561,679 |
+## 同一开局下两盘
 
-FFO #40–#53 takes 129.0 s on the current build (mean of two runs, 64 MiB table). In the same
-A-B-B-A session the build before the single-kernel refactor (`e80afe3`) visited the same nodes in
-137.7 s; the build before the endgame merge needed 6,190,682,243 nodes and 140.8 s / 156.2 s.
+[Edax 4.7](https://github.com/abulmo/edax-reversi/releases/tag/v4.7) 使用 Windows x86-64-v3 版和 [4.4 发行包里的评估文件](https://github.com/abulmo/edax-reversi/releases/tag/v4.4)。[Egaroucid 7.8.2](https://github.com/Nyanyan/Egaroucid/releases/tag/console_v7.8.2) 使用 Windows SIMD [控制台版](https://www.egaroucid.nyanyan.dev/en/console/)。程序摘要分别为 `4fed41049af795126acdaa1c99b1d6b03e11de546db12273449ee4739637ca41` 和 `bd15d5eab5b10ebdd5651ac1627caa49075ecad3659a1cdd5fab80a0b5adf7b9`。
 
-FFO #59 (34 empties, Black wipes White out) is answered `g8 +64` in 2,883 nodes with
-`--wipeout-nodes 8192`. The exported certificate (210 positions, 106 attacker choices, 42 defense
-edges, 11 terminals with zero White discs) is checked by `bench/verify_certificate.py`, which
-shares no code with the engine.
+双方都是独立进程，各用一个搜索线程，关闭开局库。每方全局 15 秒，没有加秒。裁判按实际经过时间计费，一次只下一局。每次同步完棋盘再报剩余时间，统一预留 0.75 秒给通信和超支，余量以秒为单位保留三位小数。无悔和 [Edax](https://github.com/abulmo/edax-reversi/blob/v4.7/src/gtp.c#L258-L270) 接收小数，[Egaroucid 的控制台](https://github.com/Nyanyan/Egaroucid/blob/console_v7.8.2/src/console/command.hpp#L494-L514) 把它读成整数秒。等时限仍然可能有用时、指令、内存、通信开销和功耗差异。没有测量等能耗或等指令数下的强弱。
 
-All 59 FFO positions have exact values. FFO #55, the last open one, is a draw with `g6` optimal:
-it was split by White's 14 replies and every branch was searched to the end (the heaviest, `b7`,
-took 6.626 G nodes).
+每轮对每位对手使用 30 个开局。每盘胜得 1 分，和得半分。得分率是总得分除以局数。按开局整组重采样 10,000 次，方括号给出均值的 95% 百分位区间。得分计入所有裁决，净胜子只计两盘都自然结束的开局。
 
-Exact coverage against the reference engines, 180 s per position, book off:
+| 开局集 | 对手 | 无悔胜／和／负 | 得分率及区间 | 每局净胜子及区间 | 平均秒数，无悔／对手 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 前 30 组 | Edax | 23／19／18 | 54.17% [43.33, 65.00] | +0.97 [+0.03, +1.93] | 13.07／13.59 |
+| 前 30 组 | Egaroucid | 38／17／5 | 77.50% [70.83, 84.17] | +5.80 [+3.57, +8.30] | 13.16／13.77 |
+| 留出 30 组 | Edax | 23／22／15 | 56.67% [48.33, 65.00] | +0.53 [−0.13, +1.13] | 13.01／13.40 |
+| 留出 30 组 | Egaroucid | 46／6／8 | 81.67% [71.67, 90.83] | +6.93 [+4.41, +9.59] | 13.15／13.80 |
+| 发布版 30 组 | Edax | 15／17／28 | 39.17% [30.83, 48.33] | −0.20 [−0.83, +0.50] | 13.02／13.61 |
+| 发布版 30 组 | Egaroucid | 34／9／17 | 64.17% [54.17, 74.17] | +3.87 [+1.93, +6.17] | 13.14／13.78 |
 
-| Engine | Solved | Wrong | Note |
-| --- | ---: | ---: | --- |
-| Edax 4.7 `-l 60` | 58/59 | 0 | #55 in 264.9 s; #59 in 1,881,623 nodes |
-| Egaroucid 7.8.2 SIMD `-l 60` | 58/59 | 0 | #55 in 323.9 s; #59 in 8,845,005 nodes |
-| v13 (`111a191`) | 51/59 | 0 | #39, #50, #53–#58 timed out |
+首轮取 [XOT](../bench/xot.txt) 的前 30 行。按第 8 手后的棋盘和行棋方归并八种几何对称，16 组在本地训练资料的同手位出现过，其中 14 组见于发布权重使用的那部分资料。首轮保留为可重做的固定对照。
 
-At 24–30 empties v13 visited 2.2–6.4× the nodes of Edax. Closing that gap moves the exact frontier
-earlier, which is the measurable part of the second goal.
+第二轮对 Egaroucid 的第 11 局，黑走完第 57 手后，执白的对手对 `go` 返回了 `??`。实战至此中止。无悔按规则得 1 分，该盘没有终局子差。这一组的两盘都从净胜子和整场失分计算里去掉。另把两盘都去掉再统计得分，无悔得 47／58 分（81.03%）。前两轮其余 239 盘均自然结束。
 
-## Evaluation
+[控制台代码](https://github.com/Nyanyan/Egaroucid/blob/console_v7.8.2/src/engine/common.hpp#L395-L398)会把超出棋盘范围的着法编号写成 `??`。重放棋谱，白方只有 A6 合法，此后双方完美应对可以和棋。另起一个对手进程，分别给出 0.848、0.999、1.000、1.598 秒，各交错重试 128 次，512 次都返回 A6。没有复现异常，不能归因于某个用时设置，也不能把假想和局写进实战成绩。第三轮 120 盘全部自然结束。
 
-The current weights are the v13 model: 30 parity-stratified stages, 50 pattern instances under
-D4 symmetry, a mobility table and a 64-wide SCReLU residual, fitted on 11.43 M positions labelled
-by depth-12+ search or exact solving at 19 empties or fewer (`train/data/gen6a`…`gen13b`; all
-self-play data is 297,956 games, 15.53 M positions). Mean absolute error in discs on 800
-unseen positions (202 exact at ≤19 empties, 598 midgame labelled by Edax level 12):
+第二轮对 Edax 的 60 局拿了 34 分，执黑 18 分，执白 16 分。若按同一开局的两盘合计，无悔有 12 组积分领先、13 组持平、5 组落后。再按净胜子看，15 组为正、8 组为零、7 组为负。任意去掉一组，每局平均净胜子仍在 +0.41 至 +0.72 之间。这个范围只用来看单个开局对均值的影响。第二轮对 Egaroucid，完整的 29 组中有 25 组净胜子为正。
 
-| Model | Exact MAE | Exact RMSE | Mid MAE | Mid MAE, \|y\| ≤ 10 |
+第二轮在比赛前冻结。3,623 个开局中，先排除试验用过的 62 个局面和本地 15 份训练资料中同手位出现的 1,855 个局面，两者有重合。余下 1,741 个局面，对每个局面的八种对称像，用两个 64 位无符号整数依次表示行棋方和对方的棋子。选字典序最小的一对，分别按小端写成 8 字节，顺次拼接。按这 16 字节的 SHA-256 升序取前 30 个。该条件只排除所查起始局面，后续仍可能转入熟悉的局面，对手训练资料也未知。
+
+下面给出第二轮在 XOT 文件中的行号，从 1 起。每行取 8 手的小写坐标，行末写一个 LF，所得文件的 SHA-256 为 `dc07751c143bbd75dc04616a9149a2523e3984c5241b01ad2c337b5b2c057efd`。比赛报告的 `openings_sha256` 对选中开局的二进制棋谱求摘要。
+
+```text
+3045 3396 1269 2444 115 3455 2580 2851 2650 1485
+2315 2532 2845 1643 884 3600 2576 2381 2151 987
+2134 3076 2332 575 1349 3323 2917 2272 3599 2869
+```
+
+第三轮使用发布程序。排除第二轮 30 组后，取上述排序紧接着的 30 组。纠错前后核对 194,455 次有标签的第 8 手后局面，35,955 个不同对称类及其出现次数完全一致。第三轮开局文本的 SHA-256 为 `fd67cb45fae0337a8bd372f6b43514d1412dbc34dfa848faaf083100e2422327`。
+
+```text
+2070 1803 3355 2820 275 1082 2695 1237 853 2961
+3022 152 930 2498 838 3576 1058 1857 2658 475
+1682 1085 620 1981 1035 3200 374 1651 479 262
+```
+
+### 从比赛追到一手
+
+只计需要选择的手。把剩余不超过 24 格的每个实战局面精算到底，再以独立棋规重放，交给 Edax 分别求解原局与全部合法后继。求解前去掉答案和着法提示，停手按实际行棋方换算。检查每个最优着、每个候选的已证区间，以及所走一手的精确失分。相同局面只要求解一次，实战统计则每次出现都算。
+
+| 开局集 | 对手 | 已核选择 | 其中失分的选择 | 已核失分合计 | 整场失分下界 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 前 30 组 | Edax | 665／666 | 0／1 | 0／4 | 34／92 |
+| 前 30 组 | Egaroucid | 667／643 | 0／40 | 0／248 | 12／360 |
+| 留出 30 组 | Edax | 657／676 | 0／0 | 0／0 | 24／56 |
+| 留出 30 组 | Egaroucid | 654／626 | 1／42 | 2／240 | 12／414 |
+| 发布版 30 组 | Edax | 667／659 | 0／0 | 0／0 | 44／32 |
+| 发布版 30 组 | Egaroucid | 681／638 | 0／31 | 0／154 | 20／252 |
+
+每格依次列无悔、对手。下界按换色组求出再相加。设一组两盘无悔合计净胜 $s$ 子，双方已核失分为 $K_A,K_B$。由[逐手相消](../README.md#子差选着与失分)，
+
+$$
+L_A=\max(K_A,K_B-s),\qquad L_B=L_A+s .
+$$
+
+两边的真实失分都可以比各自下界大相同的量。无悔在首轮对 Edax 的已解部分没有选错一手，整场却至少丢了 34 子。这些损失只能在更早的局面里。反过来，在同一场比赛中领先的 58 子里，只有 4 子来自这段残局。
+
+首轮共核了 2,601 个不同局面、17,123 个候选，含 83 个迫使对手停手的后继。554 个局面有不止一个最优着。11,334 个未定值候选的上界恰等于最优分，逐着解完发现 10,659 个严格较差。[最大反例相差 72 子](refuted.md#已确定最优分便给每一手都贴上搜索返回的分)。
+
+第二轮 2,537 个不同局面有 16,947 个候选，含 79 个迫使对手停手的后继。584 个局面存在并列最优。11,332 个未定值候选的上界等于最优分，其中 10,583 个严格较差。第 9 局对 Egaroucid 的第 47 手，G1 能赢 52 子。A6 的上界同为 +52，实际输 38 子，相差 **90 子**。
+
+第二轮对 Egaroucid 的第 29 局，无悔执黑赢 22 子。第 37 手，B7、D7 都可以下和，实战 E7 让白方能赢 2 子。到第 46 手，白方只有 G2 能保持胜势，实战 G3 让黑方赢 22 子。两手分别丢了 2 子和 24 子。只看终局会漏掉无悔先把和棋走成败局的那一手。
+
+第三轮核对了 2,579 个不同局面和 17,342 个候选，包含 77 个迫使对手停手的后继。583 个局面存在并列最优。11,502 个未定值候选的上界恰等于最优分，实际较差的有 10,765 个，差距最大为 102 子。
+
+第三轮对 Egaroucid 的第 1 局第 45 手，无悔执黑走 H2，能赢 54 子。B8 的上界也是 +54，逐着解完却是 −48。这 102 子是误读上界会造成的误差，实战没有走 B8。
+
+## 一个开局只有一个真值
+
+对同一开局，即使换了对手，黑方的完美子差 $x$ 也相同。对每盘棋，从实战终局向前撤销已核的失分，得到已解部分起点的黑方真值 $f$。没有解过任何一手时，直接用终局的黑方子差。无悔执黑的盘放入 $B$，执白的盘放入 $W$。两组各 $m$ 盘，无悔已核失分合计为 $K$。记 $[z]_+=\max(0,z)$。
+
+在未知的前半段，执黑至少丢了 $[x-f]_+$，执白至少丢了 $[f-x]_+$。把所有盘的 $f$ 从小到大排为 $f_{(1)},\ldots,f_{(2m)}$。只用这些信息就能断定无悔总失分至少为
+
+$$
+K+\min_x\left(\sum_{i\in B}[x-f_i]_+ +\sum_{i\in W}[f_i-x]_+\right)
+=K+\sum_{j=m+1}^{2m} f_{(j)}-\sum_{i\in B} f_i .
+$$
+
+每越过一个观测值，括号内函数的斜率增加 1，从 $-m$ 走到 $m$，中间两个值之间都取到最小值。端点已经是偶数，离散子差不改变结论。取 $m=1$ 就是换色一组的公式。**这个最小值约束的是全部这些棋的总损失**。它既不证明真实开局值等于中位数，也不支持把多出来的损失指定给某个对手。
+
+| 每轮无悔的总失分下界 | 按对手分开，只看终局 | 合用开局，只看终局 | 再核 14 空以内 | 再核 24 空以内 |
 | --- | ---: | ---: | ---: | ---: |
-| Edax 4.7 `eval.dat` | 5.673 | 7.277 | 3.410 | 2.862 |
-| Verum (v13 weights) | **4.677** | **6.117** | **3.081** | **2.548** |
+| 前 30 组 | 46 | 52 | 54 | 58 |
+| 留出 30 组 | 34 | 38 | 38 | 40 |
+| 发布版 30 组 | 60 | 62 | 62 | 66 |
 
-Multi-ProbCut error (σ of the deep score given the shallow one, in discs): 1.66 at ply 16 and
-2.07 at ply 24 (depth 20 from 10), 2.71 at ply 36 (24 from 12); Edax: 1.98, 2.48, 3.48.
+第三轮无悔在 24 空以内的 1,348 次选择全部最优。把两位对手分开看，能证明无悔至少丢了 44 + 20 = 64 子。合用开局真值后，至少丢了 **66 子**，都发生在更早阶段。
 
-## Matches
+[第 22 组](refuted.md#把同一开局对不同对手的成绩分别解释)展示了分开看两位对手会漏掉的 4 子。三轮各自核算。同一批棋的失分下界随复盘加深而升高，说明新证据排除了一些可能的解释，棋手当时的水平没有因此变化。只有相同题目、相同覆盖和同一套独立答案，才适合比较两个版本的绝对失分。
 
-The current build has played no scored match. The last scored results are for v13 (`111a191`),
-whose evaluation is the current one but whose search predates the endgame merge.
+### 能把差距缩到哪几手
 
-Public XOT openings (`openingssmall.txt`), 30 color-swapped pairs, one thread each, 15 s per
-game sudden death, book off, every game played to the end:
+首轮对 Egaroucid 的第 16 组，无悔执黑赢 4 子，换成执白输 16 子。两盘前 19 手相同。第 20 手轮白，第一盘 Egaroucid 下 C8，第二盘无悔下 D8。从这里开始，把两盘视作一次新的换色比较，仍然能消去起点值。
 
-| Opponent | W–D–L | Score (95% CI) | Disc margin (95% CI) |
-| --- | :---: | ---: | ---: |
-| Egaroucid 7.8.2 SIMD | 41–13–6 | 79.2% [70.8, 87.5] | +5.37 [+3.47, +7.37] |
-| Edax 4.7 | 31–14–15 | 63.3% [55.0, 71.7] | +1.17 [+0.30, +2.00] |
+从 24 空继续向前，逐局让 Edax 解到 30 空。第 31 手前的黑方真值分别是 +4 和 +16。从第 31 手到终局，双方没有一次失分。于是可以把 **无悔至少丢掉的 12 子** 缩到第 20 至 30 手的这 11 次选择。
 
-Both reference engines solved all 226 distinct positions these games reached at 14 empties. The
-exact margin there was already +5.37 against Egaroucid and +1.30 against Edax; after 14 empties
-both sides lost almost nothing (0.27 / 0.27 and 0.13 / 0.00 discs per game). Every lead came from
-the midgame, so the first goal is decided before the exact zone.
+| 无悔的席位 | 这段实战落点 |
+| --- | --- |
+| 第 31 局执黑 | 第 21 手 H5、23 手 C4、25 手 E7、27 手 D2、29 手 B7 |
+| 第 32 局执白 | 第 20 手 D8、22 手 H2、24 手 D7、26 手 H7、28 手 B8、30 手 B4 |
 
-Development games with the current search (book off, not scored): one thread at 4 min + 1 s
-went 10–2–4 against each of Edax and Egaroucid over 16 games; four threads went 3–8–5 against
-Edax and 9–2–5 against Egaroucid.
+这组的差值没有指明哪一手错了。第 20 手是第一处分歧，也可能两种走法都最优。
 
-## Regret audit
+### 不等棋下完，能看出多少
 
-`verum search --games` and the workbench report each move's regret. Exact regrets are true
-values. Heuristic ones compare two separate searches, of the position and of the position after
-the played move, whose leaves need not end on the same ply, and carry about one disc of noise:
-at 150 ms the workbench charged the first move f5 one disc against d3, although the four first
-moves are symmetric. Measure the goals with exact regrets, or with an audit whose two searches
-end on the same ply.
+在还剩 24 空的那一刻停下来。两盘都走过 36 次落子，包含规定开局的 8 手。停手不消耗空格。若提前结束，终局值保持不变。把当时的棋盘精算到底，记无悔执黑和执白两盘的黑方真值分别为 $f_b,f_w$。在此之前的总失分满足
 
-## Browser
+$$
+R_{B,\mathrm{前}}-R_{A,\mathrm{前}}=f_b-f_w.
+$$
 
-Current build, portable WASM in one worker of headless Chromium, initial position, 400 ms
-budget: depth 20, 1,280,001 nodes in 410 ms (3.1 M nodes/s).
+两个 $f$ 是停下时两幅棋图的黑方真值。之后发生什么都不会改写它们。棋谱和对局报告逐手对照，整组只要求两盘都已到达这个时点。前段用时取自棋谱的逐手整数毫秒，含棋手通信，不含离线复盘。对能走到终局的换色组，再从终局扣除后段双方的已知失分，得到的前段差值逐组完全相同。
 
-## Android frames
+| 开局集 | 对手 | 到达此处的组数 | 前段净优势合计 | 每局平均及区间 | 前段总失分下界，无悔／对手 | 每局前段秒数，无悔／对手 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 前 30 组 | Edax | 30 | +54 | +0.90 [+0.03, +1.83] | 34／88 | 12.62／13.35 |
+| 前 30 组 | Egaroucid | 30 | +100 | +1.67 [+0.83, +2.50] | 12／112 | 12.62／13.70 |
+| 留出 30 组 | Edax | 30 | +32 | +0.53 [−0.10, +1.13] | 24／56 | 12.61／13.23 |
+| 留出 30 组 | Egaroucid | 30 | +166 | +2.77 [+1.77, +3.83] | 10／176 | 12.64／13.74 |
+| 发布版 30 组 | Edax | 30 | −12 | −0.20 [−0.83, +0.50] | 44／32 | 12.63／13.39 |
+| 发布版 30 组 | Egaroucid | 30 | +78 | +1.30 [+0.43, +2.33] | 20／98 | 12.65／13.72 |
 
-`dumpsys gfxinfo` janky frames on release builds 1.0.2–1.0.3, suggestions off unless stated.
+首轮对 Edax 的 58 子优势中，54 子在进入 24 空前就已形成。对 Egaroucid 的 348 子里，100 子来自前段，248 子来自后段。两场比赛指向不同的改进问题。
 
-| Device | Game | Frames | Janky |
-| --- | --- | ---: | ---: |
-| Phone, Kirin 8000, touch-driven 120 Hz | human vs human, 24 moves | 2,365 | 1.27% |
-| Phone, Kirin 8000 | human vs Verum Expert, 24 human moves | 1,967 | 2.08% |
-| Phone, Kirin 8000, no touch (60 Hz) | Verum Novice vs Verum Novice, 60 s | 1,665 | 36.5% |
-| Tablet, Huawei BKY-W20 | Verum Novice vs Verum Novice, 60 s | 1,477 | 4.47% |
-| x86_64 emulator | human vs human, 72 moves | 3,639 | 2.86% |
+第二轮对 Edax，双方在 24 空以内的 657 和 676 次自由选择全部最优。32 子的净优势全部形成于此前，前段无悔自己也至少丢了 24 子。第二轮对 Egaroucid 的第 6 组在 24 空时两盘都还在下。29 个完整换色组的前段优势为 164 子，这组再贡献 2 子。这个切点是在逐手验算和看到中断后选用的，区间用于描述样本，不能当成预先指定的显著性检验。
 
-Every device drops about one frame per move on the UI thread, the frame that composes the new
-position. The phone's untouched engine game is slower everywhere else as well: issue-draw-commands
-waits about 11 ms per frame for a buffer and the GPU takes about 9 ms, so most frames span two
-vsyncs.
+第三轮对 Edax 净负 12 子。双方在 24 空以内的 1,326 次选择仍然全部最优。换色 30 组中，无悔按积分领先 4 组、打平 12 组、落后 14 组。28 盘负局里有 24 盘只输 2 子。得分率 39.17%，平均每盘只少 0.20 子，这两个数字衡量的是不同问题。
+
+第三轮对 Egaroucid 净胜 232 子，其中 78 子在前段形成，154 子来自 24 空以内。换色 30 组有 20 组净胜子为正，任意去掉一组，平均每局仍净胜 3.14 至 4.07 子。
+
+**在所测单线程、每方整局 15 秒的条件下**，对 Egaroucid 的三个样本都占优，对 Edax 的结果随开局集改变。不同轮次还受实时时钟、程序版本和系统负载影响。没有证据表明无悔在各种条件下都领先两位对手。若继续研究对 Edax 的差距，可以把第三轮这 24 盘输 2 子的棋从 24 空往前解，先查明哪些盘曾经可以走和，再定位失去和棋机会的一手。检验改进时，另取没有参加过诊断的开局。
+
+## 限额下选哪手，复盘时说得多准
+
+固定 136 盘、6,718 次选择。取两位对手试赛的前 4 盘各一份，加上 `gen0`、`gen4_d8_exact16`、`gen11a_d12_pv`、`gen13b_nnue_div` 各前 32 盘。取样在训练副本纠错前完成，棋谱 SHA-256 为 `e4b84590c0e5bb70b523874293e84ea957a0d6c725b7ba6b00b318372325d560`。这批棋用于回归，不能当作独立棋力样本。
+
+其中 1,563 个局面至多 14 空。无悔求出全部 7,571 个候选的终值，Edax 从各后继独立重算。384 题存在并列最优，269 手使对方停手。以下对照为本轮引入区间后、尚未让证明推翻错误建议的中间程序 `80fc6e2bf276915f6293957f060c17893ac8b431df572927b1159edc9047f4a6`。置换表 4 MiB，各题独立。
+
+**选着。** 每题使用 1、8、64、128、1,024、4,400、8,800、16,384、32,768 个节点。另以 `--all-moves` 在 32、512、8,800、32,768 个节点下复测。共 20,319 次比较，299 次真实失分减少，其余持平，没有一次多用节点。例如普通 8,800 节点下，1,563 题的选着总失分由 762 降到 442 子。
+
+**复盘。** 每次选择只有一份预算，分给实战前的搜索与实战后果的求解。沿同一盘棋前后传递证明。七档共 47,026 次比较，三种已证区间均无放宽，其中 240 次失分区间严格缩小。节点总数从 166,467,772 降至 165,672,671，无单项增加。逐条核对了实战着法、当时的估值、精确标记、首选和计时。
+
+| 每手节点 | 已确定失分的题数 | 旧估计绝对误差之和 | 新估计绝对误差之和 | 改善题数 | 退步题数 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 12 | 2,114 | 1,772 | 102 | 0 |
+| 8 | 65 | 2,039 | 1,753 | 81 | 0 |
+| 64 | 331 | 1,916 | 1,580 | 77 | 0 |
+| 128 | 440 | 1,738 | 1,463 | 68 | 0 |
+| 1,024 | 750 | 1,361 | 1,099 | 66 | 1 |
+| 8,800 | 1,111 | 831 | 467 | 100 | 4 |
+| 32,768 | 1,348 | 414 | 158 | 94 | 6 |
+
+每行分母都是已独立求解的 1,563 个选择，误差单位为子。10,941 个失分区间全部包含真值。**点估计有 11 次更偏。** 例如第 20 局第 40 手 H4 真实丢 12 子。在 32,768 个节点下，中间版一面推荐 H4 一面估计它丢了 6 子。发布版仍推荐 H4，估计丢 0 子，已证范围为 [0, 62]。这个估计比较自洽，也离真值更远。估计为零不能充当证明。
+
+### 为什么知道总数，却不知道错在哪手
+
+第 13 局，每手 8,800 个节点，置换表 4 MiB。白走第 41 手 H4 前至少能赢 24 子。第 43 手白下完 E7，只能赢 14 子。两手之间黑下 H5，黑方犯错只会帮白方。这三手中白方至少丢了 10 子。只查 H4，失分下界是 0。只查 E7，下界也是 0。把两次「也许」合在一起就会自相矛盾。逐着求到底，H4 从能赢 28 子走到赢 14 子，H5 和 E7 都没丢子。
+
+单看一段棋路能推出多紧的区间？从要统计的一方看，设相邻两个位置的真值是 $x,y$，已经证明的差值满足 $l\le x-y\le u$。先沿棋谱向后、再向前传递约束。设下一局面的可行范围是 $[a,b]$，那么选定 $x$ 后，下一步只能在
+
+$
+\max(a,x-u)\le y\le\min(b,x-l)
+$
+
+之间。轮到所查棋手并已复盘该手时，计入 $x-y$。对手的着法、规定开局和未查的着法仍限制相邻值，却不给本方计费。
+
+剩下的最小累计失分随起点值单调不减。起点提高 2 子，最小累计失分最多提高 2 子。终点时它恒为零。向前一步，两端点都随 $x$ 不降，且变动不超过 $x$ 的增量。要计费时，取最大的 $y$ 可以抵消最多的当前损失。无须计费时，取最小的 $y$ 可以让后段代价最低。两种情形都保持上述性质。求最小值从起点下界出发。求最大值的后段代价也有相同的单调性和增量界，从起点上界出发，反向取端点。这样沿棋路各走一趟就可以求得这些区间约束允许的最小、最大累计损失。先约束整盘，再合并不同的棋局，不把多出来的损失硬派给某一手。
+
+用第二轮对抗程序作直接对照，逐项复算相同的 20,319 次选着和 47,026 次逐手复盘，落点、分数、已证区间和节点数全部相同。另以独立程序枚举 65 个偶数值之间所有满足约束的转移，检查 136 盘 × 双方 × 7 档预算。1,904 个总区间的上下端点全部相符，405 个区间比逐手相加更窄，其中 8 个下界提高。没有放宽任何区间。这一批整盘估计不变。[只截取四手](refuted.md#把逐手失分的下界相加当作能证明的全部)就能看到总估计也会被证明纠正。
+
+再把 136 盘棋里黑白双方各自已证的最低失分相加。每手 8,800 节点时，逐手相加为 0 子，合算后为 26 子。每手 32,768 节点时，346 子提高到 **432 子**。两种算法在这两档分别用了相同的 35,575,723 和 124,361,574 个搜索节点。后一档新增的 86 子全来自同一次搜索已经得到的限制。再把每盘的黑白估计失分之差加回黑方终局子差，反推自由选择开始时的局面值。952 次都落在该局面已证的区间内。这是必要条件，不能证明每手估计都准确。
+
+## 训练标签
+
+从本地 15 份自我对弈棋谱重放 297,956 盘、15,529,922 个带标签局面。4,750,389 处标为精确，按行棋方与八种对称归并得到 4,667,150 个不同局面。使用第二套实现独立核对对称变换。203 个局面只需按棋规向下推演 1 至 5 手就能证明，其余 4,666,947 个用 Edax 4.7 单线程、等级 60、无开局库从棋盘重解。再让发布版无悔对全部分歧逐着求解。
+
+共有 153 盘的 414 个标签错了 2 至 12 子，平均绝对偏差 3.019 子。两种求解结果对这 414 处完全一致。训练副本记录原始来源摘要，除来源说明和上述分值外，其余字节逐项相同。更正后 4,342,361 对相邻精确观测中，负失分从 113 处降至 0。只查相邻关系会漏错。
+
+### 估值和分组
+
+发布权重沿用 v13 的数值。模型有 30 个按奇偶分层的阶段、50 个图案实例、行动力表和 64 维 SCReLU 残差。其历史资料范围为 `gen6a` 至 `gen13b`，共 11,426,377 个标签，含此次发现的 55 个错标。取更早各批已独立求解的局面，排除在这批历史资料任意手位出现过的对称类，再按对称类去重，剩 857,404 个局面。发布权重在其上的静态估值平均绝对误差为 **3.756 子**，均方根误差为 **5.326 子**。同一盘的相邻局面可能相关，样本也偏向早期自我对弈的残局。
+
+重新训练时，以每盘第一个有标签的局面代表该盘开局。按上述对称表示求 SHA-256，首字节小于 13 时整盘留出。138,160 个不同起点里留出 7,025 个、共 14,601 盘。训练 14,769,979 行，验证侧再去掉与训练重复的 91,567 行，余 668,376 行、652,376 个不同局面。两边用完整的 128 位表示求交，交集为空。
+
+RTX 5060 Laptop 上以全部 15 份资料做短训练，线性表迭代 3 次，残差网络训练 2 轮。验证集有 229,333 个经复核的精确标签。用写出后的整数模型在相同正确答案上计分，纠错前后两次训练的平均绝对误差分别为 4.686 和 4.687 子。这个小差值不能证明棋力变化。新训练验证集与发布权重的历史资料有重叠，不能用来给发布权重作独立评测。此次没有替换发布权重。
+
+## 冻结题和独立验算
+
+初始局面逐层枚举至 9 手，叶数与棋规测试的参考序列逐项相同，第 9 层为 3,005,288。用 [192 道六空题](../bench/order.obf) 做 `--all-moves` 验算，置换表 8 MiB。96 组旋转对照的最优着和分数全部符合题面，共 62,788 个节点。第 83 题 H7 和棋，H2 输 8 子。旋转到第 84 题，A2 和棋，A7 输 8 子。
+
+[FFO](../bench/ffo.obf) 第 59 题另给 8,192 个证明节点。2,883 个节点找到 G8、+64。独立[证书验算器](../bench/verify_certificate.py)访问 210 个局面、106 处进攻选择、42 条防守边，11 个终局中白子均为零。重复、缺失、非法着法、非法方别、负数、溢出、额外字段、不可达记录八种损坏均被拒绝。
+
+### 每题从空白记忆开始
+
+在逻辑处理器 12 上比较 `3a0880e` 和发布程序。每次只搜一道题，启动独立进程，置换表 64 MiB。两版先各做一次中盘第 2 题热身，不计入样本。奇数题按旧、新、新、旧的顺序执行，偶数题对调。24 道中盘题和 FFO 前 39 题再反转顺序各重复一次。共 584 次计时，逐次检查落点、分值、深度、证明类型和节点数。
+
+中盘搜 20 手，FFO 求到终局，第 59 题另给 8,192 个全灭证明节点。83 道题的上述输出逐项都一样。每题先按版本取平均用时，再把各题均值相加。节点列每题只计一次。最后一列按发布程序平均搜索时间比旧版短、相等、长的题数排列。
+
+| 题目 | 节点 | 旧版秒数 | 发布版秒数 | 用时变化 | 较短／相同／较长 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 中盘 24 题 | 73,587,051 | 4.574 | 4.566 | −0.19% | 7／1／16 |
+| FFO 1 至 39 | 127,286,507 | 2.272 | 2.282 | +0.47% | 16／5／18 |
+| FFO 40 至 59 | 29,824,449,826 | 631.970 | 636.837 | +0.77% | 8／0／12 |
+| 合计 | 30,025,323,384 | 638.816 | 643.685 | +0.76% | 31／6／46 |
+
+若连同进程启动和输出一起计时，旧版合计 644.87 秒，发布版 649.11 秒（+0.66%）。搜索时间增加最多的是 FFO 第 55 题，从 320.838 秒到 325.353 秒。用时也受机器温度、调度和频率影响。这里可以确认固定预算下的结果与工作量相同，不能声称逐题加速。
+
+FFO 第 55 题还剩 29 空。两版四次直接从原题解到和棋，均选 G6，访问 14,957,759,435 个节点。发布程序两次分别用 327.133 和 323.572 秒。
+
+#### 复测耗时最长的七道题
+
+先固定选择条件。取上面各次搜索平均超过 20 秒的题，新旧程序同时从同一题面出发，两次互换核心。第 55 题用逻辑处理器 12、13，另外六题用 10、11。两组同时执行，每组另用第 2 题热身。其他核心还在验算棋局和测试客户端，负载与上表不同。两版仍然逐题得到相同的落点、分数、深度、证明类型和节点数。
+
+这里另记 Windows 的[进程周期数](https://learn.microsoft.com/en-us/windows/win32/api/realtimeapiset/nf-realtimeapiset-queryprocesscycletime)，包括启动和退出，不能当成搜索树大小。百分比为发布程序相对旧版的变化。
+
+| FFO | 旧版搜索秒数 | 发布版搜索秒数 | 搜索用时变化 | 进程周期数变化 |
+| --- | ---: | ---: | ---: | ---: |
+
+| 50 | 25.351 | 25.109 | −0.96% | −0.82% |
+| 53 | 57.696 | 57.005 | −1.20% | −0.96% |
+| 54 | 74.293 | 74.340 | +0.06% | −1.37% |
+| 55 | 354.742 | 356.359 | +0.46% | +0.30% |
+| 56 | 34.073 | 34.406 | +0.98% | +0.87% |
+| 57 | 63.330 | 63.827 | +0.78% | +0.52% |
+| 58 | 65.110 | 65.799 | +1.06% | −0.02% |
+| 合计 | 674.595 | 676.843 | +0.33% | −0.01% |
+
+换核后，第 55 题两次对照的快慢次序相反。七题合计搜索时间多 0.33%，进程周期数少 0.009%。第 56、57 题两项都增加，仍值得跟踪。样本没有区分小幅的实现开销和系统波动，未据此认定性能改进。
+
+## 重做关键对照
+
+以下命令在仓库根目录用 PowerShell 7 执行。把 `wuhui.exe` 加入搜索路径，按[训练说明](../README.md#训练)建立 Python 环境。报告和证明使用新文件。外部程序也要能从路径中找到，评估文件按各自程序的要求放好。报告对命令中显式写出的可读程序路径记录文件摘要。把第二轮或第三轮的行号从 [XOT](../bench/xot.txt) 取出后，以 `--xot` 指定所得文件即可复测。
+
+```powershell
+wuhui search --file bench/mid.obf --depth 20 --tt-mb 64 --report mid.jsonl
+wuhui search --file bench/order.obf --all-moves --tt-mb 8 --report order.jsonl
+Get-Content bench/ffo.obf -Tail 1 | Set-Content last.obf -Encoding ascii
+wuhui search --file last.obf --tt-mb 64 --wipeout-nodes 8192 --certificate-dir proof
+train/.venv/Scripts/python.exe bench/verify_certificate.py last.obf proof/001.cert
+
+$a = 'gtp:"' + (Get-Command wuhui.exe).Source + '" gtp --threads 1 --tt-mb 128'
+$b = 'gtp:"' + (Get-Command wEdax-x86-64-v3.exe).Source + '" -gtp -n 1 -h 22 -ponder off -book-usage off'
+$c = 'egaroucid:"' + (Get-Command Egaroucid_for_Console_7_8_2_SIMD.exe).Source + '" -t 1 -hash 22 -nobook'
+wuhui match $a $b --xot bench/xot.txt --pairs 30 --time 15 --jobs 1 --seed 1 --record edax.games --report edax.jsonl
+wuhui match $a $c --xot bench/xot.txt --pairs 30 --time 15 --jobs 1 --seed 1 --record ega.games --report ega.jsonl
+```
