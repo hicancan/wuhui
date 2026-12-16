@@ -17,11 +17,12 @@ let kernel: Promise<WebAssembly.Module> | undefined;
 let weights: Promise<Blob> | undefined;
 
 async function compile() {
-  // The retry button reloads the document if the referee never started.
+  // A failed first load retries via document reload. Once a service worker
+  // owns the page, forcing a network reload breaks offline play in Firefox.
   const [navigation] = performance.getEntriesByType('navigation') as PerformanceNavigationTiming[];
   const response = await fetch(new URL('../wasm-pkg/rules.bin', import.meta.url), {
     integrity: rulesHash,
-    cache: navigation?.type === 'reload' ? 'reload' : 'default',
+    cache: first && navigation?.type === 'reload' ? 'reload' : 'default',
   });
   if (!response.ok || !response.body) throw new Error('Rules unavailable');
   const copy = first ? [response.clone()] : [];
