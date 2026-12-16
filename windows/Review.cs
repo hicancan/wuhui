@@ -71,7 +71,7 @@ internal sealed partial class TableWindow
     PageHeader ReviewHeader(uint count, uint index)
     {
         var toolbar = new WrapRow { Gap = N("space.s") };
-        toolbar.Children.Add(Tool("review.library", "branch", () => _ = Shelf(), "library"));
+        toolbar.Children.Add(Tool("review.library", "library", () => _ = Shelf(), "library"));
         toolbar.Children.Add(Tool("action.import", "import", () => _ = FileIn(), "import"));
         if (count > 0)
             toolbar.Children.Add(
@@ -670,8 +670,9 @@ internal sealed partial class TableWindow
                         open: () =>
                         {
                             dialog.Hide();
-                            if (!active)
-                                notebook.Open(file.FullName);
+                            if (active)
+                                return;
+                            notebook.Open(file.FullName);
                             Top();
                         }
                     );

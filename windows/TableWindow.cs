@@ -28,8 +28,6 @@ internal sealed partial class TableWindow : Window
     Preferences pref = Preferences.Load();
     string page = "play";
     bool loaded;
-    static readonly SeriesOptions Options = WuhuiAppMethods.SeriesOptions();
-    SeriesPlan plan = Options.Plan;
     Action? resizeSetup;
     int cursor = -1;
     Flyout? chooser;
@@ -833,15 +831,34 @@ internal sealed partial class TableWindow : Window
             var alignment = black ? HorizontalAlignment.Left : HorizontalAlignment.Right;
             var title = Text(name, compact ? "label" : "body");
             title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-            title.HorizontalAlignment = alignment;
             if (page == "play")
             {
-                var caption = Kit.Line(2, title, Kit.Icon("M3.5,6 L8,10.5 L12.5,6", 14, "muted"));
-                caption.HorizontalAlignment = alignment;
-                labels.Children.Add(caption);
+                var pad = N(compact ? "space.xs" : "space.s");
+                var seatButton = new Tap(Ink("surface"), Ink("brandContainer"))
+                {
+                    Content = title,
+                    Padding = new(pad, 3, pad, 3),
+                    MinWidth = N("size.control"),
+                    MinHeight = compact ? 28 : 32,
+                    CornerRadius = new(N("radius.control")),
+                    HorizontalAlignment = alignment,
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                };
+                Identify(seatButton, black ? "black-seat" : "white-seat");
+                AutomationProperties.SetName(
+                    seatButton,
+                    $"{Table.SideName(side)} · {name} · {T("seat.title")}"
+                );
+                ToolTipService.SetToolTip(seatButton, T("seat.title"));
+                seatButton.Click += (_, _) =>
+                    Choose(seatButton, seat, x => ChooseSeat(side, x), second);
+                labels.Children.Add(seatButton);
             }
             else
+            {
+                title.HorizontalAlignment = alignment;
                 labels.Children.Add(title);
+            }
             var color = T(black ? "seat.plays_black" : "seat.plays_white");
             var turn = seat switch
             {
@@ -888,27 +905,8 @@ internal sealed partial class TableWindow : Window
                 stripe.Children.Add(labels);
                 stripe.Children.Add(disc);
             }
-            FrameworkElement player = stripe;
-            if (page == "play")
-            {
-                var seatButton = new Tap(ClearBrush(), Ink("surface"))
-                {
-                    Content = stripe,
-                    MinHeight = N("size.target"),
-                    CornerRadius = new(N("radius.control")),
-                    HorizontalAlignment = alignment,
-                };
-                Identify(seatButton, black ? "black-seat" : "white-seat");
-                AutomationProperties.SetName(
-                    seatButton,
-                    $"{Table.SideName(side)} · {name} · {count.Text} · {status.Text}"
-                );
-                seatButton.Click += (_, _) =>
-                    Choose(seatButton, seat, x => ChooseSeat(side, x), second);
-                player = seatButton;
-            }
-            Grid.SetColumn(player, black ? 0 : 2);
-            row.Children.Add(player);
+            Grid.SetColumn(stripe, black ? 0 : 2);
+            row.Children.Add(stripe);
         }
         if (width < 380)
             return row;

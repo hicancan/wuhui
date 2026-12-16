@@ -25,7 +25,7 @@ internal sealed class Table : IDisposable
     CancellationTokenSource generation = new();
     int passStamp;
     bool needsReset;
-    public bool CanPlay => !Paused && Turn is Turn.Human;
+    public bool CanPlay => !Paused && !needsReset && Turn is Turn.Human;
     public string? StorageError { get; private set; }
 
     public Table(bool competition = false)
@@ -127,6 +127,7 @@ internal sealed class Table : IDisposable
             return;
         Cancel();
         Game.SetSeat(side, seat);
+        View = Game.View();
         Paused = false;
         Run(clear: true);
     }
@@ -192,6 +193,16 @@ internal sealed class Table : IDisposable
         {
             while (!token.IsCancellationRequested)
             {
+                // Turn starts the referee's clock. Both seats must be ready first.
+                if (needsReset)
+                {
+                    Deadline = null;
+                    var black = competitive && View.Black is Seat.Wuhui;
+                    var white = competitive && View.White is Seat.Wuhui;
+                    await Task.Run(() => engine.Reset(black, white), token);
+                    token.ThrowIfCancellationRequested();
+                    needsReset = false;
+                }
                 int previous = View.Plies.Length;
                 var wasOver = View.Result != null;
                 Turn = Game.Turn();
@@ -219,12 +230,6 @@ internal sealed class Table : IDisposable
                 Refresh();
                 if (Paused)
                     return;
-                if (needsReset)
-                {
-                    await Task.Run(() => engine.Clear(), token);
-                    token.ThrowIfCancellationRequested();
-                    needsReset = false;
-                }
                 if (Turn is Turn.Over)
                 {
                     if (Contest?.View().Current == null)
@@ -262,37 +267,7 @@ internal sealed class Table : IDisposable
                     }
                     return;
                 }
-                var timer = System.Diagnostics.Stopwatch.StartNew();
-                var request = Turn;
-                uint ticket = request is Turn.Engine local
-                    ? local.Ticket
-                    : ((Turn.Remote)request).Ticket;
-                Analysis analysis;
-                try
-                {
-                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    deadline.CancelAfter(
-                        TimeSpan.FromMilliseconds((View.Clocks?.LimitMs ?? 30_000) + 2)
-                    );
-                    analysis = request is Turn.Engine e
-                        ? await Task.Run(() => engine.Think(e.Position, e.Budget), token)
-                        : await Fetch((Turn.Remote)request, deadline.Token);
-                }
-                catch (Exception) when (competitive && !token.IsCancellationRequested)
-                {
-                    Game.Fail(ticket);
-                    continue;
-                }
-                token.ThrowIfCancellationRequested();
-                if (!competitive && View.Black is not Seat.Human && View.White is not Seat.Human)
-                {
-                    var wait = (int)(
-                        N("motion.flip") + N("motion.flipDelay") - timer.ElapsedMilliseconds
-                    );
-                    if (wait > 0)
-                        await Task.Delay(wait, token);
-                }
-                Game.Play(ticket, analysis.Reply);
+                await Answer(Game, Turn, token);
             }
         }
         catch (Exception) when (token.IsCancellationRequested) { }
@@ -302,6 +277,42 @@ internal sealed class Table : IDisposable
             Notice = T(Turn is Turn.Remote ? "seat.remote.failed" : "app.unavailable");
             Refresh();
         }
+    }
+
+    async Task Answer(Match game, Turn request, CancellationToken token)
+    {
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        uint ticket = request is Turn.Engine local ? local.Ticket : ((Turn.Remote)request).Ticket;
+        Analysis analysis;
+        try
+        {
+            // A timed reply goes straight back to the referee, independent of UI painting.
+            if (request is Turn.Engine e)
+                analysis = await Task.Run(() => engine.Think(e.Position, e.Budget), token)
+                    .ConfigureAwait(!competitive);
+            else
+            {
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(
+                    TimeSpan.FromMilliseconds((View.Clocks?.LimitMs ?? 30_000) + 2)
+                );
+                analysis = await Task.Run(() => Fetch((Turn.Remote)request, deadline.Token), token)
+                    .ConfigureAwait(!competitive);
+            }
+        }
+        catch (Exception) when (competitive && !token.IsCancellationRequested)
+        {
+            game.Fail(ticket);
+            return;
+        }
+        token.ThrowIfCancellationRequested();
+        if (!competitive && View.Black is not Seat.Human && View.White is not Seat.Human)
+        {
+            var wait = (int)(N("motion.flip") + N("motion.flipDelay") - timer.ElapsedMilliseconds);
+            if (wait > 0)
+                await Task.Delay(wait, token);
+        }
+        game.Play(ticket, analysis.Reply);
     }
 
     public void Dispose()

@@ -186,6 +186,10 @@ internal sealed partial class TableWindow
                 host.Children.Add(clock);
         }
         var tally = Stack(N("space.xs"));
+        var seed = Text($"{T("series.seed")}  {s.Seed}", "caption", "muted");
+        seed.IsTextSelectionEnabled = true;
+        Identify(seed, "series-seed");
+        tally.Children.Add(seed);
         tally.Children.Add(
             Text(
                 T(
@@ -232,6 +236,7 @@ internal sealed partial class TableWindow
                     () =>
                     {
                         Top();
+                        plan = plan! with { Seed = NewSeed(s.Seed) };
                         competition.ResetSeries();
                     },
                     "series-new",

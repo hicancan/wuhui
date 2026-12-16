@@ -202,7 +202,7 @@ class PlayThrough {
             println("last-row bottom=" + rowBottom + " nav-label top=" + navTop)
             two("review-bottom")
             if (device.displayWidth < device.displayHeight) {
-                val back = By.text(onTable { it.design.text("play.moves") })
+                val back = By.text(onTable { it.design.text("review.backToList") })
                 val row = By.text(lastRow)
                 for (system in listOf(false, true)) {
                     tap(row)
@@ -239,6 +239,40 @@ class PlayThrough {
             device.setOrientationNatural()
         } finally {
             device.unfreezeRotation()
+            screen.close()
+        }
+    }
+
+    @Test
+    fun switchSeatsDuringPlay() {
+        screen = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            val d = onTable { t ->
+                t.select(0, Seat.Human)
+                t.select(1, Seat.Human)
+                t.newGame()
+                t.design
+            }
+            for (side in listOf(Side.BLACK, Side.WHITE)) {
+                tapLegal()
+                until { onTable { it.view.positions.last().turn != side } }
+                val before = onTable { it.view }
+                val human = d.seat(Seat.Human, side == Side.WHITE)
+                val master = Seat.Wuhui(Level.MASTER)
+                tap(By.text(human))
+                tap(By.text(d.seat(master)))
+                until { onTable { it.seat(side) == master } }
+                shot("switch-" + side.name.lowercase())
+                tap(By.text(d.seat(master)))
+                tap(By.text(human))
+                until { onTable { it.seat(side) == Seat.Human } }
+                onTable {
+                    assertEquals(before.positions, it.view.positions)
+                    assertEquals(before.plies, it.view.plies)
+                    assertTrue(it.turn is Turn.Human)
+                }
+            }
+        } finally {
             screen.close()
         }
     }
@@ -310,6 +344,13 @@ class PlayThrough {
                 assertEquals(1200, v.rows.single { row -> row.ply == 4u }.regret)
             }
             two("study")
+            val d = onTable { it.design }
+            val shown = onTable { it.studyFile to it.review!!.at }
+            tap(By.text(d.text("review.library")))
+            until { device.hasObject(By.text(d.text("review.current"))) }
+            device.pressBack()
+            until { !device.hasObject(By.text(d.text("review.current"))) }
+            assertEquals(shown, onTable { it.studyFile to it.review!!.at })
             tap(By.desc("H4"))
             until { onTable { it.review?.draft?.plies?.size == 2 } }
             assertEquals(64.toUByte(), onTable { it.review!!.draft!!.plies.last().mv })
@@ -438,6 +479,21 @@ class PlayThrough {
                 assertNull(t.deadline)
                 assertTrue(t.options.preview.legal.isNotEmpty())
             }
+            val seed = By.clazz("android.widget.EditText")
+            until { device.hasObject(By.desc(d.text("series.seed"))) }
+            fun edit(value: String) {
+                device.findObject(seed).text = value
+                until { device.findObject(seed)?.text == value }
+            }
+            edit("0")
+            until { onTable { it.plan.seed == 0u && it.options.preview == seriesOptions(0u).preview } }
+            edit("4294967295")
+            until { onTable { it.plan.seed == UInt.MAX_VALUE } }
+            edit("4294967296")
+            until { device.hasObject(By.text("0–4294967295")) }
+            assertEquals(UInt.MAX_VALUE, onTable { it.plan.seed })
+            edit("42")
+            until { onTable { it.options.preview == seriesOptions(42u).preview } }
             two("series-setup")
             fun pairs(value: String) = By.clazz("android.widget.EditText").text(value)
             val disabled = By.text(d.text("series.start"))
@@ -463,6 +519,16 @@ class PlayThrough {
                 t.select(2, Seat.Human)
                 t.select(3, Seat.Human)
             }
+            val chosen = onTable { it.options }
+            tap(By.text(d.text("series.shuffle")))
+            until { onTable { it.plan.seed != chosen.plan.seed } }
+            onTable { t ->
+                assertNotEquals(chosen.preview.position, t.options.preview.position)
+                assertEquals(chosen.plan.copy(seed = t.plan.seed), t.plan)
+                assertEquals(seriesOptions(t.plan.seed).preview, t.options.preview)
+            }
+            edit("42")
+            until { onTable { it.options == chosen } }
             val start = By.textContains(d.text("series.games", "n" to 4))
             until {
                 if (!device.hasObject(start))
@@ -479,8 +545,71 @@ class PlayThrough {
             until { onTable { it.standing?.total == 4u } }
             onTable { t ->
                 assertEquals(t.options.preview.position, t.view.positions.last().position)
+                assertEquals(42u, t.standing!!.seed)
                 assertTrue(t.standing!!.games.first().aBlack)
                 assertFalse(t.standing!!.games.last().aBlack)
+            }
+        } finally {
+            screen.close()
+        }
+    }
+
+    @Test
+    fun dispatchClock() {
+        val plan =
+            seriesOptions(42u).plan.copy(a = Seat.Human, b = Seat.Human, seconds = 1u, pairs = 2u)
+        Series(plan).use { series ->
+            series.game().use { game ->
+                Thread.sleep(1100)
+                val before = checkNotNull(game.view().clocks)
+                assertNull(before.running)
+                assertNull(before.limitMs)
+                val t = game.turn() as Turn.Human
+                val live = checkNotNull(game.view().clocks)
+                assertEquals(Side.BLACK, live.running)
+                assertTrue(checkNotNull(live.limitMs) in 1uL..1000uL)
+                game.play(t.ticket, Reply(t.legal.first(), null, null, false))
+                assertNull(game.view().clocks!!.running)
+                Thread.sleep(1100)
+                game.fail((game.turn() as Turn.Human).ticket)
+            }
+            checkNotNull(series.nextGame()).use { game ->
+                assertNull(game.view().clocks!!.limitMs)
+                game.fail((game.turn() as Turn.Human).ticket)
+            }
+            checkNotNull(series.nextGame()).use { game ->
+                assertNull(game.view().clocks!!.running)
+                val openings = series.view().games.map { it.opening }
+                assertEquals(
+                    List(2) { "f5f6e6d6c5g4g5e3" } + List(2) { "f5f4g3g6f3f6g5d6" },
+                    openings,
+                )
+            }
+        }
+    }
+
+    @Test
+    fun stalledDisplayDoesNotForfeitAReply() {
+        screen = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            onTable {
+                it.navigate("series")
+                it.plan =
+                    it.plan.copy(seed = 42u, a = Seat.Human, b = Seat.Wuhui(Level.NOVICE), seconds = 1u)
+                it.startSeries()
+            }
+            until { onTable { it.turn is Turn.Human } }
+            onTable {
+                it.place((it.turn as Turn.Human).legal.first())
+                assertTrue(it.turn is Turn.Engine)
+                // Block only the Android main thread, longer than the entire allowance.
+                Thread.sleep(1300)
+            }
+            until { onTable { it.turn is Turn.Human || it.standing!!.current != 0u } }
+            onTable {
+                assertEquals(0u, it.standing!!.current)
+                assertNull(it.view.result)
+                assertEquals(10, it.view.plies.size)
             }
         } finally {
             screen.close()
@@ -497,13 +626,19 @@ class PlayThrough {
             }
             onTable {
                 it.navigate("series")
-                assertEquals(seriesOptions().plan, it.plan)
+                assertEquals(seriesOptions(it.plan.seed).plan, it.plan)
+                it.plan = it.plan.copy(seed = 42u)
                 it.startSeries()
+                assertNull(it.turn)
+                assertNull(it.deadline)
+                assertNull(it.view.clocks!!.running)
             }
             two("series")
             until(240000) { onTable { it.standing?.current == null } }
             onTable {
                 val games = it.standing!!.games
+                assertEquals(42u, it.standing!!.seed)
+                assertEquals(List(2) { "f5f6e6d6c5g4g5e3" }, games.map { g -> g.opening })
                 val margins = games.map { g -> checkNotNull(g.score?.discs) }
                 val paired = checkNotNull(it.standing!!.paired)
                 val net = margins.sum()
@@ -607,6 +742,39 @@ class PlayThrough {
                 assertNotNull(v.original.result!!.forfeit)
             }
             shot("timeout")
+            onTable {
+                it.navigate("series")
+                val old = it.options
+                it.resetSeries()
+                assertNotEquals(old.preview.position, it.options.preview.position)
+                assertEquals(old.plan.copy(seed = it.plan.seed), it.plan)
+                assertNull(it.deadline)
+            }
+        } finally {
+            screen.close()
+        }
+    }
+
+    @Test
+    fun remoteContest() {
+        val url = args.getString("remote") ?: return
+        screen = ActivityScenario.launch(MainActivity::class.java)
+        try {
+            onTable {
+                it.navigate("series")
+                it.plan = it.plan.copy(seed = 42u, a = Seat.Remote(url), b = Seat.Human, seconds = 37u)
+                it.startSeries()
+                assertTrue(it.turn is Turn.Remote)
+            }
+            // A remote search may legitimately cross the 30 s untimed practice timeout.
+            until(42000) { onTable { it.turn is Turn.Human || it.standing!!.current != 0u } }
+            onTable {
+                assertEquals(0u, it.standing!!.current)
+                assertNull(it.view.result)
+                assertEquals(9, it.view.plies.size)
+                assertEquals(Side.WHITE, it.view.clocks!!.running)
+            }
+            shot("remote-competition")
         } finally {
             screen.close()
         }

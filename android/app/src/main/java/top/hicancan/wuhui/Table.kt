@@ -11,6 +11,7 @@ import java.io.File
 import java.time.Duration
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
+import kotlin.random.Random
 import kotlinx.coroutines.*
 import okhttp3.*
 
@@ -52,8 +53,14 @@ class Table(app: Application) : AndroidViewModel(app) {
 
     var errorKey by mutableStateOf<String?>(null)
     var picker by mutableStateOf<Int?>(null)
-    val options = seriesOptions()
-    var plan by mutableStateOf(options.plan)
+    var options by mutableStateOf(seriesOptions(Random.nextInt().toUInt()))
+        private set
+    var plan: SeriesPlan
+        get() = options.plan
+        set(value) {
+            val source = if (value.seed == plan.seed) options else seriesOptions(value.seed)
+            options = source.copy(plan = value)
+        }
     private var series: Series? = null
     private var seriesFile: File? = null
     var standing by mutableStateOf<SeriesView?>(null)
@@ -203,7 +210,7 @@ class Table(app: Application) : AndroidViewModel(app) {
     private inner class Session(var game: Match, val fixed: Boolean) : AutoCloseable {
         private val engine = Engine(16u, 1u)
         var view by mutableStateOf(game.view())
-        var turn by mutableStateOf(game.turn())
+        var turn by mutableStateOf<Turn?>(null)
         var analysis by mutableStateOf<Analysis?>(null)
         var passSide by mutableStateOf<Side?>(null)
         var paused by mutableStateOf(false)
@@ -221,6 +228,8 @@ class Table(app: Application) : AndroidViewModel(app) {
             clock?.cancel()
             engine.stop()
             game.cancel()
+            turn = null
+            deadline = null
             analysis = null
         }
 
@@ -233,7 +242,18 @@ class Table(app: Application) : AndroidViewModel(app) {
             game.close()
             game = next
             view = game.view()
-            drive(clear = true, save = true)
+            if (fixed) startContest() else drive(clear = true, save = true)
+        }
+
+        // Both colours get fresh search tables before the referee starts the first clock.
+        fun startContest() {
+            val black = view.black is Seat.Wuhui
+            val white = view.white is Seat.Wuhui
+            if (!black && !white) return drive()
+            work = viewModelScope.launch {
+                withContext(Dispatchers.Default) { engine.reset(black, white) }
+                drive()
+            }
         }
 
         fun place(m: UByte) {
@@ -273,7 +293,7 @@ class Table(app: Application) : AndroidViewModel(app) {
             work = viewModelScope.launch {
                 try {
                     if (needsReset) {
-                        withContext(Dispatchers.Default) { engine.clear() }
+                        withContext(Dispatchers.Default) { engine.reset(false, false) }
                         if (id != generation) return@launch
                         needsReset = false
                     }
@@ -289,27 +309,39 @@ class Table(app: Application) : AndroidViewModel(app) {
                             }
                         is Turn.Engine,
                         is Turn.Remote -> {
+                            val active = game
+                            val ticket =
+                                if (t is Turn.Engine) t.ticket else (t as Turn.Remote).ticket
+                            val expires = deadline
                             val began = SystemClock.elapsedRealtime()
-                            val r =
-                                if (t is Turn.Engine)
-                                    withContext(Dispatchers.Default) {
-                                        engine.think(t.position, t.budget)
-                                    }
-                                else remote(t as Turn.Remote)
-                            if (id != generation) return@launch
-                            if (!fixed && view.black != Seat.Human && view.white != Seat.Human)
-                                delay(
-                                    (design.num("motion.flip").toLong() -
-                                            (SystemClock.elapsedRealtime() - began))
-                                        .coerceAtLeast(0)
-                                )
-                            if (id == generation) {
-                                game.play(
-                                    if (t is Turn.Engine) t.ticket else (t as Turn.Remote).ticket,
-                                    r.reply,
-                                )
-                                drive(save = true)
+                            val reply =
+                                withContext(Dispatchers.Default) {
+                                    val answer =
+                                        try {
+                                            if (t is Turn.Engine) engine.think(t.position, t.budget)
+                                            else remote(t as Turn.Remote, expires)
+                                        } catch (e: Exception) {
+                                            if (!fixed) throw e
+                                            ensureActive()
+                                            active.fail(ticket)
+                                            return@withContext null
+                                        }
+                                    // A busy display must never charge the player for a frame.
+                                    ensureActive()
+                                    if (fixed) active.play(ticket, answer.reply)
+                                    answer.reply
+                                }
+                            if (!fixed) {
+                                if (view.black != Seat.Human && view.white != Seat.Human)
+                                    delay(
+                                        (design.num("motion.flip").toLong() -
+                                                (SystemClock.elapsedRealtime() - began))
+                                            .coerceAtLeast(0)
+                                    )
+                                if (id != generation) return@launch
+                                active.play(ticket, checkNotNull(reply))
                             }
+                            if (id == generation) drive(save = true)
                         }
                         is Turn.Over ->
                             if (fixed && standing?.current != null) {
@@ -320,13 +352,8 @@ class Table(app: Application) : AndroidViewModel(app) {
                 } catch (e: Exception) {
                     if (e is CancellationException && e !is TimeoutCancellationException) throw e
                     if (id != generation) return@launch
-                    if (fixed && (t is Turn.Engine || t is Turn.Remote)) {
-                        game.fail(if (t is Turn.Engine) t.ticket else (t as Turn.Remote).ticket)
-                        drive()
-                    } else {
-                        paused = true
-                        errorKey = if (t is Turn.Remote) "seat.remote.failed" else "file.failed"
-                    }
+                    paused = true
+                    errorKey = if (t is Turn.Remote) "seat.remote.failed" else "file.failed"
                 }
             }
         }
@@ -375,6 +402,13 @@ class Table(app: Application) : AndroidViewModel(app) {
         standing = s.view()
     }
 
+    fun shuffle() {
+        val previous = options.preview.position
+        do {
+            plan = plan.copy(seed = Random.nextInt().toUInt())
+        } while (options.preview.position == previous)
+    }
+
     fun resetSeries() {
         if (standing?.current != null) return
         contest?.close()
@@ -383,6 +417,7 @@ class Table(app: Application) : AndroidViewModel(app) {
         series = null
         seriesFile = null
         standing = null
+        shuffle()
     }
 
     fun startSeries() {
@@ -392,14 +427,14 @@ class Table(app: Application) : AndroidViewModel(app) {
         standing = s.view()
         seriesFile = library.file()
         contest = Session(s.game(), true)
-        contest!!.drive()
+        contest!!.startContest()
     }
 
-    private fun advance() {
+    private suspend fun advance() {
         val s = series ?: return
         val next = s.nextGame()
+        library.archive(seriesFile!!, s.export())
         standing = s.view()
-        library.write(seriesFile!!, s.export())
         if (next != null) contest!!.replace(next)
     }
 
@@ -584,8 +619,11 @@ class Table(app: Application) : AndroidViewModel(app) {
     suspend fun probe(url: String): Boolean =
         withTimeout(3500) { acceptsPong(exchange(url, ping())) }
 
-    private suspend fun remote(t: Turn.Remote): Analysis =
-        withTimeout(30_000) { readReply(exchange(t.url, t.request), t.ticket) }
+    private suspend fun remote(t: Turn.Remote, expires: Long?): Analysis {
+        // Only untimed practice has a transport timeout of its own.
+        val wait = expires?.let { (it - SystemClock.elapsedRealtime()).coerceAtLeast(0) + 2 } ?: 30_000L
+        return withTimeout(wait) { readReply(exchange(t.url, t.request), t.ticket) }
+    }
 
     private suspend fun exchange(url: String, request: String): String =
         suspendCancellableCoroutine { cont ->

@@ -76,8 +76,8 @@ impl Wuhui {
         to_json(&self.game.view())
     }
 
-    pub fn series_options() -> String {
-        to_json(&wuhui_app::series_options())
+    pub fn series_options(seed: u32) -> String {
+        to_json(&wuhui_app::series_options(seed))
     }
 
     /// Use the contract's paired games and standing, keeping the active match as the board.
@@ -159,9 +159,13 @@ impl Wuhui {
         Ok(self.view())
     }
 
-    /// Drop both seats' memory while keeping the WebAssembly module loaded.
-    pub fn clear(&self) {
-        self.engine.clear();
+    /// Only local seats require a loaded model.
+    pub fn reset(&self, black: bool, white: bool) -> Result<(), JsValue> {
+        if black || white {
+            self.engine()?;
+        }
+        self.engine.reset(black, white);
+        Ok(())
     }
 
     /// Search `position` within `budget_json`: `Analysis` JSON.

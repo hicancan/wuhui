@@ -45,8 +45,8 @@ fun Review(t: Table, wide: Boolean) {
                 Modifier.fillMaxWidth().padding(horizontal = s.gap("l")),
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                if (canReturn) TextAction(words("play.moves"), ::back)
-                else TextAction(words("review.library"), { library = true })
+                TextAction(words("review.library"), { library = true })
+                if (canReturn) TextAction(words("review.backToList"), ::back)
                 Files(t)
             }
             if (t.loading) {

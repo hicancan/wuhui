@@ -95,11 +95,8 @@ fun Players(t: Table, firstBlack: Boolean? = null) {
             val slot = if (black) 0 else 1
             val active = v.result == null && p.turn == side
             val label = s.d.seat(t.seat(side), twoPeople && black != (firstBlack ?: true))
-            val action =
-                if (firstBlack == null) Modifier.clickable(role = Role.Button) { t.picker = slot }
-                else Modifier
             Row(
-                Modifier.weight(1f).then(action).heightIn(min = Linen.Size.target.dp),
+                Modifier.weight(1f).heightIn(min = Linen.Size.target.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement =
                     Arrangement.spacedBy(s.gap("s"), if (black) Alignment.Start else Alignment.End),
@@ -118,21 +115,10 @@ fun Players(t: Table, firstBlack: Boolean? = null) {
                 if (black) count()
                 Column(
                     Modifier.weight(1f, fill = false),
-                    horizontalAlignment = if (black) Alignment.Start else Alignment.End,
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Plain(
-                            label,
-                            14.sp,
-                            Ink.text,
-                            FontWeight.Medium,
-                            Modifier.weight(1f, fill = false),
-                        )
-                        if (firstBlack == null) Chevron(expanded = true)
-                    }
+                    if (firstBlack == null) TextAction(label, { t.picker = slot })
+                    else Plain(label, 14.sp, Ink.text, FontWeight.Medium)
                     Caption(words(if (black) "seat.plays_black" else "seat.plays_white"))
                 }
                 if (!black) count()

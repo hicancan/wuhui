@@ -20,6 +20,29 @@ pub fn openings(text: &str) -> Result<Vec<GameRecord>, String> {
         .collect()
 }
 
+/// A numbered permutation of the opening pool. Draw forward so truncation and
+/// resumption preserve every pair. SplitMix64 and rejection sampling use the same
+/// widths on wasm32 and native hosts; the seed never depends on a seat or clock.
+pub fn opening_order(len: usize, seed: u32) -> impl Iterator<Item = usize> {
+    let mut pool: Vec<_> = (0..len).collect();
+    let mut state = u64::from(seed);
+    (0..len).map(move |i| {
+        let n = (len - i) as u64;
+        let threshold = n.wrapping_neg() % n;
+        loop {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut x = state;
+            x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            x ^= x >> 31;
+            if x >= threshold {
+                pool.swap(i, i + (x % n) as usize);
+                return pool[i];
+            }
+        }
+    })
+}
+
 /// The games between two seats A and B over `openings`: every opening twice with the colours
 /// swapped when `paired` (A takes Black first), otherwise once, A taking Black in the
 /// even-numbered games.

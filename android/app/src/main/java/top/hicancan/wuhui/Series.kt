@@ -5,6 +5,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -111,9 +112,12 @@ private fun SeriesSetup(t: Table, wide: Boolean) {
     val s = LocalSkin.current
     val d = s.d
     val p = t.plan
-    val maxPairs = t.options.openings - p.first
+    val maxPairs = t.options.openings
+    var seed by remember { mutableStateOf(p.seed.toString()) }
     var pairs by rememberSaveable { mutableStateOf(p.pairs.toString()) }
     var seconds by rememberSaveable { mutableStateOf(p.seconds.toString()) }
+    fun number(value: String) = value.takeIf { it.all { c -> c in '0'..'9' } }?.toUIntOrNull()
+    val validSeed = number(seed) == p.seed
     val validPairs = pairs.toUIntOrNull()?.let { it in 1u..maxPairs } == true
     val validSeconds = seconds.toUIntOrNull()?.let { it in 1u..t.options.maxSeconds } == true
     val pairRange = "1–" + maxPairs
@@ -122,7 +126,7 @@ private fun SeriesSetup(t: Table, wide: Boolean) {
         wide,
         board = { height ->
             val preview = t.options.preview
-            val limit = if (wide) height - 56.dp else (height - 394.dp).coerceAtMost(360.dp)
+            val limit = if (wide) height - 56.dp else (height - 512.dp).coerceAtMost(360.dp)
             Column(
                 Modifier.align(Alignment.CenterHorizontally)
                     .widthIn(max = limit.coerceAtLeast(154.dp))
@@ -161,6 +165,32 @@ private fun SeriesSetup(t: Table, wide: Boolean) {
                 )
             }
         }
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(s.gap("m")),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Field(
+                seed,
+                words("series.seed"),
+                { input ->
+                    seed = input
+                    number(input)?.let { t.plan = t.plan.copy(seed = it) }
+                },
+                Modifier.weight(1f),
+                problem = "0–${UInt.MAX_VALUE}".takeUnless { validSeed },
+                help = words("series.seedHint"),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            )
+            TextAction(
+                words("series.shuffle"),
+                {
+                    t.shuffle()
+                    seed = t.plan.seed.toString()
+                },
+                refresh = true,
+            )
+        }
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(s.gap("m"))) {
             Field(
                 pairs,
@@ -198,7 +228,7 @@ private fun SeriesSetup(t: Table, wide: Boolean) {
             words("series.start") + total,
             true,
             Modifier.fillMaxWidth(),
-            enabled = validPairs && validSeconds,
+            enabled = validSeed && validPairs && validSeconds,
             onClick = t::startSeries,
         )
     }
@@ -229,6 +259,7 @@ private fun Standing(t: Table, sv: SeriesView) {
                 "second" to d.seat(sv.b, sv.a == Seat.Human),
             )
         )
+        SelectionContainer { Caption(words("series.seed") + " " + sv.seed) }
         val results =
             listOf(sv.wins to "series.win", sv.draws to "series.draw", sv.losses to "series.loss")
         val scores = results.map { (n, key) -> n.toString() + " " + d.text(key) }

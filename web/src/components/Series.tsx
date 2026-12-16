@@ -6,7 +6,7 @@ import { GameIndex } from './GameIndex';
 import { Board } from './Board';
 import { name, t, Icon, type Prefs } from '../ui';
 import type { Seat, Side, SeriesView } from '../types';
-import type { State, Table } from '../table';
+import { maxSeed, validSeed, type State, type Table } from '../table';
 function Clock({ deadline, side }: { deadline: number; side: Side }) {
   const [time, setTime] = useState(() => performance.now());
   useEffect(() => {
@@ -37,9 +37,7 @@ export function SeriesPage({
 }) {
   if (!s.setup || !s.view)
     return (
-      <main className="page">
-        {!s.error && <StatusView state="loading" title={t('play.loading')} />}
-      </main>
+      <main className="page">{!s.error && <StatusView state="loading" title={t('play.loading')} />}</main>
     );
   const { plan, openings, max_seconds, preview } = s.setup;
   const { pairs, seconds } = plan;
@@ -64,7 +62,8 @@ export function SeriesPage({
   };
 
   if (!series) {
-    const valid = Number.isInteger(pairs) && pairs > 0 && pairs <= openings - plan.first;
+    const valid = Number.isInteger(pairs) && pairs > 0 && pairs <= openings && s.seedDraft == null;
+    const invalid = s.seedDraft != null && !validSeed(s.seedDraft);
     return (
       <main className="page series setup">
         <form
@@ -84,7 +83,7 @@ export function SeriesPage({
               label={t('series.pairs')}
               required
               min="1"
-              max={openings - plan.first}
+              max={openings}
               type="number"
               value={pairs || ''}
               disabled={s.locked}
@@ -103,6 +102,22 @@ export function SeriesPage({
               ))}
             </SelectField>
           </div>
+          <div className="series-seed">
+            <Field
+              label={t('series.seed')}
+              hint={invalid ? undefined : t('series.seedHint')}
+              error={invalid ? '0 – ' + maxSeed : undefined}
+              required
+              inputMode="numeric"
+              autoComplete="off"
+              value={s.seedDraft ?? String(plan.seed)}
+              disabled={s.locked}
+              onChange={(e) => void table.setSeed(e.currentTarget.value)}
+            />
+            <Button type="button" disabled={s.locked} onClick={() => void table.setSeed()}>
+              {t('series.shuffle')}
+            </Button>
+          </div>
           <div className="start-series">
             <span role="status">
               {s.engine === 'loading' ? t('engine.loading') : valid && t('series.games', { n: pairs * 2 })}
@@ -112,7 +127,7 @@ export function SeriesPage({
             </Button>
           </div>
         </form>
-        <figure className="preview">
+        <figure className="preview" aria-hidden={s.seedDraft != null}>
           <Board pos={preview} prefs={{ ...prefs, legal: false }} animate={false} />
           <figcaption>
             <b>{t('series.preview')}</b>
@@ -152,6 +167,9 @@ export function SeriesPage({
       </section>
       <section className="ledger">
         <h1>{t('seat.versus', { first: playerName(true), second: playerName(false) })}</h1>
+        <div className="series-spec">
+          {t('series.seed')} <b>{series.seed}</b> · {t('series.per_move')} {t('unit.seconds', { n: seconds })}
+        </div>
         <div className="tally">
           <div className="nums">
             {(['win', 'draw', 'loss'] as const).map((k, i) => (

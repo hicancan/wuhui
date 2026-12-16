@@ -48,11 +48,11 @@
 }
 .study-bar .actions {
   margin-left: auto;
+  flex: none;
 }
 .actions {
   flex-wrap: wrap;
 }
-.book-title,
 .moments button,
 .book > button:first-child {
   background: transparent;
@@ -64,27 +64,40 @@
   padding: 0;
 }
 .book-title {
-  display: flex;
   min-width: 0;
-  gap: 6px;
-  align-items: center;
   font: var(--t-heading);
-  color: var(--ink);
-  min-height: var(--size-control);
-}
-.book-title span {
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
 }
+.bookshelf .linen-sheet {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.book-content {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: var(--space-xs);
+  margin-inline: calc(-1 * var(--space-xs));
+}
 .book {
-  border-bottom: 1px solid var(--line);
   padding: var(--space-m) 0;
+}
+.book + .book {
+  border-top: 1px solid var(--line);
+}
+.book:last-child {
+  padding-bottom: 0;
 }
 .book > button:first-child {
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.book > button[aria-current='false'] {
+  color: var(--ink);
 }
 .book b {
   font: var(--t-heading);
@@ -107,13 +120,6 @@
   gap: var(--space-s);
   margin-block: var(--space-s) var(--space-l);
 }
-.book-title .i {
-  transform: rotate(90deg);
-}
-
-.study-bar .actions {
-  flex: none;
-}
 .review .linen-notice {
   margin-top: var(--space-m);
 }
@@ -122,7 +128,6 @@
 }
 .review summary {
   padding: var(--space-m) 0;
-  cursor: pointer;
   color: var(--brand);
 }
 .review-body {
@@ -360,26 +365,27 @@
     overflow: visible;
   }
 }
-@media (max-width: 719px) {
-  .review {
-    padding: 8px 16px var(--nav-inset);
-  }
+@media (max-width: 880px) {
   .study-bar {
-    gap: 8px;
-    padding-bottom: 8px;
+    gap: var(--space-s);
+    padding-bottom: var(--space-s);
   }
-
   .study-bar .actions {
-    gap: 4px;
+    gap: var(--space-xs);
     flex-wrap: nowrap;
   }
-  .study-bar .actions .linen-button {
+  .study-bar .actions .linen-button:not(.open-library) {
     height: var(--size-target);
     width: var(--size-target);
     padding: 0;
   }
   .study-bar .actions .linen-button span {
     display: none;
+  }
+}
+@media (max-width: 719px) {
+  .review {
+    padding: 8px 16px var(--nav-inset);
   }
   .book-title {
     font: var(--t-body);
@@ -447,11 +453,22 @@
     gap: 7px;
   }
 }
-@media (max-width: 374px) {
-  .study-bar,
-  .study-bar .book-title {
-    gap: var(--space-xs);
+@media (max-width: 579px) {
+  .study-bar:has(.game-index) {
+    flex-wrap: wrap;
   }
+  .study-bar:has(.game-index) .book-title {
+    flex: 1;
+  }
+  .study-bar:has(.game-index) .actions {
+    flex-basis: 100%;
+  }
+  .study-bar .open-library {
+    margin-right: auto;
+    padding-inline: var(--space-m);
+  }
+}
+@media (max-width: 374px) {
   .study-bar .game-index span {
     margin-left: var(--space-xs);
     font: var(--t-caption);

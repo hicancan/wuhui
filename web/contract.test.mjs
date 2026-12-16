@@ -10,7 +10,7 @@ const model = readFileSync(new URL('../weights/model.bin', import.meta.url));
 initSync({ module });
 Wuhui.load_model(model);
 const human = JSON.stringify({ kind: 'human' });
-const setup = JSON.parse(Wuhui.series_options());
+const setup = JSON.parse(Wuhui.series_options(42));
 const plan = (a, b, seconds) =>
   JSON.stringify({ ...setup.plan, a: JSON.parse(a), b: JSON.parse(b), seconds });
 test('only a versioned pong can confirm an engine', () => {
@@ -24,11 +24,12 @@ test('two real paired games, early advancement refused, completed standings pres
   const board = new Wuhui();
   try {
     assert.equal(JSON.parse(board.series_view()), null);
-    assert.throws(() => board.start_series(JSON.stringify({ ...setup.plan, first: setup.openings })));
+    assert.throws(() => board.start_series(JSON.stringify({ ...setup.plan, pairs: setup.openings + 1 })));
     assert.throws(() => board.start_series(plan(human, human, 0)));
     assert.equal(JSON.parse(board.series_view()), null);
     board.start_series(JSON.stringify({ ...JSON.parse(plan(human, human, 10)), pairs: setup.openings }));
     const schedule = JSON.parse(board.series_view());
+    assert.equal(schedule.seed, 42);
     assert.equal(schedule.total, 2 * setup.openings);
     assert.equal(schedule.games.length, 2);
     const pending = JSON.parse(board.turn()).turn;
@@ -68,6 +69,7 @@ test('two real paired games, early advancement refused, completed standings pres
       b_min: Math.max(0, net),
     });
     const bytes = board.export_series();
+    assert.ok(Buffer.from(bytes).includes(' --schedule 42'));
     board.new_game(JSON.stringify({ kind: 'initial' }));
     assert.equal(JSON.parse(board.series_view()), null);
     assert.equal(JSON.parse(board.view()).plies.length, 0);
@@ -83,6 +85,70 @@ test('two real paired games, early advancement refused, completed standings pres
     assert.equal(JSON.parse(board.view()).plies.length, 0);
   } finally {
     board.free();
+  }
+});
+
+test('the unsigned schedule number owns the preview, prefix and colour swaps', () => {
+  const w = new Wuhui();
+  try {
+    for (const seed of [undefined, -1, 1.5, 2 ** 32]) {
+      assert.throws(() => w.start_series(JSON.stringify({ ...setup.plan, seed })));
+    }
+    for (const seed of [0, 2 ** 32 - 1, 42]) {
+      const { plan, preview } = JSON.parse(Wuhui.series_options(seed));
+      assert.equal(plan.seed, seed);
+      const v = JSON.parse(w.start_series(JSON.stringify({ ...plan, pairs: 2 })));
+      assert.equal(JSON.parse(w.series_view()).seed, seed);
+      assert.deepEqual(v.positions.at(-1), preview);
+    }
+    assert.deepEqual(JSON.parse(w.view()).positions.at(-1), setup.preview);
+    for (const opening of ['f5f6e6d6c5g4g5e3', 'f5f4g3g6f3f6g5d6']) {
+      for (const black of [true, false]) {
+        const { current, games } = JSON.parse(w.series_view());
+        assert.equal(games[current].opening, opening);
+        assert.equal(games[current].a_black, black);
+        w.fail(JSON.parse(w.turn()).turn.ticket);
+        w.advance_series();
+      }
+    }
+  } finally {
+    w.free();
+  }
+});
+
+test('only dispatched turns spend time, and a renewed ticket keeps its original deadline', (t) => {
+  let time = 0;
+  t.mock.method(performance, 'now', () => time);
+  const w = new Wuhui();
+  const idle = { running: null, limit_ms: null, black_ms: 1000, white_ms: 1000 };
+  try {
+    assert.deepEqual(JSON.parse(w.start_series(plan(human, human, 1))).clocks, idle);
+    time += 6000;
+    const first = JSON.parse(w.turn());
+    assert.equal(first.view.clocks.limit_ms, 1000);
+    time += 500;
+    assert.equal(JSON.parse(w.turn()).turn.ticket, first.turn.ticket);
+    w.cancel();
+    const { turn, view } = JSON.parse(w.turn());
+    assert.notEqual(turn.ticket, first.turn.ticket);
+    assert.equal(view.clocks.limit_ms, 500);
+    assert.throws(() => w.play(first.turn.ticket, reply(turn.legal[0])));
+    time += 500;
+    const next = JSON.parse(w.play(turn.ticket, reply(turn.legal[0])));
+    assert.equal(next.plies.at(-1).time_ms, 1000);
+    assert.deepEqual(next.clocks, idle);
+    time += 3000;
+    assert.equal(JSON.parse(w.turn()).view.clocks.limit_ms, 1000);
+    time += 1001;
+    const { result } = JSON.parse(w.turn()).turn;
+    assert.deepEqual(result.forfeit, { side: 'white', cause: { kind: 'timeout' }, time_ms: 1001 });
+    assert.equal(result.black_discs, null);
+    assert.deepEqual(JSON.parse(w.advance_series()).clocks, idle);
+    w.export_series();
+    time += 5000;
+    assert.equal(JSON.parse(w.turn()).view.clocks.limit_ms, 1000);
+  } finally {
+    w.free();
   }
 });
 
@@ -132,12 +198,15 @@ test('a cold worker plays and navigates before its single model arrives', async 
     const live = w.view();
     const position = position58(w);
     const search = () => w.think(position, budget);
+    w.reset(false, false);
+    assert.throws(() => w.reset(true, false), /model not loaded/);
     assert.throws(search, /model not loaded/);
     assert.throws(() => w.hint(position, false), /model not loaded/);
     assert.throws(() => w.audit_step(), /model not loaded/);
     assert.throws(() => cold.Wuhui.load_model(model.subarray(0, 16)), /model file length/);
     assert.throws(search, /model not loaded/);
     cold.Wuhui.load_model(model);
+    w.reset(true, true);
     assert.throws(() => cold.Wuhui.load_model(model), /already loaded/);
     assert.equal(JSON.parse(search()).reply.best, 31);
     assert.equal(w.view(), live);
@@ -191,7 +260,7 @@ test('a browser search names one limit and one pruning policy', () => {
     const shown = JSON.parse(w.hint(position, true));
     assert.equal(shown.reply.best, 31);
     assert.equal(shown.move_evals.find((x) => x.action === 39).score, -600);
-    w.clear();
+    w.reset(false, false);
     assert.ok(JSON.parse(run({ ...request, limit: { kind: 'nodes', count: 1 } })).nodes <= 1);
   } finally {
     w.free();

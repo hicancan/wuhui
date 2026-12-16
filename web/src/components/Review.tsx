@@ -121,18 +121,7 @@ export function Review({ study, prefs, practice }: ReviewProps) {
       />
       {v || shelf.length ? (
         <div className="study-bar">
-          <button
-            className="book-title"
-            onClick={() => {
-              setFilter('');
-              showLibrary(true);
-            }}
-            aria-haspopup="dialog"
-            aria-label={t('review.library')}
-          >
-            <span>{concealed ? t('review.library') : book?.title || t('review.library')}</span>
-            <Icon n="next" />
-          </button>
+          <span className="book-title">{concealed ? t('review.file') : book?.title}</span>
           {v && v.count > 1 && (
             <GameIndex
               disabled={opening}
@@ -145,6 +134,18 @@ export function Review({ study, prefs, practice }: ReviewProps) {
             />
           )}
           <div className="actions">
+            <Button
+              className="open-library"
+              aria-haspopup="dialog"
+              onClick={(e) => {
+                e.currentTarget.focus({ preventScroll: true });
+                setFilter('');
+                showLibrary(true);
+              }}
+            >
+              <Icon n="library" />
+              {t('review.library')}
+            </Button>
             {importFile}
             <Button
               aria-label={t('action.export')}
@@ -174,60 +175,62 @@ export function Review({ study, prefs, practice }: ReviewProps) {
           closeLabel={t('action.done')}
           onClose={() => showLibrary(false)}
         >
-          <div className="actions">
-            {current}
-            {importFile}
-          </div>
-          {diagram}
-          {issue}
-          {(shelf.length > 1 || !!filter) && (
-            <Input
-              type="search"
-              value={filter}
-              placeholder={t('action.search')}
-              aria-label={t('action.search')}
-              onChange={(e) => setFilter(e.target.value)}
-            />
-          )}
-          {!books.length && filter.trim() && (
-            <p role="status" className="muted">
-              {t('search.empty')}
-            </p>
-          )}
-          {books.map((b) => (
-            <div className="book" key={b.id}>
-              <button
-                onClick={() => {
-                  change();
-                  void study.open(b);
-                }}
-                aria-current={b.id === book?.id}
-              >
-                <b>{b.title}</b>
-                <time>
-                  {new Date(b.updated).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })}
-                </time>
-              </button>
-              {b.id !== book?.id && (
-                <Button
-                  variant="text"
-                  onClick={async () => {
-                    if (
-                      await requestConfirmation({
-                        title: t('review.confirm_remove', { title: b.title }),
-                        accept: t('action.remove'),
-                        cancel: t('action.cancel'),
-                        destructive: true,
-                      })
-                    )
-                      await study.remove(b);
-                  }}
-                >
-                  {t('action.remove')}
-                </Button>
-              )}
+          <div className="book-content">
+            <div className="actions">
+              {current}
+              {importFile}
             </div>
-          ))}
+            {diagram}
+            {issue}
+            {(shelf.length > 1 || !!filter) && (
+              <Input
+                type="search"
+                value={filter}
+                placeholder={t('action.search')}
+                aria-label={t('action.search')}
+                onChange={(e) => setFilter(e.target.value)}
+              />
+            )}
+            {!books.length && filter.trim() && (
+              <p role="status" className="muted">
+                {t('search.empty')}
+              </p>
+            )}
+            {books.map((b) => (
+              <div className="book" key={b.id}>
+                <button
+                  onClick={async () => {
+                    if (b.id === book?.id) showLibrary(false);
+                    else if (await study.open(b)) change();
+                  }}
+                  aria-current={b.id === book?.id}
+                >
+                  <b>{b.title}</b>
+                  <time>
+                    {new Date(b.updated).toLocaleString('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })}
+                  </time>
+                </button>
+                {b.id !== book?.id && (
+                  <Button
+                    variant="text"
+                    onClick={async () => {
+                      if (
+                        await requestConfirmation({
+                          title: t('review.confirm_remove', { title: b.title }),
+                          accept: t('action.remove'),
+                          cancel: t('action.cancel'),
+                          destructive: true,
+                        })
+                      )
+                        await study.remove(b);
+                    }}
+                  >
+                    {t('action.remove')}
+                  </Button>
+                )}
+              </div>
+            ))}
+          </div>
         </Sheet>
       )}
       {v && (

@@ -17,7 +17,13 @@
 
 ![从第 59 手比较两条变化，原局、替代走法和整盘失分分开显示](README.assets/review.png)
 
-三个客户端共用棋规、裁判、引擎和棋谱。通用控件采用 [Linen UI](https://github.com/hicancan/linen-ui)，在仓库根目录运行 `npm ci` 即可为三端准备同一份依赖。各自的构建与操作说明见 [网页](web/README.md)、[Android](android/README.md)、[Windows](windows/README.md)。在「对局」里点棋手可以换人、选择棋力或接入[远程引擎](docs/protocol.md)。「对抗赛」把同一开局交换黑白下两盘。长赛可以选「下完这组就停」，双方下完本组的两盘才收尾。「复盘」也可以从一幅棋图开始。
+三个客户端共用棋规、裁判、引擎和棋谱。通用控件采用 [Linen UI](https://github.com/hicancan/linen-ui)，在仓库根目录运行 `npm ci` 即可为三端准备同一份依赖。各自的构建与操作说明见 [网页](web/README.md)、[Android](android/README.md)、[Windows](windows/README.md)。在「对局」里点棋手名可以中途换人、调整棋力或接入[远程引擎](docs/protocol.md)。已下的棋保留。在「复盘」里点「我的棋谱」挑选实战，也可以从一幅棋图开始。
+
+## 让两位棋手比一场
+
+「对抗赛」会给出赛程编号和第一组的棋盘。点「换开局」即可另抽，输入朋友的编号就能下同一组棋。每场从 3,623 个开局中不放回地抽取，每组由同两位棋手交换黑白下两盘。「下完这组就停」保留完整配对。以后用相同编号增加组数，之前的开局顺序不变。
+
+每盘双方的本机引擎在开钟前准备好。裁判发出行棋请求才计时，直到收到答复。联网等待算在远程棋手的时间里。限时赛即使重用编号，也可能因机器负载而走出不同的棋。想逐手复现实验，可用下面的固定节点命令。
 
 ## 子差、选着与失分
 
@@ -76,13 +82,15 @@ $w = '.\target\release\wuhui.exe'
 & $w search --file bench/mid.obf --depth 20 --report mid.jsonl
 & $w search --games bench/chance.games --nodes 8800 --report review.jsonl
 
-# 两档本机棋力，两个换色开局，保存棋谱供三个客户端打开
-& $w match 'engine[level=4]' 'engine[level=8]' --pairs 2 --time 15 --record match.games --report match.jsonl
+# 重放客户端的 42 号赛程，每手固定节点，保存两组换色棋局
+& $w match 'engine[nodes=6400,tt=16]' 'engine[nodes=7200,tt=16]' --schedule 42 --pairs 2 --record match.games --report match.jsonl
 
 # 以 GTP 或 WebSocket 接受外部请求，分别运行
 & $w gtp --threads 1
 & $w serve --bind 127.0.0.1:9001
 ```
+
+`match --schedule` 选择开局排列，`--start` 跳过指定个数的开局。省略 `--schedule` 时严格按开局文件的原顺序，方便用 `--xot` 指定事先冻结的样本。`--seed` 单独控制探索和随机着法。比较棋力前先定下编号、开局库、组数和预算，按组统计，保留报告里的开局摘要和判负记录。
 
 报告中的 `played` 是实战落点，`recorded` 保留当时的局面分、是否声称精确、建议着法和用时。复盘从棋盘重新推演，`before`、`after` 和 `loss` 分别给出局面、实战选择和失分的已证区间。只查一手时，`interval` 是该局面的已证区间。两种查询都能对照棋手的原话。
 

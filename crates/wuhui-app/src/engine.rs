@@ -182,7 +182,7 @@ impl Engine {
     }
 
     /// Search `position` within `budget`. The mover keeps its own table until
-    /// `clear`, which a client calls when a new game starts.
+    /// `reset`, which a client calls when a new game starts.
     pub fn think(&self, position: Position, budget: SearchBudget) -> Result<Analysis, WuhuiError> {
         if budget.limit.exhausted()
             || budget.limit.depth().is_some_and(|d| d > 64)
@@ -211,9 +211,20 @@ impl Engine {
         self.stop.stop();
     }
 
-    /// Forget every position searched so far.
-    pub fn clear(&self) {
-        *self.lock() = Memory::default();
+    /// Start clean and prepare each local seat before the referee issues a turn.
+    pub fn reset(&self, black: bool, white: bool) {
+        let mut memory = self.lock();
+        memory.review = None;
+        for (slot, local) in memory.seats.iter_mut().zip([black, white]) {
+            if local {
+                match slot {
+                    Some(engine) => engine.clear(),
+                    None => *slot = Some(self.fresh()),
+                }
+            } else {
+                *slot = None;
+            }
+        }
     }
 }
 
@@ -238,9 +249,11 @@ impl Engine {
             Some(s) => &mut memory.seats[s as usize],
             None => &mut memory.review,
         };
-        task(slot.get_or_insert_with(|| {
-            wuhui::Engine::new(self.tt_mb, self.threads).with_stop(&self.stop)
-        }))
+        task(slot.get_or_insert_with(|| self.fresh()))
+    }
+
+    fn fresh(&self) -> wuhui::Engine {
+        wuhui::Engine::new(self.tt_mb, self.threads).with_stop(&self.stop)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Memory> {

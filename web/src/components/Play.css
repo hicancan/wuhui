@@ -10,11 +10,7 @@
   display: flex;
   align-items: center;
   text-align: left;
-  border: 0;
-  padding: 0;
-  background: transparent;
   min-height: var(--size-target);
-  cursor: pointer;
   gap: 12px;
   min-width: 0;
 }
@@ -25,29 +21,18 @@
 .seat-id {
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 3px;
-  min-width: 0;
+  min-width: max-content;
 }
-.occupant {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+.seat.w .seat-id {
+  align-items: flex-end;
+}
+.seat .occupant {
+  min-width: var(--size-target);
+  padding-inline: var(--space-s);
   font: 600 15px/20px var(--font-text);
   white-space: nowrap;
-}
-.occupant::after {
-  content: '';
-  width: 5px;
-  height: 5px;
-  border: solid var(--muted);
-  border-width: 0 1.5px 1.5px 0;
-  transform: translateY(-2px) rotate(45deg);
-}
-.seat.w .occupant {
-  flex-direction: row-reverse;
-}
-.seat:hover .occupant {
-  color: var(--brand);
 }
 .seat-state {
   font: var(--t-caption);
@@ -219,9 +204,9 @@
   white-space: nowrap;
   color: var(--ink);
 }
-@container stage (max-width: 500px) {
+@container stage (max-width: 540px) {
   .seats {
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
   .seat-mid {
@@ -229,13 +214,13 @@
   }
   .seat {
     display: grid;
-    grid-template-columns: auto 1fr;
+    grid-template-columns: auto minmax(0, 1fr);
     grid-template-areas: 'd c' 'i i';
     gap: 6px 10px;
     align-items: center;
   }
   .seat.w {
-    grid-template-columns: 1fr auto;
+    grid-template-columns: minmax(0, 1fr) auto;
     grid-template-areas: 'c d' 'i i';
   }
   .seat-disc {
@@ -248,18 +233,21 @@
     font: 400 30px/32px var(--font-display);
     margin: 0;
   }
-  .seat-id {
+  .seat .seat-id {
     grid-area: i;
+    min-width: 0;
     flex-direction: row;
-    align-items: baseline;
+    align-items: center;
     flex-wrap: wrap;
     gap: 2px 7px;
   }
   .seat.w .seat-id {
     flex-direction: row-reverse;
+    align-items: center;
   }
-  .occupant {
-    font-size: 14px;
+  .seat .occupant {
+    font-size: var(--type-label-size);
+    min-height: var(--size-control);
   }
   .under {
     gap: 12px;

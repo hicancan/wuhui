@@ -2,6 +2,19 @@ use super::*;
 use crate::{Move, OthelloState, Side};
 use std::time::Duration;
 
+#[test]
+fn numbered_openings_form_a_portable_permutation() {
+    assert_eq!(opening_order(0, 42).next(), None);
+    assert_eq!(opening_order(1, 0).collect::<Vec<_>>(), [0]);
+    let order: Vec<_> = opening_order(3623, 42).collect();
+    assert_eq!(&order[..6], &[3223, 416, 161, 2967, 3097, 3071]);
+    for seed in [0, 42, u32::MAX] {
+        let mut indices: Vec<_> = opening_order(3623, seed).collect();
+        indices.sort_unstable();
+        assert!(indices.into_iter().eq(0..3623));
+    }
+}
+
 /// Plays the lowest legal square, optionally sleeping on a fake clock first.
 struct Lowest {
     think: Duration,
@@ -65,7 +78,7 @@ fn full_game_with_passes_round_trips() {
     let positions = out.record.positions();
     let asked = |side| {
         (out.record.plies.iter().zip(&positions))
-            .filter(|(p, s)| !p.mv.is_pass() && s.turn == side)
+            .filter(|(_, s)| s.legal_mask().count_ones() > 1 && s.turn == side)
             .count() as u32
     };
     assert_eq!(
@@ -79,7 +92,7 @@ fn full_game_with_passes_round_trips() {
     // Every pass is played exactly when the mover has no legal move, and only by the referee.
     for (ply, pos) in out.record.plies.iter().zip(out.record.positions()) {
         assert_eq!(ply.mv.is_pass(), pos.legal_mask() == 0);
-        assert_eq!(ply.value.is_some(), !ply.mv.is_pass());
+        assert_eq!(ply.value.is_some(), pos.legal_mask().count_ones() > 1);
     }
 
     let mut game = out.record.clone();
@@ -128,6 +141,7 @@ fn pass_positions_are_played_by_the_referee() {
     assert_eq!(out.record.forfeit(), None);
     assert_eq!(out.record.plies[0], Ply::bare(Move::PASS));
     assert_eq!(out.record.plies[1].mv, Move::parse("c1").unwrap());
+    assert_eq!(out.used, [Duration::ZERO; 2]);
     assert_eq!(out.record.black_discs(), Some(64));
     assert_eq!(out.black_points(), 1.0);
 }

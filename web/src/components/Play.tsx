@@ -50,18 +50,24 @@ export function Play({
     </Button>
   );
   const seat = (side: Side) => (
-    <button
-      className={'seat ' + side[0] + (p.turn === side && !r ? ' is-turn' : '')}
-      data-seat={side}
-      disabled={s.locked}
-      aria-haspopup="dialog"
-      aria-describedby={'count-' + side}
-      aria-label={t('seat.plays_' + side) + ' · ' + label(side)}
-      onClick={() => choose(side)}
-    >
+    <div className={'seat ' + side[0] + (p.turn === side && !r ? ' is-turn' : '')}>
       <span className={'seat-disc ' + side[0]} />
       <span className="seat-id">
-        <span className="occupant">{label(side)}</span>
+        <Button
+          variant="chip"
+          className="occupant"
+          data-seat={side}
+          disabled={s.locked}
+          aria-haspopup="dialog"
+          aria-describedby={'count-' + side}
+          aria-label={t('seat.plays_' + side) + ' · ' + label(side)}
+          onClick={(e) => {
+            e.currentTarget.focus({ preventScroll: true });
+            choose(side);
+          }}
+        >
+          {label(side)}
+        </Button>
         <span className="seat-state">
           {p.turn === side && !r
             ? s.error
@@ -79,7 +85,7 @@ export function Play({
       <b className="seat-count" id={'count-' + side}>
         {side === 'black' ? p.black_count : p.white_count}
       </b>
-    </button>
+    </div>
   );
   return (
     <main className="play">
@@ -182,7 +188,6 @@ export function Play({
             {!n && (
               <Button variant="text" onClick={() => choose(g.black.kind === 'human' ? 'white' : 'black')}>
                 {t('play.switch')}
-                <Icon n="next" />
               </Button>
             )}
           </section>

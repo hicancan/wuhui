@@ -191,6 +191,14 @@ impl Referee {
             .then_some(self.position.turn)
     }
 
+    /// An automatic seat owes no decision when there is just one legal move.
+    pub fn forced_reply(&self) -> Option<Reply> {
+        let legal = self.position.legal_mask();
+        legal
+            .is_power_of_two()
+            .then(|| Reply::bare(Move(legal.trailing_zeros() as u8)))
+    }
+
     /// The finished game, once it has ended.
     pub fn outcome(&self) -> Option<Outcome> {
         self.mover().is_none().then(|| Outcome {
@@ -309,7 +317,7 @@ impl Referee {
 }
 
 /// Play `opening` to its end between `seats` (indexed by `Side`) under `control`.
-/// Forced passes are played by the referee; every other ply is asked of the mover's seat, timed
+/// The referee handles passes and sole moves. Only decisions reach a seat, timed
 /// with the monotonic clock `now` and checked for legality and its time limit.
 pub fn play(
     opening: GameRecord,
@@ -319,6 +327,10 @@ pub fn play(
 ) -> Outcome {
     let mut referee = Referee::new(opening, control);
     while let Some(side) = referee.mover() {
+        if let Some(only) = referee.forced_reply() {
+            referee.submit(Ok(only), Duration::ZERO);
+            continue;
+        }
         let t0 = now();
         let reply =
             seats[side as usize].play(referee.record(), &referee.position(), referee.clocks());

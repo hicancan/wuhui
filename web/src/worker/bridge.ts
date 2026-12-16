@@ -53,7 +53,8 @@ export class WorkerBridge {
     return new Promise((resolve, reject) => {
       this.pending.set(reqId, { resolve: resolve as (v: unknown) => void, reject });
       try {
-        this.worker.postMessage({ reqId, cmd, payload: payload[0] });
+        const value = payload[0];
+        this.worker.postMessage({ reqId, cmd, payload: value }, value instanceof MessagePort ? [value] : []);
       } catch (error) {
         this.pending.delete(reqId);
         reject(error);

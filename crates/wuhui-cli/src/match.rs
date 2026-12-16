@@ -32,7 +32,10 @@ pub struct MatchArgs {
     /// Opening lines (one move sequence per line).
     #[arg(long, default_value = "bench/xot.txt")]
     xot: PathBuf,
-    /// First opening line used.
+    /// Numbered draw without replacement, shared with the clients. Omit for file order.
+    #[arg(long, conflicts_with = "random_plies")]
+    schedule: Option<u32>,
+    /// Skip this many openings in the selected order.
     #[arg(long, default_value_t = 0)]
     start: usize,
     /// Random openings of MIN-MAX (or N) random plies instead of opening lines.
@@ -53,6 +56,7 @@ pub struct MatchArgs {
     /// Games played at once.
     #[arg(long, default_value_t = 1)]
     jobs: usize,
+    /// Random plies and exploration, independent of the numbered opening draw.
     #[arg(long, default_value_t = 1)]
     seed: u64,
 }
@@ -109,6 +113,13 @@ fn xot_openings(a: &MatchArgs, count: usize) -> Result<Vec<GameRecord>, String> 
             a.start
         ));
     }
+    if let Some(seed) = a.schedule {
+        return Ok(game::opening_order(lines.len(), seed)
+            .skip(a.start)
+            .take(count)
+            .map(|i| lines[i].clone())
+            .collect());
+    }
     lines.truncate(a.start + count);
     Ok(lines.split_off(a.start))
 }
@@ -161,6 +172,17 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
         None => xot_openings(a, n_openings)?,
     };
     let series = Series { openings, paired };
+    // A slice starts at its original game number, including the colour rotation
+    // of unpaired games and any per-game exploration stream.
+    let offset = a.start * series.unit();
+    let assignment = |i| {
+        let (opening, a_black) = series.game(i);
+        (
+            opening,
+            a_black == offset.is_multiple_of(2),
+            game_seed(a.seed, offset + i),
+        )
+    };
     let mut log = Report::open(a.report.as_deref())?;
     let mut record = a.record.as_deref().map(report::create).transpose()?;
     if record.is_some() || a.report.is_some() {
@@ -169,7 +191,7 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
             game::write_game(&mut opening_bytes, game)
         }
         let details = json!({"kind":"match","build":report::build()?,"a":specs[0].identity(),"b":specs[1].identity(),
-            "clock":control,"paired":paired,"seed":a.seed,"jobs":a.jobs,"games":series.len(),
+            "clock":control,"paired":paired,"schedule":a.schedule,"seed":a.seed,"jobs":a.jobs,"games":series.len(),
             "openings_sha256":report::digest(&opening_bytes),"start":a.start,"random_plies":random});
         if let Some(file) = &mut record {
             let mut header = Vec::new();
@@ -195,7 +217,7 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
                     if i >= series.len() {
                         break;
                     }
-                    let out = play_game(series, i, specs, control, game_seed(a.seed, i));
+                    let out = play_game(assignment(i), specs, control);
                     if tx.send((i, out)).is_err() {
                         break;
                     }
@@ -209,7 +231,7 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
             pending.insert(i, out);
             while let Some(Played { out, nodes }) = pending.remove(&standing.games.len()) {
                 let i = standing.games.len();
-                let (opening, a_black) = series.game(i);
+                let (opening, a_black, seed) = assignment(i);
                 let s = out.score(a_black);
                 let (sa, sb) = if a_black {
                     (Side::Black, Side::White)
@@ -242,7 +264,7 @@ fn run_match(a: &MatchArgs) -> Result<(), String> {
                     file.write_all(&bytes)
                         .map_err(|e| format!("write record: {e}"))?;
                 }
-                log.row(||json!({"kind":"game","game":i+1,"unit":i/series.unit()+1,"seed":game_seed(a.seed,i),
+                log.row(||json!({"kind":"game","game":i+1,"unit":i/series.unit()+1,"seed":seed,
                     "opening":opening_text(opening),"a_black":a_black,"a_score":s,"forfeit":out.record.forfeit(),
                     "a_ms":out.used[sa as usize].as_secs_f64()*1000.0,"b_ms":out.used[sb as usize].as_secs_f64()*1000.0,
                     "a_nodes":nodes[sa as usize],"b_nodes":nodes[sb as usize],
@@ -271,13 +293,10 @@ struct Played {
 }
 
 fn play_game(
-    series: &Series,
-    i: usize,
+    (opening, a_black, seed): (&GameRecord, bool, u64),
     specs: &[SeatSpec; 2],
     control: TimeControl,
-    seed: u64,
 ) -> Played {
-    let (opening, a_black) = series.game(i);
     let (black, white) = if a_black {
         (&specs[0], &specs[1])
     } else {
@@ -424,6 +443,34 @@ fn summarize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn schedule_offsets_select_the_same_openings_as_a_full_draw() {
+        use clap::Parser;
+        let args = [
+            "wuhui",
+            "match",
+            "engine",
+            "engine",
+            "--pairs",
+            "2",
+            "--schedule",
+            "42",
+        ];
+        let crate::Cmd::Match(mut a) = crate::Cli::try_parse_from(args).unwrap().cmd else {
+            panic!()
+        };
+        a.xot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bench/xot.txt");
+        let full = xot_openings(&a, 2).unwrap();
+        assert_eq!(opening_text(&full[0]), "f5f6e6d6c5g4g5e3");
+        a.start = 1;
+        assert_eq!(xot_openings(&a, 1).unwrap(), full[1..]);
+        a.start = usize::MAX;
+        assert!(xot_openings(&a, 1).is_err());
+        assert!(
+            crate::Cli::try_parse_from(args.into_iter().chain(["--random-plies", "8"])).is_err()
+        );
+    }
+
     #[test]
     fn a_missing_margin_is_not_a_draw() {
         assert_eq!(bootstrap(&[]), None);

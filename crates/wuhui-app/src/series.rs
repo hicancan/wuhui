@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wuhui::game::{self, GameScore, Standing, TimeControl};
 
-/// A range of openings and the two seats who will play them, once in each colour.
+/// A numbered draw of openings and the two seats who will play them, once in each colour.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SeriesPlan {
     pub a: Seat,
     pub b: Seat,
-    /// Zero-based index of the first XOT opening.
-    pub first: u32,
+    /// Reproduce the same ordered draw for any number of pairs.
+    pub seed: u32,
     pub pairs: u32,
     /// Whole seconds per move.
     pub seconds: u32,
@@ -33,8 +33,13 @@ pub struct SeriesOptions {
 
 const MAX_SECONDS: u32 = 60;
 
+fn schedule(seed: u32) -> impl Iterator<Item = &'static game::GameRecord> {
+    let pool = xot();
+    game::opening_order(pool.len(), seed).map(|i| &pool[i])
+}
+
 #[cfg_attr(feature = "uniffi", uniffi::export)]
-pub fn series_options() -> SeriesOptions {
+pub fn series_options(seed: u32) -> SeriesOptions {
     let plan = SeriesPlan {
         a: Seat::Wuhui {
             level: Level::Novice,
@@ -42,11 +47,12 @@ pub fn series_options() -> SeriesOptions {
         b: Seat::Wuhui {
             level: Level::Casual,
         },
-        first: 0,
+        seed,
         pairs: 1,
         seconds: 2,
     };
-    let preview = crate::view::positions(&xot()[plan.first as usize])
+    let first = schedule(seed).next().expect("non-empty XOT pool");
+    let preview = crate::view::positions(first)
         .pop()
         .expect("a record includes its initial position");
     SeriesOptions {
@@ -63,6 +69,7 @@ pub struct Series {
 }
 
 struct State {
+    seed: u32,
     series: game::Series,
     /// A, then B.
     seats: [Seat; 2],
@@ -77,6 +84,7 @@ struct State {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "uniffi", derive(uniffi::Record))]
 pub struct SeriesView {
+    pub seed: u32,
     pub a: Seat,
     pub b: Seat,
     /// The full schedule counts games. The score sheet extends to the current pair only.
@@ -120,7 +128,7 @@ impl Series {
         let SeriesPlan {
             a,
             b,
-            first,
+            seed,
             pairs,
             seconds,
         } = plan;
@@ -133,11 +141,13 @@ impl Series {
             per_move: Some(Duration::from_secs(seconds.into())),
             ..TimeControl::default()
         };
-        let (first, pairs) = (first as usize, pairs as usize);
-        let openings = (xot().get(first..first.saturating_add(pairs)))
-            .filter(|o| !o.is_empty())
-            .ok_or_else(|| WuhuiError::new(format!("there are {} XOT openings", xot().len())))?
-            .to_vec();
+        if !(1..=xot().len()).contains(&(pairs as usize)) {
+            return Err(WuhuiError::new(format!(
+                "there are {} XOT openings",
+                xot().len()
+            )));
+        }
+        let openings = schedule(seed).take(pairs as usize).cloned().collect();
         let series = game::Series {
             openings,
             paired: true,
@@ -146,6 +156,7 @@ impl Series {
         let current = Arc::new(start(&series, 0, &seats, control));
         Ok(Self {
             state: Mutex::new(State {
+                seed,
                 series,
                 seats,
                 control,
@@ -195,7 +206,9 @@ impl Series {
         if s.records.is_empty() {
             return Err(WuhuiError::new("no completed games"));
         }
-        Ok(Archive::new(s.records.clone()).bytes())
+        let mut book = Archive::new(s.records.clone());
+        book.source.push_str(&format!(" --schedule {}", s.seed));
+        Ok(book.bytes())
     }
 
     pub fn view(&self) -> SeriesView {
@@ -203,6 +216,7 @@ impl Series {
         let played = s.standing.games.len();
         let sample = s.standing.sample(&s.series);
         SeriesView {
+            seed: s.seed,
             a: s.seats[0].clone(),
             b: s.seats[1].clone(),
             total: s.series.len() as u32,

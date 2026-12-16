@@ -44,22 +44,25 @@ class Library(context: Context, private val failed: () -> Unit) : AutoCloseable 
 
     fun remove(file: File) = queue.execute { AtomicFile(file).delete() }
 
-    fun write(file: File, bytes: ByteArray, keepNotes: Boolean = false) {
-        queue.execute {
-            if (keepNotes && file.exists()) return@execute
-            val target = AtomicFile(file)
+    fun write(file: File, bytes: ByteArray, keepNotes: Boolean = false) =
+        queue.execute { if (!keepNotes || !file.exists()) save(file, bytes) }
+
+    // A series must finish recording this game before handing the clock to the next pair of seats.
+    suspend fun archive(file: File, bytes: ByteArray) = withContext(dispatcher) { save(file, bytes) }
+
+    private fun save(file: File, bytes: ByteArray) {
+        val target = AtomicFile(file)
+        try {
+            val out = target.startWrite()
             try {
-                val out = target.startWrite()
-                try {
-                    out.write(bytes)
-                    target.finishWrite(out)
-                } catch (e: Exception) {
-                    target.failWrite(out)
-                    throw e
-                }
-            } catch (_: Exception) {
-                failed()
+                out.write(bytes)
+                target.finishWrite(out)
+            } catch (e: Exception) {
+                target.failWrite(out)
+                throw e
             }
+        } catch (_: Exception) {
+            failed()
         }
     }
 

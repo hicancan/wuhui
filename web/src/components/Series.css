@@ -11,6 +11,9 @@
   grid-area: 1 / 1;
   margin: 0;
 }
+.preview[aria-hidden='true'] {
+  opacity: 0.3;
+}
 .preview figcaption,
 .start-series {
   display: flex;
@@ -53,6 +56,25 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: var(--space-l);
 }
+.series-seed {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-xs) var(--space-l);
+  margin-top: var(--space-l);
+}
+.series-seed .linen-field {
+  display: contents;
+}
+.series-seed .linen-button {
+  grid-area: 2 / 2;
+}
+.series-seed :is(label, small) {
+  grid-column: 1 / -1;
+}
+.series-seed input,
+.series-spec b {
+  font-variant-numeric: tabular-nums;
+}
 .start-series {
   margin-top: var(--space-xl);
 }
@@ -61,38 +83,23 @@
   min-height: var(--size-target);
 }
 @media (max-width: 719px) {
-  .setup {
-    --board: min(calc(100vw - 64px), clamp(186px, calc(100svh - var(--nav-inset) - 535px), 300px));
+  .page.setup {
+    --board: min(calc(100vw - 64px), clamp(170px, calc(100svh - var(--nav-inset) - 556px), 300px));
     grid-template-columns: minmax(0, 460px);
     align-content: start;
-    gap: var(--space-xxl);
+    padding-top: var(--space-m);
+    gap: var(--space-xl);
     min-height: 0;
   }
   .preview {
     grid-area: auto;
-    margin: var(--space-m) auto 0;
-  }
-  .contenders {
-    margin: var(--space-l) 0;
-  }
-  .start-series {
-    margin-top: var(--space-l);
-  }
-}
-@media (max-width: 719px) and (max-height: 760px) {
-  .page.setup {
-    padding-top: var(--space-m);
-    gap: var(--space-xl);
-    --board: min(60vw, max(170px, calc(100svh - var(--nav-inset) - 438px)));
+    margin: 0 auto;
   }
   .contenders {
     margin-block: var(--space-s);
   }
   .contenders .linen-row {
     padding-block: var(--space-s);
-  }
-  .setup .preview {
-    margin-top: 0;
   }
   .start-series,
   .preview figcaption {
@@ -105,6 +112,15 @@
 .ledger h1 {
   font: var(--t-heading);
   margin: 0;
+}
+.series-spec {
+  font: var(--t-caption);
+  color: var(--muted);
+  margin-top: var(--space-xs);
+}
+.series-spec b {
+  font-weight: 500;
+  user-select: all;
 }
 .results-header {
   display: flex;

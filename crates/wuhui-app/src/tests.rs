@@ -27,7 +27,7 @@ fn each_seat_spends_only_its_own_searches() {
     };
     assert_eq!(probe(&seats, next), probe(&Engine::new(1, 1), next));
     assert_eq!(probe(&seats, start).depth, black.depth);
-    seats.clear();
+    seats.reset(true, true);
     assert_eq!(probe(&seats, start), probe(&Engine::new(1, 1), start));
 }
 
@@ -304,6 +304,7 @@ fn remote_seats_get_the_game_and_the_clock_share() {
         panic!("Black is human after an XOT opening");
     };
     game.play(ticket, Reply::bare(legal[0])).unwrap();
+    assert_eq!(game.view().clocks.unwrap().running, None);
     let Turn::Remote { request, .. } = game.turn() else {
         panic!("White is remote");
     };
@@ -350,6 +351,14 @@ fn a_mover_past_its_limit_loses_on_time() {
         ..TimeControl::default()
     };
     let game = Match::new(Start::Initial, Seat::Human, Seat::Human, Some(control)).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let idle = game.view().clocks.unwrap();
+    assert_eq!((idle.running, idle.black_ms, idle.white_ms), (None, 1, 1));
+    let Turn::Human { ticket, legal, .. } = game.turn() else {
+        panic!()
+    };
+    game.cancel();
+    assert!(game.play(ticket, Reply::bare(legal[0])).is_err());
     std::thread::sleep(Duration::from_millis(20));
     let Turn::Over { result } = game.turn() else {
         panic!("Black's flag fell");
@@ -431,8 +440,7 @@ fn a_series_swaps_colours_and_keeps_the_score() {
     };
     let plan = SeriesPlan {
         pairs: 3,
-        first: 5,
-        ..series_options().plan
+        ..series_options(5).plan
     };
     let series = Series::new(plan).unwrap();
     let engine = Engine::new(4, 1);
@@ -445,6 +453,12 @@ fn a_series_swaps_colours_and_keeps_the_score() {
         assert_eq!(view.total, if i < 3 { 6 } else { 4 });
         if i == 2 {
             let records = series.export().unwrap();
+            assert!(
+                crate::archive::Archive::read(&records)
+                    .unwrap()
+                    .source
+                    .ends_with(" --schedule 5")
+            );
             series.finish_pair();
             assert_eq!(series.view().total, 4);
             assert_eq!(series.view().games, view.games);
@@ -462,9 +476,11 @@ fn a_series_swaps_colours_and_keeps_the_score() {
                 (b.clone(), a.clone())
             }
         );
-        let opening = &xot()[5 + i as usize / 2];
+        let opening = &xot()[wuhui::game::opening_order(xot().len(), 5)
+            .nth(i as usize / 2)
+            .unwrap()];
         assert_eq!(seats.plies, opening.plies);
-        engine.clear();
+        engine.reset(true, true);
         let result = drive(&game, &engine);
         let discs = result.black_discs.unwrap();
         a_discs.push(if a_black { discs } else { -discs });
@@ -514,24 +530,28 @@ fn the_plan_defines_both_the_schedule_and_the_clock() {
         preview,
         openings,
         max_seconds,
-    } = series_options();
+    } = series_options(0);
     let first_game = Series::new(plan.clone()).unwrap().game().view();
     assert_eq!(first_game.positions.last(), Some(&preview));
     assert_eq!(first_game.black, plan.a);
     assert_eq!(first_game.white, plan.b);
     assert_eq!(plan.pairs, 1);
     assert_eq!(plan.seconds, 2);
-    for (first, pairs, seconds) in [
-        (0, 0, 1),
-        (openings, 1, 1),
-        (openings - 1, 2, 1),
-        (u32::MAX, 1, 1),
-        (0, 1, 0),
-        (0, 1, max_seconds + 1),
+    assert_eq!(plan.seed, 0);
+    let unique: std::collections::HashSet<_> = xot()
+        .iter()
+        .map(|line| line.last_position().canonical())
+        .collect();
+    assert_eq!(unique.len(), openings as usize);
+    for (pairs, seconds) in [
+        (0, 1),
+        (openings + 1, 1),
+        (u32::MAX, 1),
+        (1, 0),
+        (1, max_seconds + 1),
     ] {
         assert!(
             Series::new(SeriesPlan {
-                first,
                 pairs,
                 seconds,
                 ..plan.clone()
@@ -540,20 +560,28 @@ fn the_plan_defines_both_the_schedule_and_the_clock() {
         );
     }
     let last = Series::new(SeriesPlan {
-        first: openings - 1,
+        seed: u32::MAX,
+        pairs: openings,
         seconds: max_seconds,
         ..plan
     })
     .unwrap();
     assert_eq!(last.view().games.len(), 2);
-    assert_eq!(last.view().total, 2);
+    assert_eq!(last.view().total, openings * 2);
+    assert_eq!(last.view().seed, u32::MAX);
+    assert_eq!(
+        last.game().view().positions.last(),
+        Some(&series_options(u32::MAX).preview)
+    );
+    assert_eq!(last.game().view().clocks.unwrap().running, None);
+    assert!(matches!(last.game().turn(), Turn::Engine { .. }));
     let clocks = last.game().view().clocks.unwrap();
     let limit = u64::from(max_seconds) * 1_000;
     assert_eq!(clocks.running, Some(Side::Black));
     assert_eq!(clocks.white_ms, limit);
     assert!(clocks.black_ms <= limit);
     assert_eq!(clocks.limit_ms, Some(clocks.black_ms));
-    assert_eq!(last.game().view().plies, xot().last().unwrap().plies);
+    assert_ne!(last.game().view().plies, first_game.plies);
 }
 
 #[test]
@@ -627,7 +655,7 @@ fn timed_competitions_have_fixed_seats_and_no_rewind() {
         ..Default::default()
     };
     let g = Match::new(Start::Initial, remote(), Seat::Human, Some(t)).unwrap();
-    assert!(g.view().clocks.unwrap().limit_ms.unwrap() <= 1000);
+    assert_eq!(g.view().clocks.unwrap().limit_ms, None);
     assert!(g.set_seat(Side::Black, Seat::Human).is_err());
     let Turn::Remote { ticket, .. } = g.turn() else {
         panic!()

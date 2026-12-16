@@ -1,3 +1,5 @@
+using System.Globalization;
+using System.Security.Cryptography;
 using Linen.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -9,9 +11,27 @@ namespace Wuhui;
 
 internal sealed partial class TableWindow
 {
+    SeriesPlan? plan;
+
+    static uint NewSeed(uint? previous = null)
+    {
+        // Different numbers can lead to the same board. Only a fresh draw excludes it.
+        var prior = previous is uint seed
+            ? WuhuiAppMethods.SeriesOptions(seed).Preview.Position
+            : null;
+        uint id;
+        do
+        {
+            id = BitConverter.ToUInt32(RandomNumberGenerator.GetBytes(sizeof(uint)));
+        } while (prior != null && WuhuiAppMethods.SeriesOptions(id).Preview.Position == prior);
+        return id;
+    }
+
     FrameworkElement SeriesSetup()
     {
-        var sheet = Stack(N("space.xl"));
+        var options = WuhuiAppMethods.SeriesOptions(plan?.Seed ?? NewSeed());
+        plan ??= options.Plan;
+        var sheet = Stack(N("space.l"));
         sheet.VerticalAlignment = VerticalAlignment.Center;
         sheet.Children.Add(new PageHeader(T("series.title"), T("series.setup")));
 
@@ -61,7 +81,7 @@ internal sealed partial class TableWindow
         var pairs = new NumberBox
         {
             Minimum = 1,
-            Maximum = Options.Openings - plan.First,
+            Maximum = options.Openings,
             Value = plan.Pairs,
             MinWidth = 152,
             SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
@@ -80,7 +100,7 @@ internal sealed partial class TableWindow
             RefreshCount();
         };
         var choices = Enumerable
-            .Range(1, (int)Options.MaxSeconds)
+            .Range(1, (int)options.MaxSeconds)
             .Select(n => new Option(n.ToString(), T("unit.seconds", ("n", n))))
             .ToArray();
         var limit = Kit.TextPicker(
@@ -105,6 +125,28 @@ internal sealed partial class TableWindow
         Grid.SetColumn(timer, 1);
         controls.Children.Add(timer);
         sheet.Children.Add(controls);
+
+        var range = $"0 – {uint.MaxValue}";
+        var seed = Kit.Field(plan.Seed.ToString(), range, T("series.seed"));
+        Identify(seed, "series-seed");
+        var shuffle = Kit.Action(
+            T("series.shuffle"),
+            () => seed.Text = NewSeed(plan.Seed).ToString()
+        );
+        Identify(shuffle, "series-shuffle");
+        seed.Height = shuffle.Height = N("size.target");
+        var editor = new Grid { ColumnSpacing = N("space.s") };
+        editor.ColumnDefinitions.Add(new());
+        editor.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        editor.Children.Add(seed);
+        Grid.SetColumn(shuffle, 1);
+        editor.Children.Add(shuffle);
+        var hint = Text(T("series.seedHint"), "caption", "muted");
+        AutomationProperties.SetHelpText(seed, hint.Text);
+        sheet.Children.Add(
+            Kit.Column(8, Kit.Text(T("series.seed"), Role.Label, "muted"), editor, hint)
+        );
+
         var footer = new Grid { Margin = new(0, 6, 0, 0) };
         var start = Kit.Action(
             T("series.start"),
@@ -123,22 +165,43 @@ internal sealed partial class TableWindow
         footer.Children.Add(start);
         sheet.Children.Add(footer);
 
-        var opening = new Board(colors);
-        opening.Draw([Options.Preview], 0, pref with { Legal = false }, null);
-        opening.IsHitTestVisible = false;
+        var opening = new Board(colors) { IsHitTestVisible = false };
+        Identify(opening, "series-preview");
+        var black = Text("", "label");
+        var white = Text("", "label");
         var caption = Kit.Text(T("series.preview"), Role.Label, "muted");
-        var note = Kit.Line(
-            10,
-            caption,
-            Stone(Side.Black),
-            Text(Options.Preview.BlackCount.ToString(), "label"),
-            Stone(Side.White),
-            Text(Options.Preview.WhiteCount.ToString(), "label")
-        );
+        var note = Kit.Line(10, caption, Stone(Side.Black), black, Stone(Side.White), white);
         note.HorizontalAlignment = HorizontalAlignment.Center;
         var stage = Kit.Column(10, opening, note);
         stage.HorizontalAlignment = HorizontalAlignment.Center;
         stage.VerticalAlignment = VerticalAlignment.Center;
+        void Preview(PositionView p)
+        {
+            opening.Draw([p], 0, pref with { Legal = false }, null);
+            black.Text = p.BlackCount.ToString();
+            white.Text = p.WhiteCount.ToString();
+        }
+        Preview(options.Preview);
+        seed.TextChanging += (box, _) =>
+        {
+            var valid = uint.TryParse(
+                box.Text,
+                NumberStyles.None,
+                CultureInfo.InvariantCulture,
+                out var id
+            );
+            start.IsEnabled = valid;
+            stage.Opacity = valid ? 1 : 0;
+            hint.Text = valid ? T("series.seedHint") : range;
+            hint.Foreground = Ink(valid ? "muted" : "regret");
+            AutomationProperties.SetIsDataValidForForm(seed, valid);
+            AutomationProperties.SetHelpText(seed, hint.Text);
+            if (valid && id != plan.Seed)
+            {
+                plan = plan with { Seed = id };
+                Preview(WuhuiAppMethods.SeriesOptions(id).Preview);
+            }
+        };
         // Resizing must not replace the NumberBox editor or dismiss a search in progress.
         var pane = new Grid { HorizontalAlignment = HorizontalAlignment.Center };
         pane.ColumnDefinitions.Add(new() { Width = GridLength.Auto });

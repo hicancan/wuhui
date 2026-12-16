@@ -19,6 +19,7 @@ export type State = {
   view: GameView | null;
   series: SeriesView | null;
   setup?: SeriesOptions;
+  seedDraft?: string;
   hint: Analysis | null;
   paused: boolean;
   engine: 'idle' | 'loading' | 'ready' | 'failed';
@@ -40,6 +41,9 @@ const initial: State = {
   locked: false,
 };
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const randomSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
+export const maxSeed = 0xffffffff;
+export const validSeed = (text: string) => /^\d+$/.test(text) && Number(text) <= maxSeed;
 /** The match never shares a worker with an interruptible search. Cancelling the latter cannot lose a move. */
 class Search {
   private worker?: WorkerBridge;
@@ -83,9 +87,16 @@ class Search {
     }
   }
 
-  async reset(prepare = false) {
-    if (this.worker) await this.worker.call('clear');
-    else if (prepare) await this.start();
+  async reset(game: WorkerBridge, view?: GameView) {
+    const black = view?.black.kind === 'wuhui';
+    const white = view?.white.kind === 'wuhui';
+    if (!black && !white && !this.worker) return;
+    const worker = await this.start();
+    await worker.call('reset', { black, white });
+    if (black || white) {
+      const { port1, port2 } = new MessageChannel();
+      await Promise.all([game.call('connect', port1), worker.call('connect', port2)]);
+    }
   }
 
   stop(failed = false) {
@@ -140,7 +151,7 @@ export class Table {
   private async init() {
     let view = await this.game.init();
     if (this.competition) {
-      this.set({ view, setup: await this.game.call('series_options') });
+      this.set({ view, setup: await this.preview() });
       return;
     }
     try {
@@ -200,7 +211,7 @@ export class Table {
     }
     this.stop();
     this.set({ paused: false, error: '' });
-    void this.drive();
+    void this.drive(this.competition);
   }
   private publish(view: GameView, from: number) {
     const i = view.plies.findIndex((p, n) => n >= from && p.mv === 64);
@@ -236,21 +247,21 @@ export class Table {
       this.set({ storageError: true });
     }
   }
-  private async edit(fn: () => Promise<GameView>, replace = false, opponents?: Seat[]) {
+  private async edit(fn: () => Promise<GameView>, action: 'edit' | 'new' | 'series' = 'edit') {
     if (this.state.locked) return false;
     const id = this.stop();
     this.set({ locked: true, error: '', paused: false });
     try {
       await this.ready;
-      if (replace) await this.archive();
-      // Prepare local seats before the referee can start either clock.
-      await this.search.reset(opponents?.some((s) => s.kind === 'wuhui'));
+      if (action !== 'edit') await this.archive();
       const view = await fn();
-      const standing = opponents ? await this.game.call('series_view') : null;
+      // Prepare the actual colours of this game before the first turn starts either clock.
+      await this.search.reset(this.game, action === 'series' ? view : undefined);
+      const standing = action === 'series' ? await this.game.call('series_view') : null;
       if (id !== this.version) return false;
       this.set({ view, series: standing, locked: false });
       this.save(view);
-      if (!this.competition || opponents) void this.drive();
+      if (!this.competition || standing) void this.drive();
       return true;
     } catch {
       if (id === this.version) this.set({ error: this.engineError(), locked: false, paused: true });
@@ -258,7 +269,10 @@ export class Table {
     }
   }
   newGame() {
-    return this.edit(() => this.game.call('new_game', { start: { kind: 'initial' } }), true);
+    return this.edit(async () => {
+      if (this.competition) this.set({ setup: await this.preview() });
+      return this.game.call('new_game', { start: { kind: 'initial' } });
+    }, 'new');
   }
   seats(side: Side, seat: Seat) {
     return this.edit(() => this.game.call('set_seat', { side, seat }));
@@ -267,19 +281,43 @@ export class Table {
     return this.edit(() => this.game.call('undo'));
   }
   practice() {
-    return this.edit(() => this.game.call('practice'), true);
+    return this.edit(() => this.game.call('practice'), 'new');
   }
-  configure(change: Partial<Omit<SeriesPlan, 'first'>>) {
+  configure(change: Partial<Omit<SeriesPlan, 'seed'>>) {
     const { setup, series, locked } = this.state;
     if (!setup || series || locked) return;
     this.set({ setup: { ...setup, plan: { ...setup.plan, ...change } } });
   }
-  series() {
+  private async preview(seed?: number) {
+    // A shuffle changes the visible board. An explicit number always wins.
+    const previousBoard = this.state.setup?.preview.position;
+    let options: SeriesOptions;
+    do {
+      options = await this.game.call('series_options', seed ?? randomSeed());
+    } while (seed == null && options.preview.position === previousBoard);
+    // The seats and limits can still change while the referee prepares a preview.
+    const previous = this.state.setup;
+    return previous ? { ...options, plan: { ...previous.plan, seed: options.plan.seed } } : options;
+  }
+  async setSeed(text?: string) {
     const { setup, series, locked } = this.state;
     if (!setup || series || locked) return;
+    const draft = text ?? String(setup.plan.seed);
+    this.set({ seedDraft: draft });
+    if (!validSeed(draft)) return;
+    try {
+      const options = await this.preview(text == null ? undefined : Number(text));
+      if (this.state.seedDraft === draft) this.set({ setup: options, seedDraft: undefined });
+    } catch {
+      if (this.state.seedDraft === draft) this.set({ error: 'app.unavailable' });
+    }
+  }
+  series() {
+    const { setup, series, locked, seedDraft } = this.state;
+    if (!setup || series || locked || seedDraft != null) return;
     const plan = setup.plan;
     this.seriesId = newId();
-    return this.edit(() => this.game.call('start_series', plan), true, [plan.a, plan.b]);
+    return this.edit(() => this.game.call('start_series', plan), 'series');
   }
   async finishPair() {
     const id = this.seriesId;
@@ -287,27 +325,26 @@ export class Table {
     if (id === this.seriesId && this.state.series) this.set({ series });
   }
   seriesBook(): Book {
-    return { id: this.seriesId, title: t('series.results'), updated: Date.now() };
+    const title = t('series.results') + ' · ' + t('series.seed') + ' ' + this.state.series!.seed;
+    return { id: this.seriesId, title, updated: Date.now() };
   }
   private async advance(id: number) {
-    // A timeout can terminate the worker along with the search it was running.
-    const { a, b } = this.state.series!;
-    await this.search.reset(a.kind === 'wuhui' || b.kind === 'wuhui');
     const view = await this.game.call('advance_series');
-    const series = await this.game.call('series_view');
     if (id !== this.version) return;
     const book = this.seriesBook();
-    void this.game
+    await this.game
       .call('export_series')
       .then((bytes) => library.save(book, bytes))
       .catch(() => this.set({ storageError: true }));
+    const series = await this.game.call('series_view');
+    if (id !== this.version) return;
     this.set({ view, series, hint: null });
-    if (series?.current != null) void this.drive();
+    if (series?.current != null) void this.drive(true);
   }
   private engineError() {
     return this.state.engine === 'failed' ? 'engine.failed' : 'app.unavailable';
   }
-  async drive() {
+  private async drive(prepare = false) {
     const id = this.version;
     await this.ready;
     if (
@@ -318,9 +355,10 @@ export class Table {
       !this.state.view
     )
       return;
-    let ticket: number | undefined;
     try {
-      const { turn, view } = await this.game.call('turn');
+      if (prepare) await this.search.reset(this.game, this.state.view);
+      if (id !== this.version) return;
+      const { turn, view, deadline } = await this.game.call('turn');
       if (id !== this.version) return;
       this.publish(view, this.state.view.plies.length);
       if (turn.kind === 'over') {
@@ -328,10 +366,19 @@ export class Table {
         if (this.state.series?.current != null) await this.advance(id);
         return;
       }
-      ticket = this.ticket = turn.ticket;
-      const left = view.clocks?.limit_ms;
-      if (left != null) {
-        this.set({ deadline: performance.now() + left });
+      this.ticket = turn.ticket;
+      if (deadline != null) {
+        this.set({ deadline: deadline - performance.timeOrigin });
+        if (turn.kind !== 'human') {
+          const next = await this.game.call('settled');
+          if (id !== this.version) return;
+          this.ticket = undefined;
+          this.set({ deadline: null });
+          this.publish(next, view.plies.length);
+          void this.drive();
+          return;
+        }
+        const left = Math.max(0, deadline - performance.timeOrigin - performance.now());
         // Only the referee can declare a time forfeit. Ask again when the clock is due.
         this.expiry = window.setTimeout(() => {
           if (id !== this.version || this.ticket !== turn.ticket) return;
@@ -357,19 +404,6 @@ export class Table {
       await this.commit(turn.ticket, answer.reply);
     } catch {
       if (id !== this.version) return;
-      if (this.competition && ticket != null) {
-        clearTimeout(this.expiry);
-        try {
-          const view = await this.game.call('fail', { ticket });
-          if (id === this.version) {
-            this.set({ view, deadline: null });
-            void this.drive();
-          }
-          return;
-        } catch {
-          /* A failed worker cannot adjudicate its own turn. */
-        }
-      }
       this.set({
         error:
           this.state.view[this.state.view.positions.at(-1)!.turn].kind === 'remote'

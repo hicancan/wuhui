@@ -24,7 +24,7 @@ use wuhui_protocol::{WireBudget, make_think_request};
 pub enum Start {
     /// The initial position.
     Initial,
-    /// XOT opening `index` (`0..series_options().openings`).
+    /// XOT opening `index` (`0..series_options(seed).openings`).
     Xot { index: u32 },
     /// A diagram, with no invented opening moves.
     Diagram { position: Position },
@@ -69,9 +69,9 @@ struct State {
     referee: Referee,
     /// Indexed by `Side`.
     seats: [Seat; 2],
-    /// Running since the current position arose: the mover's thinking time.
-    since: Stopwatch,
-    ticket: u32,
+    /// A request starts the clock. Revocation withdraws authority, never elapsed time.
+    since: Option<Stopwatch>,
+    ticket: Option<u32>,
     history: History,
     fixed: bool,
 }
@@ -84,7 +84,9 @@ fn ticket() -> u32 {
 
 impl State {
     fn spent(&self) -> Duration {
-        Duration::from_secs_f64(self.since.elapsed_ms() / 1000.0)
+        self.since.as_ref().map_or(Duration::ZERO, |watch| {
+            Duration::from_secs_f64(watch.elapsed_ms() / 1000.0)
+        })
     }
 
     /// The last actual choice by a human. A pass and an only move cannot
@@ -102,7 +104,7 @@ impl State {
     }
 
     fn check(&self, ticket: u32) -> Result<Side, WuhuiError> {
-        if self.ticket != ticket {
+        if self.ticket != Some(ticket) {
             return Err(WuhuiError::new("turn is no longer active"));
         }
         self.referee
@@ -128,8 +130,8 @@ impl State {
     }
 
     fn moved(&mut self) {
-        self.since = Stopwatch::start_new();
-        self.ticket = ticket();
+        self.since = None;
+        self.ticket = None;
     }
 }
 
@@ -183,27 +185,32 @@ impl Match {
             };
             let spent = s.spent();
             if s.referee.expire(spent) {
+                s.moved();
                 continue;
             }
             let position = s.referee.position();
-            let legal = position.legal_mask();
             let seat = s.seats[side as usize].clone();
-            if seat != Seat::Human && legal.count_ones() == 1 {
-                let only = Reply::bare(Move(legal.trailing_zeros() as u8));
-                s.accept(side, only, spent).expect("the sole move is legal");
+            if seat != Seat::Human
+                && let Some(only) = s.referee.forced_reply()
+            {
+                s.accept(side, only, Duration::ZERO)
+                    .expect("the sole move is legal");
                 continue;
             }
+            let ticket = *s.ticket.get_or_insert_with(ticket);
             let record = s.referee.record();
             let clocks = &s.referee.clocks().during(side, spent);
-            let ticket = s.ticket;
-            return match seat {
+            let turn = match seat {
                 Seat::Human => Turn::Human {
                     ticket,
                     position,
-                    legal: (0..64u8)
-                        .filter(|&sq| legal >> sq & 1 != 0)
-                        .map(Move)
-                        .collect(),
+                    legal: {
+                        let mask = position.legal_mask();
+                        (0..64u8)
+                            .filter(|&sq| mask >> sq & 1 != 0)
+                            .map(Move)
+                            .collect()
+                    },
                 },
                 Seat::Wuhui { level } => Turn::Engine {
                     ticket,
@@ -229,6 +236,8 @@ impl Match {
                     }
                 }
             };
+            s.since.get_or_insert_with(Stopwatch::start_new);
+            return turn;
         }
     }
 
@@ -242,7 +251,7 @@ impl Match {
 
     /// Revoke pending input without restarting the clock.
     pub fn cancel(&self) {
-        self.lock().ticket = ticket();
+        self.lock().ticket = None;
     }
 
     /// A missing reply in a competition is a ruling, never a fabricated score.
@@ -278,7 +287,7 @@ impl Match {
         }
         if s.seats[side as usize] != seat {
             s.seats[side as usize] = seat;
-            s.ticket = ticket();
+            s.ticket = None;
         }
         Ok(())
     }
@@ -287,7 +296,7 @@ impl Match {
         let s = self.lock();
         let record = s.referee.record();
         let clocks = s.referee.clocks();
-        let running = s.referee.mover();
+        let running = s.since.as_ref().and_then(|_| s.referee.mover());
         GameView {
             positions: view::positions(record),
             undo_at: s.undo_at(),
@@ -359,8 +368,8 @@ impl Match {
             state: Mutex::new(State {
                 referee,
                 seats,
-                since: Stopwatch::start_new(),
-                ticket: ticket(),
+                since: None,
+                ticket: None,
                 history,
                 fixed,
             }),
