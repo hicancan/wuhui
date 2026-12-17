@@ -1,10 +1,31 @@
-# 无悔 Wuhui
+<div align="center">
 
-一套黑白棋（Othello / Reversi）引擎和复盘工具。可以和人、无悔或接入的引擎对弈，也可以从实战里挑出一手，亲自把另一条路下完。
+# 无悔 · Wuhui
+
+**三端原生黑白棋（Othello / Reversi）对弈与精确复盘系统**
+
+[![Version](https://img.shields.io/badge/version-2.3.0-0E382C?style=flat-square)](https://wuhui.hicancan.top/download/)
+[![Online](https://img.shields.io/badge/online-wuhui.hicancan.top-1F4E9E?style=flat-square)](https://wuhui.hicancan.top/)
+[![Platforms](https://img.shields.io/badge/platforms-Web%20%7C%20Windows%20%7C%20Android-2E6F5E?style=flat-square)](https://wuhui.hicancan.top/download/)
+[![Core](https://img.shields.io/badge/core-Rust%20%2B%20WASM-B7410E?style=flat-square)](#从问题找代码)
+[![UI](https://img.shields.io/badge/UI-Linen%20UI-3A78C9?style=flat-square)](https://github.com/hicancan/linen-ui)
+[![License](https://img.shields.io/badge/license-AGPL--3.0-445566?style=flat-square)](LICENSE)
+
+[在线对局](https://wuhui.hicancan.top/) · [三端安装包与源码](https://wuhui.hicancan.top/download/) · [远程引擎协议](https://wuhui.hicancan.top/protocol/) · [跨端原生 UI 库 Linen UI](https://github.com/hicancan/linen-ui)
+
+</div>
+
+一套共享 Rust 内核驱动的跨端黑白棋引擎与复盘工具：支持人机、双人与外部引擎 9 种组合随时切换，可从实战中任意一手分叉试走，并基于严格真值区间量化单手与整盘累计失分。
 
 ![无悔对局。打开提示后，棋盘在各个落点标出行棋方的预计子差](README.assets/play.png)
 
-[在线对局](https://wuhui.hicancan.top/) · [安装包和源码](https://wuhui.hicancan.top/download/) · [远程引擎协议](https://wuhui.hicancan.top/protocol/)
+| 维度 | 核心能力 |
+| --- | --- |
+| **三端原生一致** | Web（React + WASM）、Windows（WinUI 3）、Android（Jetpack Compose）共享同一套 Rust 棋规与引擎，复用自研开源原生控件库 [Linen UI](https://github.com/hicancan/linen-ui) |
+| **网页零后端运行** | 通过内核拆包先载与同奇偶阶段权重差分无损压缩，纯静态部署于公网，普通对局与复盘全程在浏览器本地完成 |
+| **高棋力搜索与估值** | 64 位位棋盘、PVS 剪枝、64 字节单缓存行 4 路无锁置换表、30 阶段分层 GMRF 线性棋型表 + 64 维残差网络 |
+| **可证区间精确复盘** | 显式隔离估分与精确真值，基于单盘守恒与 $O(n)$ 路径区间传播计算严格累计失分下界，支持跨局审计与独立验算 |
+| **开放协议与对抗赛** | 支持 WebSocket + JSON 与 GTP 接入外部 AI，内置 XOT 随机开局换色赛程、递增请求编号防乱序与严格单手计时 |
 
 ## 试一手
 
