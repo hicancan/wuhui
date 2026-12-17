@@ -266,7 +266,6 @@
   "download.windows.meta": "{version}，{size}，Windows 10 2004 及以上，x86-64-v3",
   "download.windows.action": "下载安装包",
   "download.portable": "便携版 ZIP",
-  "download.source": "下载源码",
   "download.footer": "无悔 Wuhui {version}",
 
   "play.over.margin_with_empty": "计入剩余空格，净胜 {discs} 子",

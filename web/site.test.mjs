@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import test from 'node:test';
@@ -112,17 +111,15 @@ test('the uploaded directory is self-contained and misses never return the board
   const download = await readFile(file('./dist/download/index.html'), 'utf8');
   const { downloads, ...published } = release;
   assert.deepEqual(published, identity);
-  assert.equal(downloads.android, `${identity.downloadOrigin}/android/wuhui-${identity.version}.apk`);
-  assert.equal(downloads.windows, `${identity.downloadOrigin}/windows/${identity.id}-win-Setup.exe`);
-  assert.equal(downloads.portable, `${identity.downloadOrigin}/windows/${identity.id}-win-Portable.zip`);
-  const revision = process.env.WUHUI_RELEASE_DIR
-    ? '-' + execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { encoding: 'utf8' }).trim()
-    : '';
-  assert.equal(
-    downloads.source,
-    `${identity.downloadOrigin}/source/wuhui-${identity.version}${revision}-source.zip`,
-  );
-  for (const url of Object.values(downloads)) assert(download.includes(`href="${url}"`));
+  assert.deepEqual(downloads, {
+    android: `${identity.downloadOrigin}/android/wuhui-${identity.version}.apk`,
+    windows: `${identity.downloadOrigin}/windows/${identity.id}-win-Setup.exe`,
+    portable: `${identity.downloadOrigin}/windows/${identity.id}-win-Portable.zip`,
+  });
+  const packageLinks = [...download.matchAll(/href="([^"]+)"/g)]
+    .map(([, url]) => url)
+    .filter((url) => url.startsWith(identity.downloadOrigin + '/'));
+  assert.deepEqual(packageLinks.sort(), Object.values(downloads).sort());
   const board = await readFile(file('./dist/index.html'), 'utf8');
   const notFound = await readFile(file('./dist/404.html'), 'utf8');
   assert.notEqual(notFound, board);

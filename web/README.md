@@ -17,24 +17,21 @@ npm run preview
 
 只发布 `web/dist/` 的内容。根路径是棋桌，`/download/` 和 `/protocol/` 是静态页面。后者直接编译[协议](../docs/protocol.md)。构建还会生成 `product.json`、Web 应用清单、离线缓存清单和站点配置。找不到的页面与资源须返回 404，不能重写为棋桌。
 
-正式构建时，将 `WUHUI_RELEASE_DIR` 设为下载目录的绝对路径。目录里需要有本版的三个安装文件和本站发布提交的源码。仅更新网页时，沿用已核验的原生发行包。
+正式构建时，将 `WUHUI_RELEASE_DIR` 设为发行文件所在目录的绝对路径。目录里需要有本版的 Android 安装包、Windows 安装包和 Windows 便携版。仅更新网页时，沿用已核验的原生发行包。
 
 - `android/wuhui-<版本>.apk`
 - `windows/<应用标识>-win-Setup.exe`
 - `windows/<应用标识>-win-Portable.zip`
-- `source/wuhui-<版本>-<提交短哈希>-source.zip`
-
-在仓库根目录用 `git archive --format=zip` 从发布提交导出源码，短哈希取 `git rev-parse --short=12 HEAD`。下载页直接链接这份源码。上传前核对压缩包包含权重和许可证，排除本机配置、签名材料和训练数据。
 
 在 `web` 下执行 `npm run build` 与 `npm run test:site`。设置下载目录后，构建从文件本身读取大小，缺失或空文件会报错。本地未设置时不显示大小。下载地址由[产品信息](../product.json)和文件名生成。
 
-网页发布到 EdgeOne Makers 的全球项目 `wuhui`。先核对下载域名下的安装包、便携版、更新包和源码，再发布更新索引。确认文件与本地哈希一致后，从 `web` 执行以下命令。构建时根据[响应头与跳转配置](edgeone.json)和实际生成的文件名设置缓存，缺失的脚本和地址应返回 404。
+网页发布到 EdgeOne Makers 的全球项目 `wuhui`。发布原生客户端时，先核对下载域名下的安装包、便携版和更新包，再发布更新索引。确认文件与本地哈希一致后，从 `web` 执行以下命令。构建时根据[响应头与跳转配置](edgeone.json)和实际生成的文件名设置缓存，缺失的脚本和地址应返回 404。
 
 ```powershell
 edgeone makers deploy ./dist -n wuhui -e production -a global
 ```
 
-发布后从[正式域名](https://wuhui.hicancan.top/)验证站点版本与落子，从[下载页](https://wuhui.hicancan.top/download/)复核各端安装和源码。域名只用 DNS 解析到项目分配的 CNAME。下载文件单独由产品信息中的下载地址提供。
+发布后从[正式域名](https://wuhui.hicancan.top/)验证站点版本与落子，并从[下载页](https://wuhui.hicancan.top/download/)复核安装包与便携版。域名只用 DNS 解析到项目分配的 CNAME。下载文件单独由产品信息中的下载地址提供。
 
 ## 棋局与离线
 

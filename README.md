@@ -11,7 +11,7 @@
 [![UI](https://img.shields.io/badge/UI-Linen%20UI-3A78C9?style=flat-square)](https://github.com/hicancan/linen-ui)
 [![License](https://img.shields.io/badge/license-AGPL--3.0-445566?style=flat-square)](LICENSE)
 
-[在线对局](https://wuhui.hicancan.top/) · [三端安装包与源码](https://wuhui.hicancan.top/download/) · [远程引擎协议](https://wuhui.hicancan.top/protocol/) · [跨端原生 UI 库 Linen UI](https://github.com/hicancan/linen-ui)
+[在线对局](https://wuhui.hicancan.top/) · [客户端下载](https://wuhui.hicancan.top/download/) · [远程引擎协议](https://wuhui.hicancan.top/protocol/) · [跨端原生 UI 库 Linen UI](https://github.com/hicancan/linen-ui)
 
 </div>
 

@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import tokens from '../../design/tokens.json';
@@ -8,15 +7,10 @@ import product from '../../product.json';
 const words: Record<string, string> = strings;
 const platforms = ['web', 'android', 'windows'] as const;
 const name = `${product.latin.toLowerCase()}-${product.version}`;
-// A web-only release can change the source without changing either installer.
-const revision = process.env.WUHUI_RELEASE_DIR
-  ? '-' + execFileSync('git', ['rev-parse', '--short=12', 'HEAD'], { encoding: 'utf8' }).trim()
-  : '';
 const packages = {
   android: `android/${name}.apk`,
   windows: `windows/${product.id}-win-Setup.exe`,
   portable: `windows/${product.id}-win-Portable.zip`,
-  source: `source/${name}${revision}-source.zip`,
 };
 
 export const downloads = Object.fromEntries(
@@ -81,6 +75,4 @@ function cards(esc: (s: string) => string) {
 export const downloadContent = (esc: (s: string) => string) => ({
   board: illustration(),
   platforms: cards(esc),
-  sourceUrl: esc(downloads.source),
-  sourceLabel: esc([words['download.source'], packageSize('source')].filter(Boolean).join(' · ')),
 });
